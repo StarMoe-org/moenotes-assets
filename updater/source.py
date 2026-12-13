@@ -30,6 +30,10 @@ class AssetSource:
     def plan_scores(self, region, locale, known=None):
         return self.request("plan", scope="scores", region=region, locale=locale, known=known)
 
+    def plan_assets(self, region, locale, converter, prefix, keys, known=None):
+        return self.request("plan", scope="assets", region=region, locale=locale, converter=converter,
+                            prefix=prefix, keys=keys, known=known)
+
     def plan_bgm(self, region, locale, keys, known=None):
         return self.request("plan", scope="bgm", region=region, locale=locale, keys=keys, known=known)
 

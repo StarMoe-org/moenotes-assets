@@ -1,0 +1,123 @@
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from updater.assets import AssetPublication, AssetUpdater, selection
+from updater.publication import IntegrityError, digest, encode, object_key
+from updater.source import SourceError
+from updater.storage import LocalStore
+
+
+ROWS = [("audio", "Cri/", "Cri/Sound/a"), ("text", "Text/", "Text/b"), ("text", "Text/", "Text/c")]
+
+
+class Media:
+    def __init__(self):
+        self.content = {key: key.encode() for _, _, key in ROWS}
+        self.work = []
+        self.wrong = False
+
+    def plan_assets(self, region, locale, converter, prefix, keys, known):
+        items = []
+        for key in keys:
+            sha = digest(self.content[key])
+            items.append(dict(key=key, profile=converter, identity=digest(encode([key, converter, sha])), dependencies=[sha]))
+        probe = digest(encode([items, prefix, locale]))
+        if known == probe:
+            return dict(unchanged=True, metadata_region="hk-tw-mo")
+        catalog = digest(b"different" if self.wrong and converter == "text" else b"catalog")
+        return dict(items=items, source=dict(region=region, locale=locale, probe=probe, catalog_sha256=catalog,
+                                           metadata_region="hk-tw-mo", snapshot=catalog))
+
+    def extract(self, key):
+        self.work.append(key)
+        data = self.content[key]
+        sha = digest(data)
+        name, media = ("a.m4a", "audio/mp4") if key.startswith("Cri/") else ("b.txt", "text/plain; charset=utf-8")
+        return dict(inputs=[dict(id=sha, plain_sha256=sha, download_sha256=sha)],
+                    files=[dict(data=data, name=name, media_type=media, bytes=len(data), sha256=sha)])
+
+    def finish(self):
+        return dict(stable=["hk-tw-mo"])
+
+
+class AssetTests(unittest.TestCase):
+    def setUp(self):
+        self.store = LocalStore(Path(self.enterContext(tempfile.TemporaryDirectory())))
+        self.source = Media()
+
+    def run_media(self, rows=ROWS, verify=False):
+        return AssetUpdater(self.store, selection(rows), verify=verify).run(self.source, ["zh-tw", "zh-cn"])
+
+    def test_partial_change_and_removed_key(self):
+        first = self.run_media()
+        self.assertEqual((first["assets"], first["asset_hits"]), (3, 3))
+        repeat = self.run_media(reversed(ROWS))
+        self.assertEqual((repeat["gets"], repeat["puts"], repeat["revision"]), (2, 0, first["revision"]))
+        self.source.content["Text/b"] = b"changed"
+        self.source.work.clear()
+        self.run_media(verify=True)
+        self.assertEqual(self.source.work, ["Text/b"])
+        self.assertEqual(self.run_media(ROWS[:2])["assets"], 0)
+        self.assertNotIn("Text/c", AssetPublication(self.store).languages["zh-tw"]["entries"])
+        self.assertEqual(self.run_media()["assets"], 0)
+
+    def test_mixed_catalog_missing_output_wrong_type_and_damaged_blob(self):
+        self.run_media()
+        before = self.store.read(AssetPublication.current)
+        self.source.content["Text/b"] = b"new"
+        self.source.wrong = True
+        with self.assertRaisesRegex(IntegrityError, "different catalogs"):
+            self.run_media()
+        self.source.wrong = False
+        self.source.content["Text/b"] = b"updated"
+        original = self.source.extract("Text/b")
+        for files in ([], original["files"] * 2, [dict(original["files"][0], name="../b.txt")],
+                      [dict(original["files"][0], media_type="audio/mp4")], [dict(original["files"][0], data=b"bad")]):
+            with patch.object(self.source, "extract", return_value=dict(original, files=files)), self.assertRaises(IntegrityError):
+                self.run_media()
+        with patch.object(self.source, "extract", side_effect=SourceError("network")), self.assertRaises(IntegrityError):
+            self.run_media()
+        entry = AssetPublication(self.store).languages["zh-cn"]["entries"]["Cri/Sound/a"]
+        key = object_key(entry["files"]["a.m4a"])
+        self.store.write(key, b"bad", self.store.read(key)[1])
+        with self.assertRaisesRegex(IntegrityError, "damaged"):
+            self.run_media(verify=True)
+        self.assertEqual(self.store.read(AssetPublication.current), before)
+
+    def test_resume_after_interrupted_pointer_write(self):
+        write = self.store.write
+
+        def interrupt(key, data, expected=None):
+            if key == AssetPublication.current:
+                raise OSError("interrupted")
+            write(key, data, expected)
+
+        with patch.object(self.store, "write", side_effect=interrupt), self.assertRaises(OSError):
+            self.run_media()
+        self.assertIsNone(self.store.read(AssetPublication.current))
+        with patch.object(self.source, "extract", side_effect=AssertionError("extracted twice")):
+            self.assertEqual(self.run_media(verify=True)["asset_hits"], 6)
+
+    def test_strict_selection(self):
+        for rows in ([], ROWS * 2, [("other", "X/", "X/a")], [("text", "X/", "X/../b")], [("text", "X/", "Y/b")]):
+            with self.assertRaises(ValueError):
+                selection(rows)
+
+
+@unittest.skipUnless(os.environ.get("MOENOTES_MEDIA_SNAPSHOT"), "Set MOENOTES_MEDIA_SNAPSHOT to the four-key TW store")
+class MediaSnapshotTests(unittest.TestCase):
+    def test_real_outputs(self):
+        pub = AssetPublication(LocalStore(Path(os.environ["MOENOTES_MEDIA_SNAPSHOT"])))
+        pub.validate(pub.languages, verify=True, changed=False)
+        entries = pub.languages["zh-cn"]["entries"]
+        actual = {key: ref["sha256"] for asset in entries.values() for key, ref in asset["files"].items()}
+        self.assertEqual(actual, {
+            "jkt_001_100001.png": "0785d93310d9e7527019e33be60891b88e637debc807901d8fa4e366688a364a",
+            "jkt_001_100001.webp": "ed6e7eb2efb0505d7eefa2f075e7bee81bd91c619f8f185701acfac2e458ad5a",
+            "0001_00.json": "213cbb7d1b3fa6a0f9c8829fc9dcaab4eb5035e92e607edb0084ad449eb8ae34",
+            "M_Mayoiuta.m4a": "ff8f69ea50d352492340eda662d38bb402289e04b4b2a844590c9ff79dace8c1",
+            "music_vj_mygo_slow.mp4": "89817ec48d9fec8c24e323c1ea14160e84555aabd74d321e19a44d7557785507",
+        })

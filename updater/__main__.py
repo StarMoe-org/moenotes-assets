@@ -6,6 +6,7 @@ from pathlib import Path
 
 from nnnotes import musicdata
 
+from .assets import AssetUpdater, selection
 from .jackets import JacketEncoder
 from .master import MasterData
 from .music import MusicEncoder
@@ -18,7 +19,9 @@ from .storage import LocalStore, S3Store
 
 def main():
     parser = argparse.ArgumentParser(description="Build shared assets and nnnotes music data in isolation.")
-    parser.add_argument("--scope", choices=("jackets", "scores", "all"), default="jackets")
+    parser.add_argument("--scope", choices=("jackets", "scores", "all", "assets"), default="jackets")
+    parser.add_argument("--asset", nargs=3, action="append", metavar=("CONVERTER", "PREFIX", "KEY"),
+                        help="Repeat to select all desired keys for --scope assets (image/text/audio/video)")
     parser.add_argument("--master-root", help="MasterData sync HTTPS root or local mirror with index.json (scores/all)")
     parser.add_argument("--replay", action="store_true", help="Build replay and deck data (implies --deck --bgm)")
     parser.add_argument("--replay-engine", type=Path, help="Matching WASM replay package for --replay")
@@ -44,11 +47,18 @@ def main():
         parser.error("--replay-engine needs --replay")
     if args.recommend_engine and not args.replay_engine:
         parser.error("--recommend-engine needs --replay-engine")
-    if args.scope != "jackets" and not args.master_root:
+    if (args.scope == "assets") != bool(args.asset):
+        parser.error("--scope assets requires --asset and vice versa")
+    if args.asset:
+        try:
+            selected = selection(args.asset)
+        except ValueError as error:
+            parser.error(str(error))
+    if args.scope in ("scores", "all") and not args.master_root:
         parser.error("--scope scores/all needs --master-root")
-    if args.bgm and args.scope == "jackets":
+    if args.bgm and args.scope not in ("scores", "all"):
         parser.error("--bgm needs --scope scores/all")
-    if args.deck and args.scope == "jackets":
+    if args.deck and args.scope not in ("scores", "all"):
         parser.error("--deck needs --scope scores/all")
     if not args.deck and (args.gekisou_aptitude or args.stats_cache):
         parser.error("--gekisou-aptitude and --stats-cache need --deck")
@@ -67,6 +77,8 @@ def main():
         store = S3Store(boto3.client("s3"), args.s3_bucket, args.prefix)
     started = time.monotonic()
     pipelines = []
+    if args.scope == "assets":
+        pipelines.append(AssetUpdater(store, selected, verify=args.verify))
     if args.scope in ("jackets", "all"):
         pipelines.append(Updater(store, JacketEncoder(), verify=args.verify, allow_tw_ja=args.allow_tw_ja))
     if args.scope in ("scores", "all"):

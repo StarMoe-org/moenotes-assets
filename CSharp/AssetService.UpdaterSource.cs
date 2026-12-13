@@ -12,7 +12,7 @@ public sealed partial class AssetService
     private const string AcbProfile = "csharp-acb-v1";
     private const string CuePrefix = "Cri/Sound/";
     private sealed record SourceRequest(string Action, string? Region = null, string? Locale = null, string? Key = null, string? Known = null,
-        string Scope = "jackets", string[]? Keys = null);
+        string Scope = "jackets", string[]? Keys = null, string? Prefix = null, string? Converter = null);
     private sealed record SourceAsset(string Key, string Identity, string[] Dependencies, string Profile);
 
     // The updater owns publication. Never open the server's data directory or start its polling loop.
@@ -41,6 +41,7 @@ public sealed partial class AssetService
         var cueSheets = new Dictionary<string, object>(StringComparer.Ordinal);
         Snapshot? snapshot = null;
         Catalog? catalog = null;
+        string? converter = null;
         var scores = false;
         while (await input.ReadLineAsync() is { } line)
         {
@@ -54,11 +55,15 @@ public sealed partial class AssetService
                         allowed.Clear();
                         snapshot = null;
                         catalog = null;
-                        Require(request.Scope == "jackets" || (!jacketsOnly && request.Scope is "scores" or "bgm"), "Unknown scope");
+                        Require(request.Scope == "jackets" || (!jacketsOnly && request.Scope is "scores" or "bgm" or "assets"), "Unknown scope");
                         scores = request.Scope == "scores";
-                        var bgm = request.Scope == "bgm";
-                        var sheets = bgm ? CueSheetKeys(request.Keys) : null;
-                        var planVersion = bgm ? Crypto.Identity("bgm-plan/1", AcbProfile, Json.Write(sheets)) : scores ? "score-plan/1" : "jacket-plan/2";
+                        converter = request.Scope == "assets" ? request.Converter : null;
+                        var selected = request.Scope switch
+                        {
+                            "assets" => AssetKeys(request),
+                            "bgm" => CueSheetKeys(request.Keys),
+                            _ => null
+                        };
                         var region = request.Region ?? throw new InvalidDataException("Missing region");
                         var locale = request.Locale ?? throw new InvalidDataException("Missing locale");
                         var name = Config.MetadataRegionFor(region) ?? throw new InvalidDataException("Untracked region");
@@ -66,8 +71,18 @@ public sealed partial class AssetService
                         Require((region == "jp") == (entry.Assets != null), "Unexpected asset provider");
                         planned[name] = entry;
                         var scope = Config.ForRegion(region, locale);
+                        var profile = request.Scope == "bgm" ? AcbProfile : converter == "video" ? Worker.MovieProfile : Worker.Profile;
+                        var conversion = converter == null ? null : Crypto.Identity("assets/1", converter,
+                            converter is "audio" or "video" ? Json.Write(scope.CriKey) : "");
+                        var planVersion = request.Scope switch
+                        {
+                            "assets" => Crypto.Identity("assets-plan/1", conversion!, request.Prefix!, Json.Write(selected)),
+                            "bgm" => Crypto.Identity("bgm-plan/1", AcbProfile, Json.Write(selected)),
+                            "scores" => "score-plan/1",
+                            _ => "jacket-plan/2"
+                        };
                         string? Probe(string remoteHash) => remoteHash.Length is 32 or 64 && remoteHash.All(char.IsAsciiHexDigit) && remoteHash.Any(c => c != '0')
-                            ? Crypto.Identity(planVersion, region, locale, name, entry.ResourceVersion, entry.CdnRoot, remoteHash, bgm ? AcbProfile : Worker.Profile, classDataIdentity)
+                            ? Crypto.Identity(planVersion, region, locale, name, entry.ResourceVersion, entry.CdnRoot, remoteHash, profile, classDataIdentity)
                             : null;
                         var scopeKey = (region, locale);
                         pinned.TryGetValue(scopeKey, out var saved);
@@ -98,9 +113,9 @@ public sealed partial class AssetService
                         }
                         (snapshot, catalog) = GetSnapshot(saved.Id, region, locale);
                         var prefix = scores ? "Live/MusicScore/" : "Image/Jacket/";
-                        var keys = sheets ?? catalog.Keys.Keys.Where(k => k.StartsWith(prefix, StringComparison.Ordinal)).ToArray();
+                        var keys = selected ?? catalog.Keys.Keys.Where(k => k.StartsWith(prefix, StringComparison.Ordinal)).ToArray();
                         Require(keys.Length > 0 && keys.Length <= Config.MaxKeys, "Empty or excessive catalog");
-                        var items = keys.Select(k => DescribeAsset(snapshot, catalog, k, request.Scope)).ToArray();
+                        var items = keys.Select(k => DescribeAsset(snapshot, catalog, k, request, conversion)).ToArray();
                         foreach (var item in items.OfType<SourceAsset>()) allowed.Add(item.Key, item);
                         result = new
                         {
@@ -130,7 +145,7 @@ public sealed partial class AssetService
                                 cueSheets[asset.Identity] = sheet = await CueSheetOutput(snapshot, catalog, asset);
                             result = sheet;
                         }
-                        else result = SourceOutput(await ExportKey(snapshot, catalog, key, CancellationToken.None), scores);
+                        else result = SourceOutput(await ExportKey(snapshot, catalog, key, CancellationToken.None), scores, converter);
                         break;
                     case "finish":
                         var current = await ReadSourceVersions();
@@ -186,6 +201,19 @@ public sealed partial class AssetService
             ?? throw new InvalidDataException($"{manifest.Key}: no PNG");
     }
 
+    private string[] AssetKeys(SourceRequest request)
+    {
+        var prefix = request.Prefix;
+        var keys = request.Keys;
+        Require(request.Converter is "image" or "text" or "audio" or "video", "Unknown asset converter");
+        Require(prefix != null && prefix.EndsWith('/') && prefix[..^1].Split('/').All(SafeSegment), "Invalid asset prefix");
+        Require(keys is { Length: > 0 } && keys.Length <= Config.MaxKeys, "Empty or excessive asset keys");
+        foreach (var key in keys!)
+            Require(key != null && key.StartsWith(prefix!, StringComparison.Ordinal) && key.Split('/').All(SafeSegment), "Invalid asset key");
+        Require(keys.Distinct(StringComparer.Ordinal).Count() == keys.Length, "Duplicate asset keys");
+        return keys.Order(StringComparer.Ordinal).ToArray();
+    }
+
     private string[] CueSheetKeys(string[]? keys)
     {
         Require(keys is { Length: > 0 } && keys.Length <= Config.MaxKeys, "Empty or excessive cue sheets");
@@ -213,7 +241,16 @@ public sealed partial class AssetService
         return new { inputs = SourceInputs(sources), files = new[] { file } };
     }
 
-    private object SourceOutput(Manifest manifest, bool scores)
+    private static bool AssetMedia(string converter, string mediaType) => converter switch
+    {
+        "image" => mediaType is "image/png" or "image/webp",
+        "text" => mediaType is "application/json" or "text/plain; charset=utf-8",
+        "audio" => mediaType == "audio/mp4",
+        "video" => mediaType == "video/mp4",
+        _ => false
+    };
+
+    private object SourceOutput(Manifest manifest, bool scores, string? converter)
     {
         var inputs = SourceInputs(manifest.Sources);
         object DescribeFile(PublishedFile f, string? name = null) => new
@@ -225,6 +262,13 @@ public sealed partial class AssetService
             f.Metadata,
             path = Blobs.PathFor(f.Sha256)
         };
+        if (converter != null)
+        {
+            var files = PathFiles(manifest).Where(pair => AssetMedia(converter, pair.Value.MediaType))
+                .Select(pair => DescribeFile(pair.Value, pair.Key)).ToArray();
+            Require(files.Length > 0, "No addressable asset media");
+            return new { inputs, files };
+        }
         if (scores)
         {
             var text = manifest.Files.Single(f => f.MediaType != "application/gzip");
@@ -248,16 +292,27 @@ public sealed partial class AssetService
         };
     }
 
-    private object DescribeAsset(Snapshot snapshot, Catalog catalog, string key, string scope)
+    private static bool AssetType(string? converter, string resourceType) => converter switch
+    {
+        "image" => resourceType is "UnityEngine.Texture2D" or "UnityEngine.Sprite" or "UnityEngine.U2D.SpriteAtlas",
+        "text" => resourceType == "UnityEngine.TextAsset",
+        "audio" => resourceType is "CriWare.Assets.CriAtomAcbAsset" or Worker.SplitAcbType,
+        "video" => resourceType == "CriWare.Assets.CriManaUsmAsset",
+        _ => false
+    };
+
+    private object DescribeAsset(Snapshot snapshot, Catalog catalog, string key, SourceRequest request, string? conversion)
     {
         try
         {
+            var scope = request.Scope;
             Require(key.Split('/').All(SafeSegment) && ExportSelection.SkipReason(catalog, key) == null, "Unsupported asset");
             var (target, profile, dependencies) = scope == "bgm"
                 ? (catalog.Target(key), AcbProfile, CueSheetDependencies(catalog, key))
                 : ExportInputs(catalog, key);
             var version = scope switch
             {
+                "assets" when AssetType(request.Converter, target.ResourceType) => conversion!,
                 "bgm" when target.ResourceType is "CriWare.Assets.CriAtomAcbAsset" or Worker.SplitAcbType => "bgm/1",
                 "scores" when target.ResourceType == "UnityEngine.TextAsset" => "score/1",
                 "jackets" when target.ResourceType is "UnityEngine.Texture2D" or "UnityEngine.Sprite" => "jacket/2",

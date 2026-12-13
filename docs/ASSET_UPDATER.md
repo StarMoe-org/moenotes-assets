@@ -2,7 +2,7 @@
 
 截至 2026-12-13，`feat/asset-updater` 的验收基线为 `4d60128`（曲绘、谱面、检查点和合并发布）与 `126a5bc`（普通组卡统计、激奏适性选项和离线升级）。本文记录本地验证结果与后续方案。主站仍沿用现有资源服务和 nnnotes 站点，统一 updater 尚未切换生产流量。
 
-**TW 简繁音乐链路已在本机验收。** `8a3dc9b` 接入 BGM 时长，`09fad06` 接入回放和组卡运行时。`--bgm` 与 `--deck` 可分别开启。`--replay` 自动启用两者，双引擎需另外提供匹配的 WASM 包。
+**TW 简繁音乐链路已在本机验收。** `8a3dc9b` 接入 BGM 时长，`09fad06` 接入回放和组卡运行时。`59ec906` 增加本地音乐站输出。`--bgm` 与 `--deck` 可分别开启。`--replay` 自动启用两者，双引擎需另外提供匹配的 WASM 包。
 
 ## 1. 当前能力与边界
 
@@ -16,7 +16,7 @@
 | 谱面与基础音乐文档 | `Live/MusicScore/`、原始 gzip、JSON/SUS、正式谱面统计、母表校验 | 新旧站点产物兼容、更多区服验收 |
 | 普通组卡统计 | 原生模型期望值、技能事件、回放种子、统计检查点 | 回放与运行时已在本机通过，待多服验收 |
 | 激奏适性 | 显式选项，成功和超界样本均有回归测试 | 原版模型未通过整批谱面校验 |
-| 通用图片、文本、音频、视频 | C# 支持 Texture2D、Sprite、部分图集、TextAsset、ACB、分片 ACB、受支持的 USM 等 | 扩展资源选择、类型校验、缓存和发布范围 |
+| 通用图片、文本、音频、视频 | `--scope assets` 按前缀、转换器和完整键选择，独立检查点和指针 | 目前仅按显式键发布，待扩展业务清单和路径映射 |
 | 3D 谱面站 | [chart-site](CHART_SITE.md) 已能组合静态舞台包、谱面、歌曲和曲绘 | 共享输入与版本清单，验证跨服合并和播放器 |
 | Live2D | [model-site](MODEL_SITE.md) 已能增量导出模型、贴图、动作、表情、着色器和索引 | APK 依赖版本、区服隔离、剧情共享模型及统一发布 |
 | 剧情 | C# 可导出部分原始脚本和媒体，nnnotes 可构建剧情站 | 按章节组织 ADV 指令、场景、语音、口型、模型和索引 |
@@ -96,22 +96,38 @@
 | 统计对象损坏 | 读取检查点时拒绝损坏对象。恢复原对象后可重建相同版本 |
 | 单个资源提取失败 | 部分路径允许保留旧条目或旧文档并记录失败。需检查 `failures`、保留标记和实际指针 |
 
-当前两个指针独立更新。CLI 返回 `0` 表示报告无失败，`1` 表示报告含失败，`2` 表示参数错误或运行异常。非零退出后先读指针与清单，再决定恢复步骤。S3 验收使用本地模拟，CLI 的 S3 前缀限定在 `pilot/` 下。[工作流](../.github/workflows/asset-updater.yml) 仅配置手动验证，本阶段只在本机检查语法。
+曲绘和谱面指针独立更新，尚无跨指针原子性。CLI 返回 `0` 表示报告无失败，`1` 表示报告含失败，`2` 表示参数错误或运行异常。非零退出后先读指针与清单，再决定恢复步骤。S3 验收使用本地模拟，CLI 的 S3 前缀限定在 `pilot/` 下。[工作流](../.github/workflows/asset-updater.yml) 仅配置手动验证，本阶段只在本机检查语法。
 
 ## 4. 分阶段接入方案
 
-以下内容为拟议实现。每个阶段先在独立存储验证，再按业务切换主站读取来源。
+以下记录各阶段的实现与验收范围。每个阶段先在独立存储验证，再按业务切换主站读取来源。
 
 ### P0 · 扩展资源管线，补齐音乐与回放
 
 | 工作 | 实现路径 | 验收条件 |
 | --- | --- | --- |
-| 通用资源选择 | 扩展 C# 的 `plan` 和 `extract`，按键前缀、类型和转换器选择输入。明确输出名、媒体类型、大小、摘要和转换版本。扩展 Python 对象类型映射 | 图片、文本、音频、视频各有真实样本。与现有 C# 导出一致。相同输入不重复提取，单项变化只重建受影响的结果 |
+| 通用资源选择 | 已接入 [通用管线](../updater/assets.py)，校验依赖、文件名、媒体类型、大小、摘要和转换版本 | TW 简中图片、文本、音频、视频实测通过。覆盖范围见下文 |
 | BGM 时长 | 已接入 [ReadCueSheet](../CSharp/AssetService.Charts.cs) 和 nnnotes `cue_length` | 简繁 101 首歌通过，其他区服待验收 |
 | 运行时输入和回放 | 已接入 `replaydata.bundle`、标签和可选双引擎 | TW 简繁通过，其他区服待验收 |
 | 音乐站兼容输出 | 已接入本地版本目录和外层 `build.json` | 主站加载器通过，线上挂载和切换待验收 |
 
 主站 `src/lib/deck/runtime-source.ts` 先读取 `build.json` 的 `replay` 字段，缺少时查 `music-data.json`。即使外部推荐引擎已配置，仍需要回放 manifest 中的 `deckData`。使用随包推荐引擎时还需核对推荐与回放模型提交。3D 谱面预览由独立的 `chart-site` 提供。
+
+#### 通用选择与增量验收
+
+`--scope assets` 不包含在 `--scope all` 中。每次传入该语言期望保留的完整键集，未选语言保持原版本。重复 `--asset` 时，依次指定转换器、带末尾斜杠的目录和完整键。`published/assets/current.json` 独立更新。某一项提取失败时保留原指针，已完成的检查点可供重试。示例在本地新目录运行，会请求真实 CDN，配置需提供 TW 版本源。
+
+```bash
+store=$(mktemp -d)
+python -B -m updater --scope assets --language zh-cn --verify \
+  --config artifacts/score-check/source.toml --store "$store" \
+  --asset image Image/Jacket/ Image/Jacket/jkt_001_100001 \
+  --asset text Live/MusicScore/ Live/MusicScore/0001/0001_00 \
+  --asset audio Cri/Sound/ Cri/Sound/M_Mayoiuta \
+  --asset video Cri/Video/ Cri/Video/live/VJ/music_vj_mygo_slow
+```
+
+同一 TW 简中 Catalog 的四个键生成五份文件。冷构建 26.660 秒，下载 18,044,719 字节，无变化重跑 1.156 秒，零下载、零提取、零写入。临时副本增加 `0001_01` 只提取一次，移除后恢复原版本。PNG、WebP、JSON 与联合快照一致，15 秒 H.264 视频与原 C# 诊断导出摘要一致。完整 AAC 音频时长 99.989 秒。另测 `M_Mayoiuta_short`，与原 C# 同名短音频摘要一致。见 [样本与恢复测试](../tests/test_assets.py)。
 
 ### P1 · 五语、统一发布和现有播放器
 
@@ -143,6 +159,7 @@ python -B -m updater --help
 export MOENOTES_JACKET_SNAPSHOT=artifacts/jacket-check/trial
 export MOENOTES_SCORE_SNAPSHOT=artifacts/score-check
 export MOENOTES_ALL_SNAPSHOT=artifacts/score-check/cold-all
+export MOENOTES_MEDIA_SNAPSHOT=artifacts/score-check/media-trial
 export MOENOTES_REPLAY_ROOT=artifacts/score-check
 export MOENOTES_BGM_SNAPSHOT=artifacts/score-check/bgm-trial
 export MOENOTES_DECK_MIRROR=artifacts/score-check/deck-mirror
