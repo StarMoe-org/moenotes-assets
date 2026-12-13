@@ -93,7 +93,16 @@ public class UpdaterSourceTests(ITestOutputHelper log)
         Assert.Single(requests, x => x.EndsWith(".hash"));
         var jacketProbe = (string)cold[0]["source"]!["probe"]!;
         var scoreProbe = (string)cold[1]["source"]!["probe"]!;
-        Assert.NotEqual(jacketProbe, scoreProbe);
+        var parsed = Catalog.Parse(catalog);
+        foreach (var (plan, key, version, probeVersion) in new[] { (cold[0], Key, "jacket/2", "jacket-plan/2"), (cold[1], Fixture.Key, "score/1", "score-plan/1") })
+        {
+            var target = parsed.Target(key);
+            var ids = parsed.Closure(key).Select(BundleIdentity.Id).ToArray();
+            var identity = Crypto.Identity(version, root, key, target.Internal, target.Provider, target.ResourceType, Worker.Profile, "embedded", Json.Write(ids), "");
+            var probe = Crypto.Identity(probeVersion, "tw", "zh-Hant", "hk-tw-mo", "v1", root, hash, Worker.Profile, "embedded");
+            Assert.Equal(identity, (string?)plan["items"]![0]!["identity"]);
+            Assert.Equal(probe, (string?)plan["source"]!["probe"]);
+        }
         var warm = await Plan(jacketProbe, scoreProbe);
         Assert.True((bool)warm[0]["unchanged"]! && (bool)warm[1]["unchanged"]!);
         Assert.Equal(0, (int)warm[3]["catalog_refreshes"]!);
@@ -105,6 +114,114 @@ public class UpdaterSourceTests(ITestOutputHelper log)
         var changed = await Plan(jacketProbe);
         Assert.Equal("InvalidDataException", (string?)changed[1]["error"]);
         Assert.Empty(changed[3]["stable"]!.AsArray());
+    }
+
+    private sealed class SourceReplies : StringWriter
+    {
+        public List<JsonNode> Messages { get; } = [];
+        public override Task WriteLineAsync(string? line)
+        {
+            var reply = JsonNode.Parse(line!)!;
+            if (reply["files"] is JsonArray files)
+            {
+                var file = Assert.Single(files)!;
+                var data = File.ReadAllBytes((string)file["path"]!);
+                Assert.Equal(data.Length, (int)file["bytes"]!);
+                Assert.Equal(Crypto.Sha256(data), (string?)file["sha256"]);
+            }
+            Messages.Add(reply);
+            return Task.CompletedTask;
+        }
+    }
+
+    [Theory]
+    [InlineData(1234, 1)]
+    [InlineData(0, 2)]
+    public async Task BgmSuppliesOnlyPinnedAcbAndReusesStrongInputsAcrossLocales(int crc, int extractions)
+    {
+        const string key = "Cri/Sound/M_Test", missing = "Cri/Sound/Other";
+        var acb = CriFixture.Acb([]);
+        var catalog = Fixture.Catalog(acb.Length, (uint)crc, Catalog.Cri, "CriWare.Assets.CriAtomAcbAsset", assetKey: key, jacketKey: Key);
+        var hash = Crypto.Sha256(catalog);
+        var requests = new ConcurrentQueue<string>();
+        var builder = WebApplication.CreateBuilder(); builder.Logging.ClearProviders(); builder.WebHost.UseUrls("http://127.0.0.1:0");
+        await using var app = builder.Build();
+        string root = "";
+        app.MapGet("/metadata", () => Results.Json(new
+        {
+            regions = new Dictionary<string, object> { ["hk-tw-mo"] = new { resource_version = "v1", server = new { cdnRoot = root } } }
+        }));
+        app.MapGet("/asset/Android/{file}", (string file) =>
+        {
+            requests.Enqueue(file);
+            if (file.EndsWith(".hash")) return Results.Text(hash);
+            if (file.EndsWith(".bin")) return Results.Bytes(catalog);
+            return file == "fixture.bundle" ? Results.Bytes(acb) : Results.NotFound();
+        });
+        await app.StartAsync();
+        root = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single();
+        var config = new Config { Region = "tw", MetadataRegion = "hk-tw-mo", CdnRoot = root, VersionUrl = root + "/metadata", AllowLoopbackHttp = true };
+        async Task<List<JsonNode>> Run(bool jacketsOnly, params string[] lines)
+        {
+            requests.Clear();
+            using var input = new StringReader(string.Join('\n', lines.Append(Json.Write(new { action = "finish" }))));
+            using var output = new SourceReplies();
+            await AssetService.SupplyAssets(config, input, output, jacketsOnly);
+            Assert.Equal(lines.Length + 1, output.Messages.Count);
+            return output.Messages;
+        }
+        static string Plan(string[]? keys, string locale = "zh-Hant", string? known = null) =>
+            Json.Write(new { action = "plan", region = "tw", locale, scope = "bgm", keys, known });
+        var extract = Json.Write(new { action = "extract", key });
+        var jackets = Json.Write(new { action = "plan", region = "tw", locale = "zh-Hant" });
+        var cold = await Run(false, jackets, Plan([key]), extract, Plan([key], "zh-Hans"), extract, Plan([missing]), extract, Plan([key, key]), extract);
+        var origin = cold[1]["source"]!.AsObject();
+        var probe = (string)origin["probe"]!;
+        Assert.NotEqual((string?)cold[0]["source"]!["probe"], probe);
+        origin.Remove("probe"); cold[0]["source"]!.AsObject().Remove("probe");
+        Assert.True(JsonNode.DeepEquals(cold[0]["source"], origin));
+        var item = Assert.Single(cold[1]["items"]!.AsArray())!;
+        Assert.Equal(key, (string?)item["key"]);
+        Assert.Equal("csharp-acb-v1", (string?)item["profile"]);
+        Assert.Equal(crc != 0, (string?)item["identity"] == (string?)cold[3]["items"]![0]!["identity"]);
+        var input = Assert.Single(cold[2]["inputs"]!.AsArray())!;
+        Assert.Equal((string?)Assert.Single(item["dependencies"]!.AsArray()), (string?)input["id"]);
+        Assert.Equal(Crypto.Sha256(acb), (string?)input["download_sha256"]);
+        Assert.Equal(Crypto.Sha256(acb), (string?)input["plain_sha256"]);
+        var file = Assert.Single(cold[2]["files"]!.AsArray())!;
+        Assert.Equal("M_Test.acb", (string?)file["name"]);
+        Assert.Equal("application/x-cri-acb", (string?)file["media_type"]);
+        Assert.Equal(Crypto.Sha256(acb), (string?)file["sha256"]);
+        Assert.False(File.Exists((string)file["path"]!));
+        Assert.Equal("unsupported", (string?)cold[5]["items"]![0]!["error"]);
+        foreach (var index in new[] { 6, 7, 8 }) Assert.Equal("InvalidDataException", (string?)cold[index]["error"]);
+        Assert.Equal(extractions, (int)cold[^1]["extractions"]!);
+        Assert.Equal(extractions, (int)cold[^1]["downloads"]!);
+        Assert.Equal(extractions * acb.Length, (int)cold[^1]["download_bytes"]!);
+        Assert.Equal(2, (int)cold[^1]["catalog_refreshes"]!);
+        var warm = await Run(false, Plan([key], known: probe), extract);
+        Assert.True((bool)warm[0]["unchanged"]!);
+        Assert.Equal("InvalidDataException", (string?)warm[1]["error"]);
+        Assert.EndsWith(".hash", Assert.Single(requests));
+        var changed = await Run(false, Plan([key, missing], known: probe));
+        Assert.NotEqual(probe, (string?)changed[0]["source"]!["probe"]);
+        Assert.Equal(2, changed[0]["items"]!.AsArray().Count);
+        var invalid = await Run(false, Plan(null), Plan([]), Plan([Key]), Plan(["Cri/Sound/../M_Test"]), Plan(["Cri/Sound/A\\B"]), Plan(["Cri/Sound/"]));
+        Assert.All(invalid.SkipLast(1), reply => Assert.Equal("InvalidDataException", (string?)reply["error"]));
+        Assert.Empty(requests);
+        var denied = await Run(true, Plan([key]));
+        Assert.Equal("InvalidDataException", (string?)denied[0]["error"]);
+        Assert.Empty(requests);
+
+        catalog = Fixture.Catalog(512, 1234, Catalog.Plain, Worker.SplitAcbType, assetKey: key, jacketKey: missing);
+        hash = Crypto.Sha256(catalog);
+        var split = await Run(false, Plan([key, missing]), Json.Write(new { action = "extract", key = missing }));
+        var splitItems = split[0]["items"]!.AsArray();
+        var bundle = Assert.Single(Catalog.Parse(catalog).Closure(key));
+        Assert.Equal(BundleIdentity.Id(bundle), (string?)Assert.Single(splitItems[0]!["dependencies"]!.AsArray()));
+        Assert.Equal("unsupported", (string?)splitItems[1]!["error"]);
+        Assert.Equal("InvalidDataException", (string?)split[1]["error"]);
+        Assert.Equal(0, (int)split[^1]["downloads"]!);
     }
 
     [Fact]

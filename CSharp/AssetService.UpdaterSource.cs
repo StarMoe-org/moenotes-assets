@@ -9,7 +9,11 @@ public sealed partial class AssetService
         public long Downloads, DownloadBytes, Extractions;
     }
     private UpdaterSession? updaterSession;
-    private sealed record SourceRequest(string Action, string? Region = null, string? Locale = null, string? Key = null, string? Known = null, string Scope = "jackets");
+    private const string AcbProfile = "csharp-acb-v1";
+    private const string CuePrefix = "Cri/Sound/";
+    private sealed record SourceRequest(string Action, string? Region = null, string? Locale = null, string? Key = null, string? Known = null,
+        string Scope = "jackets", string[]? Keys = null);
+    private sealed record SourceAsset(string Key, string Identity, string[] Dependencies, string Profile);
 
     // The updater owns publication. Never open the server's data directory or start its polling loop.
     public static async Task SupplyAssets(Config config, TextReader input, TextWriter output, bool jacketsOnly = false)
@@ -33,7 +37,8 @@ public sealed partial class AssetService
         var pinned = new Dictionary<(string Region, string Locale), Snapshot>();
         var reusedHashes = new Dictionary<(string Region, string Locale), string>();
         var changed = new HashSet<string>(StringComparer.Ordinal);
-        var allowed = new HashSet<string>(StringComparer.Ordinal);
+        var allowed = new Dictionary<string, SourceAsset>(StringComparer.Ordinal);
+        var cueSheets = new Dictionary<string, object>(StringComparer.Ordinal);
         Snapshot? snapshot = null;
         Catalog? catalog = null;
         var scores = false;
@@ -49,8 +54,11 @@ public sealed partial class AssetService
                         allowed.Clear();
                         snapshot = null;
                         catalog = null;
-                        Require(request.Scope == "jackets" || (!jacketsOnly && request.Scope == "scores"), "Unknown scope");
+                        Require(request.Scope == "jackets" || (!jacketsOnly && request.Scope is "scores" or "bgm"), "Unknown scope");
                         scores = request.Scope == "scores";
+                        var bgm = request.Scope == "bgm";
+                        var sheets = bgm ? CueSheetKeys(request.Keys) : null;
+                        var planVersion = bgm ? Crypto.Identity("bgm-plan/1", AcbProfile, Json.Write(sheets)) : scores ? "score-plan/1" : "jacket-plan/2";
                         var region = request.Region ?? throw new InvalidDataException("Missing region");
                         var locale = request.Locale ?? throw new InvalidDataException("Missing locale");
                         var name = Config.MetadataRegionFor(region) ?? throw new InvalidDataException("Untracked region");
@@ -59,7 +67,7 @@ public sealed partial class AssetService
                         planned[name] = entry;
                         var scope = Config.ForRegion(region, locale);
                         string? Probe(string remoteHash) => remoteHash.Length is 32 or 64 && remoteHash.All(char.IsAsciiHexDigit) && remoteHash.Any(c => c != '0')
-                            ? Crypto.Identity(scores ? "score-plan/1" : "jacket-plan/2", region, locale, name, entry.ResourceVersion, entry.CdnRoot, remoteHash, Worker.Profile, classDataIdentity)
+                            ? Crypto.Identity(planVersion, region, locale, name, entry.ResourceVersion, entry.CdnRoot, remoteHash, bgm ? AcbProfile : Worker.Profile, classDataIdentity)
                             : null;
                         var scopeKey = (region, locale);
                         pinned.TryGetValue(scopeKey, out var saved);
@@ -90,9 +98,10 @@ public sealed partial class AssetService
                         }
                         (snapshot, catalog) = GetSnapshot(saved.Id, region, locale);
                         var prefix = scores ? "Live/MusicScore/" : "Image/Jacket/";
-                        var keys = catalog.Keys.Keys.Where(k => k.StartsWith(prefix, StringComparison.Ordinal)).ToArray();
+                        var keys = sheets ?? catalog.Keys.Keys.Where(k => k.StartsWith(prefix, StringComparison.Ordinal)).ToArray();
                         Require(keys.Length > 0 && keys.Length <= Config.MaxKeys, "Empty or excessive catalog");
-                        var items = keys.Select(k => DescribeAsset(snapshot, catalog, k, scores, allowed)).ToArray();
+                        var items = keys.Select(k => DescribeAsset(snapshot, catalog, k, request.Scope)).ToArray();
+                        foreach (var item in items.OfType<SourceAsset>()) allowed.Add(item.Key, item);
                         result = new
                         {
                             source = new
@@ -113,9 +122,15 @@ public sealed partial class AssetService
                         break;
                     case "extract":
                         var key = request.Key ?? "";
-                        Require(snapshot != null && catalog != null && allowed.Contains(key), "Asset outside the pinned plan");
-                        var manifest = await ExportKey(snapshot!, catalog!, key, CancellationToken.None);
-                        result = SourceOutput(manifest, scores);
+                        if (snapshot == null || catalog == null || !allowed.TryGetValue(key, out var asset))
+                            throw new InvalidDataException("Asset outside the pinned plan");
+                        if (asset.Profile == AcbProfile)
+                        {
+                            if (!cueSheets.TryGetValue(asset.Identity, out var sheet))
+                                cueSheets[asset.Identity] = sheet = await CueSheetOutput(snapshot, catalog, asset);
+                            result = sheet;
+                        }
+                        else result = SourceOutput(await ExportKey(snapshot, catalog, key, CancellationToken.None), scores);
                         break;
                     case "finish":
                         var current = await ReadSourceVersions();
@@ -171,9 +186,36 @@ public sealed partial class AssetService
             ?? throw new InvalidDataException($"{manifest.Key}: no PNG");
     }
 
+    private string[] CueSheetKeys(string[]? keys)
+    {
+        Require(keys is { Length: > 0 } && keys.Length <= Config.MaxKeys, "Empty or excessive cue sheets");
+        foreach (var key in keys!)
+        {
+            Require(key != null && key.StartsWith(CuePrefix, StringComparison.Ordinal), "Invalid cue sheet key");
+            var name = key![CuePrefix.Length..];
+            Require(SafeSegment(name) && SafeSegment(name + ".acb") && name.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-'), "Invalid cue sheet name");
+        }
+        Require(keys.Distinct(StringComparer.Ordinal).Count() == keys.Length, "Duplicate cue sheets");
+        return keys.Order(StringComparer.Ordinal).ToArray();
+    }
+
+    private static object SourceInputs(Source[] sources) =>
+        sources.Select(s => new { id = BundleIdentity.Id(s.Location), s.PlainSha256, s.DownloadSha256 }).ToArray();
+
+    private async Task<object> CueSheetOutput(Snapshot snapshot, Catalog catalog, SourceAsset asset)
+    {
+        var (bytes, sources) = await ReadCueSheet(snapshot, catalog, asset.Key, shutdown.Token);
+        Require(sources.Select(s => BundleIdentity.Id(s.Location)).Order(StringComparer.Ordinal).SequenceEqual(asset.Dependencies), "Cue sheet dependencies changed");
+        var sha256 = Crypto.Sha256(bytes);
+        var path = Path.Combine(Config.DataDir, "tmp", asset.Identity + ".acb");
+        await File.WriteAllBytesAsync(path, bytes, shutdown.Token);
+        var file = new { name = asset.Key[CuePrefix.Length..] + ".acb", media_type = "application/x-cri-acb", bytes = bytes.LongLength, sha256, path };
+        return new { inputs = SourceInputs(sources), files = new[] { file } };
+    }
+
     private object SourceOutput(Manifest manifest, bool scores)
     {
-        var inputs = manifest.Sources.Select(s => new { id = BundleIdentity.Id(s.Location), s.PlainSha256, s.DownloadSha256 });
+        var inputs = SourceInputs(manifest.Sources);
         object DescribeFile(PublishedFile f, string? name = null) => new
         {
             name,
@@ -206,21 +248,29 @@ public sealed partial class AssetService
         };
     }
 
-    private object DescribeAsset(Snapshot snapshot, Catalog catalog, string key, bool scores, HashSet<string> allowed)
+    private object DescribeAsset(Snapshot snapshot, Catalog catalog, string key, string scope)
     {
         try
         {
             Require(key.Split('/').All(SafeSegment) && ExportSelection.SkipReason(catalog, key) == null, "Unsupported asset");
-            var (target, profile, dependencies) = ExportInputs(catalog, key);
-            Require(scores ? target.ResourceType == "UnityEngine.TextAsset" : target.ResourceType is "UnityEngine.Texture2D" or "UnityEngine.Sprite", "Unexpected asset type");
+            var (target, profile, dependencies) = scope == "bgm"
+                ? (catalog.Target(key), AcbProfile, CueSheetDependencies(catalog, key))
+                : ExportInputs(catalog, key);
+            var version = scope switch
+            {
+                "bgm" when target.ResourceType is "CriWare.Assets.CriAtomAcbAsset" or Worker.SplitAcbType => "bgm/1",
+                "scores" when target.ResourceType == "UnityEngine.TextAsset" => "score/1",
+                "jackets" when target.ResourceType is "UnityEngine.Texture2D" or "UnityEngine.Sprite" => "jacket/2",
+                _ => throw new InvalidDataException("Unexpected asset type")
+            };
             var ids = dependencies.OrderBy(l => l.Id).Select(BundleIdentity.Id).ToArray();
+            if (scope == "bgm") Array.Sort(ids, StringComparer.Ordinal);
             var strong = Wanted(dependencies) != null && dependencies.All(l => l.Options!.Crc != 0);
             // A JP placeholder is only a filename. Its version/hash-specific root must stay in the identity.
             var origin = snapshot.Assets?.BundleRoot ?? snapshot.CdnRoot;
-            var identity = Crypto.Identity(scores ? "score/1" : "jacket/2", origin, key, target.Internal, target.Provider, target.ResourceType,
+            var identity = Crypto.Identity(version, origin, key, target.Internal, target.Provider, target.ResourceType,
                 profile, classDataIdentity, Json.Write(ids), strong ? "" : snapshot.Id);
-            allowed.Add(key);
-            return new { key, identity, dependencies = ids, profile };
+            return new SourceAsset(key, identity, ids, profile);
         }
         catch (InvalidDataException) { return new { key, error = "unsupported" }; }
     }

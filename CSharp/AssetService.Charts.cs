@@ -236,7 +236,7 @@ public sealed partial class AssetService
     {
         var song = ChartMaster.Song(master, charts[0].MusicId, locale);
         var bgm = await ExportKey(snapshot, catalog, $"Cri/Sound/{song.Sheet}", token);
-        var acb = AcbCues.Parse(await ReadCueSheet(snapshot, catalog, $"Cri/Sound/{song.Sheet}", token));
+        var acb = AcbCues.Parse((await ReadCueSheet(snapshot, catalog, $"Cri/Sound/{song.Sheet}", token)).Bytes);
         var cue = acb.TryGetValue(song.Cue, out var c) ? c : throw new InvalidDataException($"{song.Sheet}: cue {song.Cue} missing");
         var layers = await BgmLayers(bgm, acb, cue, token);
         // The key holds the jacket Texture2D (named like the asset) and its Sprite; the stage samples the texture.
@@ -344,13 +344,17 @@ public sealed partial class AssetService
         return lease.Value;
     }
 
-    /// <summary>The ACB bytes of a cue sheet key, from a worker in "acb" mode (nothing is published).</summary>
-    private async Task<byte[]> ReadCueSheet(Snapshot snapshot, Catalog catalog, string key, CancellationToken token)
+    private static Location[] CueSheetDependencies(Catalog catalog, string key)
     {
-        var target = catalog.Target(key); var locations = ExportSelection.Dependencies(catalog, key);
+        var locations = ExportSelection.Dependencies(catalog, key);
         var raw = locations.Where(l => l.Provider == Catalog.Cri).ToArray();
         Require(raw.Length <= 1, "Ambiguous CRI dependencies");
-        if (raw.Length == 1) locations = raw;
+        return raw.Length == 1 ? raw : locations;
+    }
+
+    private async Task<(byte[] Bytes, Source[] Sources)> ReadCueSheet(Snapshot snapshot, Catalog catalog, string key, CancellationToken token)
+    {
+        var target = catalog.Target(key); var locations = CueSheetDependencies(catalog, key);
         var inputBytes = locations.Sum(l => l.Options!.Size);
         Require(inputBytes <= Config.ExpandedBytes, "Dependency set budget");
         using var reservation = await Budget.ReserveAsync(inputBytes + Config.InputBytes + Config.ExpandedBytes, token);
@@ -361,12 +365,16 @@ public sealed partial class AssetService
             Directory.CreateDirectory(stage); var output = Path.Combine(stage, "out");
             Artifact[] files;
             await workers.WaitAsync(token);
-            try { files = await Processes.Worker(new(Config.ForSnapshot(snapshot), target, leases.Select(l => l.Value.Input).ToArray(), output, Mode: "acb"), stage, token); }
+            try
+            {
+                if (updaterSession != null) Interlocked.Increment(ref updaterSession.Extractions);
+                files = await Processes.Worker(new(Config.ForSnapshot(snapshot), target, leases.Select(l => l.Value.Input).ToArray(), output, Mode: "acb"), stage, token);
+            }
             finally { workers.Release(); }
             Require(files.Length == 1 && files[0].Name == Path.GetFileName(files[0].Name), "Invalid cue sheet output");
             var bytes = await File.ReadAllBytesAsync(Path.Combine(output, files[0].Name), token);
-            Require(Convert.ToHexStringLower(SHA256.HashData(bytes)) == files[0].Sha256, "Cue sheet hash mismatch");
-            return bytes;
+            Require(bytes.LongLength == files[0].Bytes && Crypto.Sha256(bytes) == files[0].Sha256, "Cue sheet hash mismatch");
+            return (bytes, leases.Select(l => new Source(l.Value.Input.Location, l.Value.Hash, l.Value.PlainHash)).ToArray());
         }
         finally
         {

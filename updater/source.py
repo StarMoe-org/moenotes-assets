@@ -30,6 +30,9 @@ class AssetSource:
     def plan_scores(self, region, locale, known=None):
         return self.request("plan", scope="scores", region=region, locale=locale, known=known)
 
+    def plan_bgm(self, region, locale, keys, known=None):
+        return self.request("plan", scope="bgm", region=region, locale=locale, keys=keys, known=known)
+
     def extract(self, key):
         result = self.request("extract", key=key)
         files = list(result["files"])

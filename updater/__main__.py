@@ -19,6 +19,7 @@ def main():
     parser = argparse.ArgumentParser(description="Build shared assets and nnnotes music data in isolation.")
     parser.add_argument("--scope", choices=("jackets", "scores", "all"), default="jackets")
     parser.add_argument("--master-root", help="MasterData sync HTTPS root or local mirror with index.json (scores/all)")
+    parser.add_argument("--bgm", action="store_true", help="Read actual BGM lengths from cue sheets (scores/all)")
     parser.add_argument("--deck", action="store_true", help="Measure chart expectations and replay seeds (scores/all)")
     parser.add_argument("--gekisou-aptitude", action="store_true", help="Also measure Gekisou aptitude with --deck")
     parser.add_argument("--stats-cache", type=Path, help="Local ournotes-sim cache directory for --deck")
@@ -35,6 +36,8 @@ def main():
     args = parser.parse_args()
     if args.scope != "jackets" and not args.master_root:
         parser.error("--scope scores/all needs --master-root")
+    if args.bgm and args.scope == "jackets":
+        parser.error("--bgm needs --scope scores/all")
     if args.deck and args.scope == "jackets":
         parser.error("--deck needs --scope scores/all")
     if not args.deck and (args.gekisou_aptitude or args.stats_cache):
@@ -58,7 +61,7 @@ def main():
         pipelines.append(Updater(store, JacketEncoder(), verify=args.verify, allow_tw_ja=args.allow_tw_ja))
     if args.scope in ("scores", "all"):
         deck = musicdata.Deck(aptitude=args.gekisou_aptitude, cache=args.stats_cache) if args.deck else None
-        scores = ScoreUpdater(store, MasterData(args.master_root, deck=args.deck), MusicEncoder(deck), verify=args.verify)
+        scores = ScoreUpdater(store, MasterData(args.master_root, deck=args.deck), MusicEncoder(deck, bgm=args.bgm), verify=args.verify)
         pipelines.append(scores)
     if args.offline:
         report = scores.replay(args.language)

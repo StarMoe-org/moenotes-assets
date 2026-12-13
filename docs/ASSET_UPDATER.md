@@ -2,7 +2,7 @@
 
 截至 2026-12-13，`feat/asset-updater` 的验收基线为 `4d60128`（曲绘、谱面、检查点和合并发布）与 `126a5bc`（普通组卡统计、激奏适性选项和离线升级）。本文记录本地验证结果与后续方案。主站仍沿用现有资源服务和 nnnotes 站点，统一 updater 尚未切换生产流量。
 
-**下一步优先接入 BGM 真实时长。** C# 已能读取歌曲的 ACB。把它接入共享资源管线，既能验证通用导出方案，也能为回放和主站组卡计算器提供必需的歌曲长度。激奏适性的模型误差可以并行排查。
+**BGM 真实时长已接入。** `scores` 和 `all` 可加 `--bgm`，与 `--deck` 独立。默认仍不读取音频。下一步接通回放和主站组卡运行时。
 
 ## 1. 当前能力与边界
 
@@ -67,6 +67,14 @@
 
 **激奏适性仍有上游限制。** 歌曲 `100001` 的四张谱面启用适性后与原版一致。谱面 `10009100` 在排名组合 `[5, 1, 1]` 下出现约 2,353.37 分的误差，超过模型给出的约 2,208.13 分上限。Windows 与 WSL Linux 均已复现。显式启用适性时，模型报错会中止发布。后续修复需重新对照原版、检查误差上限并覆盖整批谱面，保留普通模式的独立验收记录。
 
+### BGM 真实时长
+
+在上述组卡快照的独立副本上，以同一 TW 版本运行 `--scope scores --language zh-cn --language zh-tw --deck --bgm --verify`。两个 Catalog 共下载、提取和解析 101 份 ACB，复用 808 条基础统计与两次组卡检查点，未重跑模型。耗时 158.578 秒。在线去掉 `--verify` 重跑耗时 1.353 秒，版本不变，零刷新、零下载、零提取、零写入。
+
+两份文档各 2,875,050 字节，与 nnnotes 0.2.7 原版读取相同 ACB、母表和原始谱面后导出的结果逐字节一致。101 首歌的 `lengthMs` 范围为 89,447 到 174,345 ms，历史 93 首的四项时长字段也全部一致。摘要及逐首复验见 [BGM 测试](../tests/test_bgm.py)。
+
+[时长管线](../updater/bgm.py) 按母表选择 `Cri/Sound/<sheet>`，按 ACB 摘要和 cue 复用计算。`lengthMs` 取自 CueTable，`samples`、`sampleRate` 和 `durationMs` 来自首条音轨。缺少 cue、版本不一致、时长无效会中止发布。101 份原始 ACB 占 376,645,184 字节，仅供隔离存储复用。离线运行 `--bgm` 需要当前版本已有 BGM 输入。
+
 ## 3. 增量更新、发布与恢复
 
 1. [数据源](../updater/source.py) 按区服和语言取得资源计划。[母表读取器](../updater/master.py) 对照版本、资源版本、JP 资源哈希、清单与表文件摘要。
@@ -93,7 +101,7 @@
 | 工作 | 实现路径 | 验收条件 |
 | --- | --- | --- |
 | 通用资源选择 | 扩展 C# 的 `plan` 和 `extract`，按键前缀、类型和转换器选择输入。明确输出名、媒体类型、大小、摘要和转换版本。扩展 Python 对象类型映射 | 图片、文本、音频、视频各有真实样本。与现有 C# 导出一致。相同输入不重复提取，单项变化只重建受影响的结果 |
-| BGM 时长 | 复用 [ReadCueSheet](../CSharp/AssetService.Charts.cs)，按母表的 cue sheet 和 cue 名取得 ACB。保留 `lengthMs`、`samples`、`sampleRate`、`durationMs`，与 nnnotes `cue_length` 对照 | 101 首歌逐首对照。回放使用正整数 `lengthMs`。缺 cue、时长无效、来源错版均阻止对应回放发布 |
+| BGM 时长 | 已接入 [ReadCueSheet](../CSharp/AssetService.Charts.cs) 和 nnnotes `cue_length` | 简繁 101 首歌通过，其他区服待验收 |
 | 运行时输入和回放 | 复用生成组卡统计时的运行时谱面记录，按需保存规范化母表与音符。调用 nnnotes `replaydata.bundle` 生成 `deck-data.json`、逐谱面文件、标签、引擎文件和 manifest | 404 张谱面与音乐文档逐项对应。校验文件长度和 SHA-256。用主站实际加载器读取组卡数据并播放样例，模拟缺件和版本不匹配 |
 | 音乐站兼容输出 | 生成 `music-data.json`、曲绘、回放引用、压缩版本和归档，完成依赖校验后最后更新 `build.json` | 主站曲目列表、谱面分析、回放与组卡都能读取同一版本。切换中断后旧版本仍可用 |
 
@@ -122,13 +130,14 @@
 
 在资源仓库根目录运行。使用 Python 3.13 和 [固定依赖](../updater/requirements.txt)，S3 测试另需 `moto[s3]==5.2.7`。本机已有虚拟环境时，Windows Git Bash 执行 `source artifacts/updater-venv/Scripts/activate`，WSL Linux 执行 `source artifacts/updater-linux/bin/activate`。用 `python -V` 确认当前解释器为 Python 3.13。
 
-真实快照存放在本机 `artifacts/`，未随仓库分发。下方四个环境变量仅在对应快照可用时设置。没有快照时直接运行最后一行，测试报告会标记跳过的快照用例。
+真实快照存放在本机 `artifacts/`，未随仓库分发。下方环境变量仅在对应快照可用时设置。没有快照时直接运行最后一行，测试报告会标记跳过的快照用例。
 
 ```bash
 python -B -m updater --help
 export MOENOTES_JACKET_SNAPSHOT=artifacts/jacket-check/trial
 export MOENOTES_SCORE_SNAPSHOT=artifacts/score-check
 export MOENOTES_ALL_SNAPSHOT=artifacts/score-check/cold-all
+export MOENOTES_BGM_SNAPSHOT=artifacts/score-check/bgm-trial
 export MOENOTES_DECK_MIRROR=artifacts/score-check/deck-mirror
 python -B -m unittest discover -s tests -v
 ```

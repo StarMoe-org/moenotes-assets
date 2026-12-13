@@ -5,6 +5,7 @@ import zlib
 
 from nnnotes import deckdata
 
+from .bgm import CueSheets, validate_bgm
 from .master import MasterError
 from .music import bindings, check_document, decode_facts
 from .pipeline import SOURCES, Pipeline, check_file, check_inputs, publish_results
@@ -62,7 +63,10 @@ def document_task(scope):
     catalog = {field: origin.get(field) for field in ("region", "client_version", "resource_version",
                                                      "resource_hash", "catalog_sha256")}
     inputs = {sid: [rec["identity"], rec["file"]["sha256"]] for sid, rec in scope["facts"].items()}
-    return dict(recipe=scope["recipe"], catalog=catalog, master=scope["master"], charts=digest(encode(inputs)))
+    task = dict(recipe=scope["recipe"], catalog=catalog, master=scope["master"], charts=digest(encode(inputs)))
+    if scope["recipe"]["bgm"]:
+        task["bgm"] = digest(encode(scope["bgm"]["lengths"]))
+    return task
 
 
 class ScorePublication(Snapshot):
@@ -96,6 +100,8 @@ class ScorePublication(Snapshot):
                     raise IntegrityError("Stats reference a different score")
                 if verify and object_key(fact["file"]) not in self.verified:
                     decode_facts(fact, self.load(fact["file"]), int(sid))
+            if scope["recipe"]["bgm"]:
+                validate_bgm(self, scope["bgm"], verify)
             if "document" in scope:
                 doc = scope["document"]
                 if not scope["facts"] or doc["identity"] != digest(encode(document_task(scope))):
@@ -114,6 +120,9 @@ class ScoreUpdater(Pipeline):
         self.metrics.clear()
         self.metrics.update(score_hits=0, facts_hits=0, document_hits=0, conversions=0, documents=0)
         self.metrics.update(deck_runs=0, deck_hits=0)
+        self.cues = CueSheets(self) if encoder.bgm else None
+        if self.cues:
+            self.metrics.update(acb_hits=0, bgm_reads=0)
         self.measurements = {}
         self.assets = {}
         self.facts = {}
@@ -189,7 +198,7 @@ class ScoreUpdater(Pipeline):
                         entries[key] = dict(asset=old["asset"], retained_from=old.get("retained_from", previous["source"]))
         self.planned.add(origin["metadata_region"])
         origin.update(master_version=plan.get("master_version"), client_version=plan.get("client_version"))
-        return self.derive(language, previous, origin, entries, failures)
+        return self.derive(language, previous, origin, entries, failures, source=source)
 
     def fact(self, row, key, asset):
         ref = original(asset)
@@ -208,7 +217,8 @@ class ScoreUpdater(Pipeline):
 
     def measure(self, task, scope, snapshot, facts):
         # Catalog hashes and locale differ even when all model inputs are identical.
-        identity = digest(encode({k: task[k] for k in ("recipe", "master", "charts")}))
+        recipe = dict(task["recipe"], bgm=False)
+        identity = digest(encode(dict(recipe=recipe, master=task["master"], charts=task["charts"])))
         cached = self.cached("deck", identity, self.measurements)
         if cached:
             data = self.pub.load(cached["file"])
@@ -236,8 +246,9 @@ class ScoreUpdater(Pipeline):
         stats = pending = None
         if self.encoder.deck:
             stats, pending = self.measure(task, scope, snapshot, facts)
-        data = self.encoder.build(scope["source"], snapshot, facts, stats)
-        check_document(data, scope["source"], snapshot, facts, self.encoder.deck)
+        lengths = scope.get("bgm", {}).get("lengths")
+        data = self.encoder.build(scope["source"], snapshot, facts, stats, lengths)
+        check_document(data, scope["source"], snapshot, facts, self.encoder.deck, lengths)
         if pending:
             ref = self.pub.blob(deckdata.encode(stats), JSON)
             self.measurements[pending] = self.pub.checkpoint("deck", pending, dict(identity=pending, file=ref))
@@ -246,7 +257,7 @@ class ScoreUpdater(Pipeline):
         self.documents[identity] = self.pub.checkpoint("document", identity, record)
         return record
 
-    def derive(self, language, previous, origin, entries, failures, *, offline=False):
+    def derive(self, language, previous, origin, entries, failures, *, source=None, offline=False):
         scope = dict(source=origin, entries=entries, facts={}, failures=failures, recipe=self.encoder.document_recipe)
         try:
             scope["master"] = self.master.describe(origin)
@@ -255,15 +266,20 @@ class ScoreUpdater(Pipeline):
                 current = scope["master"]
                 if old != dict(current, files=old["files"]) or not old["files"].items() <= current["files"].items():
                     raise MasterError("Offline mirror differs from the published music snapshot")
+            if self.cues:
+                try:
+                    scope["bgm"] = self.cues.prepare(source, origin, previous, scope["master"])
+                except SourceError as error:
+                    raise IntegrityError("BGM source failed before publication") from error
             if (not failures and not previous.get("failures") and "document" in previous
-                    and all(scope[k] == previous.get(k) for k in ("source", "master", "recipe", "entries"))):
+                    and all(scope.get(k) == previous.get(k) for k in ("source", "master", "recipe", "entries", "bgm"))):
                 self.metrics["facts_hits"] += len(previous["facts"])
                 self.metrics["document_hits"] += 1
                 return previous
             snapshot = self.master.load(origin)
             rows = bindings(snapshot.tables)
         except (MasterError, KeyError, ValueError, TypeError) as error:
-            if offline or self.encoder.deck:
+            if offline or self.encoder.deck or self.cues:
                 raise
             failures["$master"] = dict(stage="master", error=type(error).__name__)
         else:
@@ -283,12 +299,13 @@ class ScoreUpdater(Pipeline):
                 try:
                     scope["document"] = self.document(scope, snapshot)
                 except CONVERSION_ERRORS as error:
-                    if self.encoder.deck:
-                        raise IntegrityError("Deck conversion failed before publication") from error
+                    if self.encoder.deck or self.cues:
+                        stage = "Deck" if self.encoder.deck else "BGM"
+                        raise IntegrityError(f"{stage} conversion failed before publication") from error
                     failures["$document"] = dict(stage="document", error=type(error).__name__)
         if "document" not in scope:
-            if self.encoder.deck:
-                raise IntegrityError("Deck requires all referenced charts")
+            if self.encoder.deck or self.cues:
+                raise IntegrityError("Deck and BGM modes require all referenced charts")
             held = previous.get("document") or previous.get("previous_document")
             if held:
                 scope["previous_document"] = held

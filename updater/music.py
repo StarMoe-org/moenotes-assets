@@ -4,6 +4,7 @@ from importlib.metadata import version
 
 from nnnotes import deckdata, musicdata
 
+from .bgm import music_sounds
 from .publication import IntegrityError, checked_hash, digest, encode
 
 
@@ -42,7 +43,7 @@ def metadata(origin, snapshot):
                 master_source=snapshot.source, master_version=snapshot.version)
 
 
-def check_document(data, origin, snapshot, facts, deck=None):
+def check_document(data, origin, snapshot, facts, deck=None, lengths=None):
     doc = json.loads(data)
     provenance = doc["provenance"]
     catalog = provenance["catalog"]
@@ -63,6 +64,7 @@ def check_document(data, origin, snapshot, facts, deck=None):
     rows = sorted(snapshot.tables["MasterLiveMusic"], key=lambda row: row["_id"])
     if len(doc["songs"]) != len(rows):
         raise MusicError("Incomplete song list")
+    sounds = music_sounds(snapshot.tables) if lengths is not None else None
     for row, song in zip(rows, doc["songs"], strict=True):
         expected = []
         for d in musicdata.DIFFICULTIES:
@@ -74,6 +76,11 @@ def check_document(data, origin, snapshot, facts, deck=None):
                          or not deck.aptitude and stats["gekisouAptitude"] is not None):
                 raise MusicError("Incomplete deck statistics")
             expected.append({"difficulty": d, **facts[sid], "deck": stats})
+        if lengths is not None:
+            sheet, cue = sounds[row["_musicSoundID"]]
+            expected_bgm = dict(soundId=row["_musicSoundID"], cueSheet=sheet, cue=cue, length=lengths[sheet][cue])
+            if song["bgm"] != expected_bgm:
+                raise MusicError("Unexpected BGM binding or length")
         if song["id"] != row["_id"] or song["charts"] != expected:
             raise MusicError("Music document does not match its charts")
 
@@ -101,14 +108,15 @@ def attach_deck(doc, snapshot, deck, stats):
 
 
 class MusicEncoder:
-    def __init__(self, deck=None):
+    def __init__(self, deck=None, *, bgm=False):
         self.deck = deck
+        self.bgm = bgm
         versions = {name: version(name) for name in ("nnnotes", "numpy")}
         if versions["nnnotes"] != "0.2.7":
             raise RuntimeError("Install updater/requirements.txt")
         self.recipe = {"stage": "nnnotes.musicdata.chart_facts/1", **versions}
         self.document_recipe = {"stage": "nnnotes.musicdata.build/1", "format": musicdata.FORMAT,
-                                "facts": self.recipe, "deck": False, "bgm": False, "full": False}
+                                "facts": self.recipe, "deck": False, "bgm": bgm, "full": False}
         if deck:
             self.document_recipe["deck"] = dict(model=deck.info(), seeds=deck.seeds, aptitude=deck.aptitude)
 
@@ -123,14 +131,15 @@ class MusicEncoder:
                           exporter=dict(name="nnnotes", version=self.recipe["nnnotes"], chartFormat=deckdata.CHART_FORMAT))
         return self.deck.stats(deckdata.build(snapshot.tables, records, provenance))
 
-    def build(self, origin, snapshot, facts, measurements=None):
+    def build(self, origin, snapshot, facts, measurements=None, lengths=None):
         # nnnotes.build doesn't accept precomputed facts. Let it build all non-chart fields,
         # then reattach the original master rows and ordered difficulties without reparsing scores.
         tables = snapshot.tables
         songs = {song["_id"]: song for song in tables["MasterLiveMusic"]}
         columns = {f"_{d}ID" for d in musicdata.DIFFICULTIES}
         metadata_rows = [{k: v for k, v in song.items() if k not in columns} for song in songs.values()]
-        doc = musicdata.build({**tables, "MasterLiveMusic": metadata_rows}, snapshot.shas, None, None,
+        bgm = (lambda sheet, cue: lengths[sheet][cue]) if self.bgm else None
+        doc = musicdata.build({**tables, "MasterLiveMusic": metadata_rows}, snapshot.shas, None, bgm,
                               **metadata(origin, snapshot))
         for song in doc["songs"]:
             row = songs[song["id"]]
