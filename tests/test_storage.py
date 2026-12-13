@@ -19,7 +19,7 @@ except ModuleNotFoundError:
 
 KEY = "manifests/jp.json"
 INVALID_KEYS = ("", "/bad", "bad/", "a//b", "./x", "../x", "a/../b", "a\\b", "C:/file",
-                "a:b", "aux.txt", "a./b", "a\0b", ".storage.lock", ".STORAGE.LOCK", "a/%2e%2e/b")
+                "a:b", "aux.txt", "a./b", "a /b", " a/b", "a /../b", "a\0b", ".storage.lock", ".STORAGE.LOCK", "a/%2e%2e/b")
 
 
 def _compete(root, start, data, expected):

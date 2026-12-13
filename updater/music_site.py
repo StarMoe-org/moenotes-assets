@@ -190,8 +190,10 @@ def publish(store, language, output, *, require_root=False):
         raise ValueError("Expected an existing store and an independent output directory")
     source, site = LocalStore(store), LocalStore(output)
     previous = site.read(MARKER)
-    if previous and not json.loads(previous[0]).get("siteRoot"):
-        raise IntegrityError("Output already contains a different site")
+    if previous:
+        old = json.loads(previous[0])
+        if not old.get("siteRoot") or old.get("format") != "moenotes.music-data-build/1":
+            raise IntegrityError("Output already contains a different site")
     initial_root = source.read(ROOT)
     root_revision, _ = root_pointer(initial_root)
     if root_revision:

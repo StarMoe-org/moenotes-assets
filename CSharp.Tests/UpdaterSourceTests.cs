@@ -26,6 +26,39 @@ public class UpdaterSourceTests(ITestOutputHelper log)
         }
     }
 
+    [PythonFact]
+    public async Task VerifiesSharedChartAndModelSite()
+    {
+        using var dir = new TempDirectory();
+        var root = Path.Combine(dir.Path, "site");
+        ChartSiteTests.WriteBase(root);
+        File.WriteAllText(Path.Combine(dir.Path, Live2DModel.SummaryFile), """{"canvas":{},"textures":[],"nodes":1}""");
+        File.WriteAllText(Path.Combine(dir.Path, "model.json"), """{"format":1}""");
+        ModelSite.Ingest(root, "m", "Character/Live2D/001_adv/m/model/m", dir.Path, ["model.json"], null, "fixture");
+        ChartSite.WriteIndex(root);
+        var start = new ProcessStartInfo(Environment.GetEnvironmentVariable("MOENOTES_UPDATER_PYTHON")!)
+        {
+            WorkingDirectory = Path.GetFullPath("../../../..", AppContext.BaseDirectory),
+            UseShellExecute = false,
+            RedirectStandardError = true
+        };
+        start.ArgumentList.Add("-B");
+        start.ArgumentList.Add("-c");
+        start.ArgumentList.Add("""
+            import sys
+            from pathlib import Path
+            from updater.player_site import verify
+            files, counts = verify(Path(sys.argv[1]))
+            assert counts == {'charts': 2, 'models': 1}
+            assert 'models/m.json' in files and 'charts/100001_expert.json' in files
+            """);
+        start.ArgumentList.Add(root);
+        using var process = Process.Start(start)!;
+        var stderr = process.StandardError.ReadToEndAsync();
+        await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(30));
+        Assert.True(process.ExitCode == 0, await stderr);
+    }
+
     [Fact]
     public async Task RejectsUnplannedKeysAndPreservesServerData()
     {

@@ -15,7 +15,7 @@ def _validate_key(key: str) -> None:
     if not isinstance(key, str):
         raise ValueError("Invalid object key")
     for part in key.split("/"):
-        if not re.fullmatch(r"[\w-][\w.-]*", part) or ntpath.isreserved(part):
+        if not re.fullmatch(r"[\w-][\w. -]*", part) or ntpath.isreserved(part):
             raise ValueError("Invalid object key")
 
 

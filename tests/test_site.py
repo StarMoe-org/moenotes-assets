@@ -1,0 +1,196 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from tests.test_music_site import LANGUAGE, JACKET, SCORE, snapshot
+from updater import music_site, release, site
+from updater.assets import AssetPublication
+from updater.publication import IntegrityError, Publication, digest
+from updater.scores import ScorePublication
+from updater.storage import Conflict, LocalStore
+
+
+def sample(language, key, name, data, converter="text"):
+    media = {"text": "application/json", "image": "image/png", "audio": "audio/mp4"}[converter]
+    ref = dict(sha256=digest(data), bytes=len(data), media_type=media)
+    entry = dict(converter=converter, files={name: ref})
+    return SimpleNamespace(collection="assets", languages={language: dict(entries={key: entry})})
+
+
+class RouteTests(unittest.TestCase):
+    def test_region_and_language_collisions(self):
+        script = "Adv/Episode/demo/demo-Text"
+        pubs = []
+        for language in site.SOURCES:
+            for key, name, converter in [(script, "demo-Text.json", "text"), (SCORE, "0001_00.json", "text"),
+                                          (JACKET, "cover 1_0.png", "image"), ("Cri/Sound/song", "song.m4a", "audio")]:
+                pubs.append(sample(language, key, name, language.encode(), converter))
+        paths = site.routes(reversed(pubs))
+        for lang, prefix in [("zh-cn", "zh-Hans"), ("zh-tw", "zh-Hant"), ("ja-jp", "jp/ja"),
+                             ("en-us", "en/en"), ("ko-kr", "kr/ko")]:
+            for name in [f"{lang}/{JACKET}/cover 1_0.png", f"{prefix}/{script}/demo-Text.json",
+                         f"{prefix}/{SCORE}/0001_00.json", f"{prefix}/Cri/Sound/song/song.m4a"]:
+                self.assertEqual(paths[name]["sha256"], digest(lang.encode()))
+        self.assertEqual(paths[f"en/zh-Hans/{SCORE}/0001_00.json"], paths[f"en/en/{SCORE}/0001_00.json"])
+        self.assertEqual(paths["kr/en/Cri/Sound/song/song.m4a"], paths["kr/ko/Cri/Sound/song/song.m4a"])
+        self.assertNotIn(f"en/zh-Hans/{script}/demo-Text.json", paths)
+        self.assertNotIn(f"en/{script}/demo-Text.json", paths)
+        self.assertNotIn(f"ja-jp/{SCORE}/0001_00.json", paths)
+
+    def test_reject_conflicts_and_unsafe_paths(self):
+        one = sample(LANGUAGE, SCORE, "a.json", b"a")
+        self.assertEqual(site.routes([one, one]), site.routes([one]))
+        for name in ("a.json", "A.json", "../a.json", "aux.json"):
+            with self.subTest(name=name), self.assertRaises((IntegrityError, ValueError)):
+                site.routes([one, sample(LANGUAGE, SCORE, name, b"b")])
+
+
+class SiteTests(unittest.TestCase):
+    def setUp(self):
+        base = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.root, self.output = base / "store", base / "site"
+        self.store = LocalStore(self.root)
+        scores, self.jackets = snapshot(self.store)
+        self.stage(ScorePublication(self.store), scores)
+        self.stage(Publication(self.store), self.jackets)
+
+    def stage(self, pub, scope):
+        pub.activate(pub.stage({LANGUAGE: scope}))
+
+    def export(self):
+        return site.publish(self.root, self.output)
+
+    def change(self):
+        pub = AssetPublication(self.store)
+        key = "Adv/Episode/demo/demo-Text"
+        ref = pub.blob(b"[]", "application/json")
+        entry = dict(key=key, converter="text", files={"demo-Text.json": ref})
+        self.stage(pub, dict(source=self.jackets["source"], entries={key: entry},
+                             groups=[dict(converter="text", prefix="Adv/", keys=[key])]))
+        return release.publish(self.store)
+
+    def test_pinned_urls_index_zero_writes_and_rollback(self):
+        with self.assertRaises(IntegrityError):
+            self.export()
+        root = release.publish(self.store)
+        old = self.export()
+        with self.assertRaises(IntegrityError):
+            music_site.publish(self.root, LANGUAGE, self.output)
+        with patch.object(LocalStore, "write", side_effect=AssertionError("unexpected write")):
+            self.assertFalse(self.export()["published"])
+        self.change()
+        new = self.export()
+        self.assertNotEqual(old["siteRoot"], new["siteRoot"])
+        self.assertEqual(new["servers"], {"tw": "music/zh-tw"})
+        directory = self.output / new["siteRoot"]
+        raw = (directory / "index.json").read_bytes()
+        self.assertEqual(new["siteRoot"], "versions/" + digest(raw))
+        for name, sha in json.loads(raw)["files"].items():
+            self.assertEqual(digest((directory / name).read_bytes()), sha)
+        script = "zh-Hant/Adv/Episode/demo/demo-Text/demo-Text.json"
+        self.assertEqual((directory / script).read_bytes(), b"[]")
+        self.assertFalse((self.output / old["siteRoot"] / script).exists())
+        release.publish(self.store, root["revision"])
+        self.assertEqual(self.export(), dict(old, generation=3))
+
+    def test_corruption_interruption_and_root_race_preserve_pointer(self):
+        old = release.publish(self.store)
+        self.export()
+        marker = self.output / "build.json"
+        before = marker.read_bytes()
+        self.change()
+        with patch.object(site, "immutable", side_effect=OSError), self.assertRaises(OSError):
+            self.export()
+        self.assertEqual(marker.read_bytes(), before)
+        write = site.immutable
+
+        def switch(target, name, data):
+            write(target, name, data)
+            if name.endswith("/index.json"):
+                release.publish(self.store, old["revision"])
+
+        with patch.object(site, "immutable", switch), self.assertRaises(Conflict):
+            self.export()
+        self.assertEqual(marker.read_bytes(), before)
+        release.publish(self.store)
+        next(self.output.rglob("demo-Text.json")).write_bytes(b"damaged")
+        with self.assertRaises(IntegrityError):
+            self.export()
+        self.assertEqual(marker.read_bytes(), before)
+
+    def player(self):
+        folder = self.output.parent / "player"
+        store = LocalStore(folder)
+        data = b"{}"
+        name = f"assets/{digest(data)}.json"
+        store.write(name, data)
+        store.write("assets/unused.bin", b"unused")
+        direct = dict(asset=name, size=2)
+        parts = dict(size=len(b'{"a":{},"b":{}}'), parts=[["a", name, 2], ["b", name, 2]])
+        chart = dict(musicId=1, difficulty="easy")
+        model = dict(id="m", key="Character/Live2D/001_adv/m/model/m")
+        for kind, key, fields, files in [("charts", "1_easy", chart, {"live.json": direct}),
+                                          ("models", "m", model, {"model.json": direct, "m.prefab.json": parts})]:
+            path = f"{kind}/{key}.json"
+            row = dict(fields, id=key, manifest=path, files=len(files), bytes=sum(f["size"] for f in files.values()))
+            store.write(path, json.dumps(dict(fields, format=2, files=files)).encode())
+            store.write(kind + ".json", json.dumps({"format": 2, kind: [row]}).encode())
+        return folder, name
+
+
+    def test_player_pins_verified_files_and_rejects_damage(self):
+        release.publish(self.store)
+        before = self.export()
+        folder, name = self.player()
+        def export():
+            return site.publish(self.root, self.output, player=folder)
+        marker = export()
+        self.assertNotEqual(before["siteRoot"], marker["siteRoot"])
+        self.assertEqual(marker["player"], dict(path="chart-site", models=1, charts=1))
+        target = self.output / marker["siteRoot"] / "chart-site"
+        self.assertEqual((target / name).read_bytes(), b"{}")
+        self.assertFalse((target / "assets/unused.bin").exists())
+        with patch.object(LocalStore, "write", side_effect=AssertionError("unexpected write")):
+            self.assertFalse(export()["published"])
+        with self.assertRaises(IntegrityError):
+            self.export()
+        models = folder / "models.json"
+        saved = models.read_bytes()
+        models.unlink()
+        with self.assertRaisesRegex(IntegrityError, "player models"):
+            export()
+        models.write_bytes(saved)
+        for content in (b"[]", None):
+            if content is None:
+                (folder / name).unlink()
+            else:
+                (folder / name).write_bytes(content)
+            with self.assertRaises(IntegrityError):
+                export()
+        self.assertEqual(json.loads((self.output / "build.json").read_bytes())["siteRoot"], marker["siteRoot"])
+
+
+    def test_player_rejects_broken_parts_indices_and_swapped_manifests(self):
+        folder, name = self.player()
+        for path, old, new in [("models/m.json", '"b",', '"a",'), ("models/m.json", '"size": 15', '"size": 16'),
+                               ("models/m.json", name, "../outside"), ("charts.json", "charts/1_easy", "charts/2_easy"),
+                               ("charts/1_easy.json", "easy", "hard"), ("models.json", '"format": 2', '"format": 3')]:
+            with self.subTest(change=new):
+                file = folder / path
+                data = file.read_text()
+                self.assertIn(old, data)
+                file.write_text(data.replace(old, new))
+                with self.assertRaises(IntegrityError):
+                    site.player_site.verify(folder)
+                file.write_text(data)
+
+    def test_refuses_overlapping_or_unrelated_output(self):
+        with self.assertRaises(ValueError):
+            site.publish(self.root, self.root / "bad")
+        self.output.mkdir()
+        (self.output / "build.json").write_bytes(b"{}")
+        with self.assertRaises(IntegrityError):
+            self.export()

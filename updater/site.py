@@ -1,0 +1,145 @@
+"""Export one immutable asset and music site from the active publication root."""
+import argparse
+import json
+import sys
+from pathlib import Path
+
+from . import player_site
+from .assets import check_output
+from .music_site import MARKER, immutable, outputs
+from .pipeline import SOURCES
+from .publication import ROOT, IntegrityError, digest, encode, root_collections, root_pointer
+from .release import COLLECTIONS, validate_assets
+from .storage import Conflict, LocalStore, _validate_key
+
+
+FORMAT = "moenotes.site/1"
+LOCALES = [locale for region, locale in SOURCES.values()]
+
+
+def routes(publications):
+    files = {}
+    spellings = {}
+    shared = {}
+
+    def add(path, ref):
+        _validate_key(path)
+        if spellings.setdefault(path.casefold(), path) != path or files.setdefault(path, ref) != ref:
+            raise IntegrityError(f"Conflicting release path: {path}")
+
+    for pub in publications:
+        for language, scope in pub.languages.items():
+            region, locale = SOURCES[language]
+            prefix = "" if region == "tw" else region + "/"
+            for key, entry in scope["entries"].items():
+                if pub.collection == "assets":
+                    asset, converter = entry, entry["converter"]
+                else:
+                    asset = entry["asset"]
+                    converter = "image" if pub.collection == "jackets" else "text"
+                for name, ref in asset["files"].items():
+                    check_output(converter, name, ref)
+                    suffix = f"/{key}/{name}"
+                    add(prefix + locale + suffix, ref)
+                    if converter == "image":
+                        add(language + suffix, ref)
+                    if converter in ("audio", "video") or key.startswith(("Live/MusicScore/", "Image/Jacket/")):
+                        shared.setdefault((region, suffix), {})[locale] = ref
+
+    # The UI can request a score or a clip in another UI language, within the same catalog region.
+    for (region, suffix), choices in shared.items():
+        if region == "jp":
+            continue
+        prefix = "" if region == "tw" else region + "/"
+        default = next(choices[locale] for locale in LOCALES if locale in choices)
+        for locale in LOCALES:
+            add(prefix + locale + suffix, choices.get(locale, default))
+    return files
+
+
+def publish(store, output, *, player=None):
+    if not store.is_dir() or store.resolve().is_relative_to(output.resolve()) or output.resolve().is_relative_to(store.resolve()):
+        raise ValueError("Expected an existing store and an independent output directory")
+    if player is not None and (player.resolve().is_relative_to(output.resolve()) or output.resolve().is_relative_to(player.resolve())):
+        raise ValueError("Expected independent player input and output directories")
+    source, site = LocalStore(store), LocalStore(output)
+    previous = site.read(MARKER)
+    old = json.loads(previous[0]) if previous else {}
+    if previous and old.get("format") != FORMAT:
+        raise IntegrityError("Output already contains a different site")
+    prior_player = old.get("player", {})
+    if prior_player and player is None:
+        raise IntegrityError("Missing previously included player site")
+    initial = source.read(ROOT)
+    root, generation = root_pointer(initial)
+    if not root:
+        raise IntegrityError("Missing publication root")
+    refs = root_collections(source, root)
+    pubs = {cls.collection: cls(source, revision=refs[cls.collection]) for cls in COLLECTIONS if cls.collection in refs}
+    scores, jackets = pubs["scores"], pubs["jackets"]
+    if not scores.languages or scores.languages.keys() != jackets.languages.keys():
+        raise IntegrityError("Expected matching music languages")
+    validate_assets(scores, pubs.get("assets"))
+    paths = routes(pubs.values())
+    music = {}
+    servers = {}
+    data = {}
+    for language, (region, _) in SOURCES.items():
+        if language not in scores.languages:
+            continue
+        _, files = outputs(scores, jackets, language, root)
+        music[language] = f"music/{language}"
+        servers.setdefault(region, music[language])
+        data.update({f"{music[language]}/{name}": value for name, value in files.items()})
+    hashes = {name: ref["sha256"] for name, ref in paths.items()}
+    hashes.update({name: digest(value) for name, value in data.items()})
+    player_files = {}
+    extra = {}
+    if player is not None:
+        player_files, counts = player_site.verify(player)
+        for kind in ("charts", "models"):
+            if prior_player.get(kind) and not counts.get(kind):
+                raise IntegrityError(f"Missing previously included player {kind}")
+        hashes.update({f"chart-site/{name}": sha for name, sha in player_files.items()})
+        extra["player"] = dict(path="chart-site", **counts)
+    index = encode(dict(format=FORMAT, root=root, music=music, servers=servers, files=hashes, **extra))
+    directory = f"versions/{digest(index)}"
+    for name, ref in paths.items():
+        immutable(site, f"{directory}/{name}", scores.load(ref))
+    for name, value in data.items():
+        immutable(site, f"{directory}/{name}", value)
+    for name, sha in player_files.items():
+        value = player_site.read_file(player, name)
+        if digest(value) != sha:
+            raise Conflict(f"Player file changed during export: {name}")
+        immutable(site, f"{directory}/chart-site/{name}", value)
+    immutable(site, f"{directory}/index.json", index)
+    marker = dict(format=FORMAT, root=root, generation=generation, siteRoot=directory, music=music,
+                  servers=servers, assets=len(paths), files=len(hashes), **extra)
+    if source.read(ROOT) != initial:
+        raise Conflict("Root changed during export")
+    encoded = encode(marker)
+    changed = not previous or previous[0] != encoded
+    if changed:
+        site.write(MARKER, encoded, previous[1] if previous else None)
+    elif site.read(MARKER) != previous:
+        raise Conflict("Site changed during export")
+    return dict(marker, published=changed)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--store", required=True, type=Path)
+    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--player", type=Path, help="Include an existing local format 2 chart/model site")
+    args = parser.parse_args()
+    try:
+        print(json.dumps(publish(args.store, args.output, player=args.player), sort_keys=True))
+    except Exception as error:
+        print(f"Site export aborted ({type(error).__name__}): {error}", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

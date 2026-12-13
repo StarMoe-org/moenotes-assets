@@ -21,6 +21,11 @@ def validate(jackets, scores, assets=None):
         raise IntegrityError("Expected matching, nonempty jacket and score languages")
     for language in languages:
         verified_music(scores, jackets, language)
+    validate_assets(scores, assets)
+
+
+def validate_assets(scores, assets):
+    languages = scores.languages.keys()
     if assets is not None:
         if not assets.languages or not assets.languages.keys() <= languages:
             raise IntegrityError("Missing music source for assets")

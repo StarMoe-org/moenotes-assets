@@ -329,7 +329,7 @@ public sealed class ChartSiteTests
         ? File.ReadAllText(Path.Combine(site.Root, (string)entry["asset"]!)) : RawJoin(site, entry.AsObject()))!;
 
     /// Writes an nnnotes-style site: content-addressed assets, split scene.json, filtered shader indexes.
-    static void WriteBase(string root)
+    internal static void WriteBase(string root)
     {
         Directory.CreateDirectory(Path.Combine(root, "assets")); Directory.CreateDirectory(Path.Combine(root, "charts"));
         JsonObject Put(string path, byte[] data)
