@@ -24,6 +24,7 @@ public static class Worker
         public WorkerJob Job { get; } = job;
         public List<Artifact> Files { get; } = [];
         public List<string> EmbeddedMedia { get; } = [];
+        public (string Png, TextureFile Texture)? Jacket { get; set; }
         private long total;
         public string PathFor(string extension) => Path.Combine(Job.Output, $"{Files.Count:D5}.{extension}");
         public void Add(string path, string label, string mime, object? metadata = null)
@@ -33,10 +34,10 @@ public static class Worker
             using var stream = File.OpenRead(path);
             Files.Add(new(Path.GetFileName(path), label, mime, size, Convert.ToHexStringLower(SHA256.HashData(stream)), metadata));
         }
-        public void Bytes(byte[] data, string extension, string label, string mime)
+        public void Bytes(byte[] data, string extension, string label, string mime, object? metadata = null)
         {
             Require(data.LongLength <= Job.Config.OutputBytes - total, "Output budget");
-            var path = PathFor(extension); File.WriteAllBytes(path, data); Add(path, label, mime);
+            var path = PathFor(extension); File.WriteAllBytes(path, data); Add(path, label, mime, metadata);
         }
     }
     public static async Task<Artifact[]> Run(WorkerJob job, CancellationToken token = default)
@@ -52,6 +53,13 @@ public static class Worker
             await CriMedia.Export(inputs[0].Path, output, token);
         }
         else Unity(job, output);
+        // Append the private input last to preserve the public file names and collision suffixes.
+        if (output.Jacket is { } jacket)
+        {
+            var texture = jacket.Texture;
+            output.Bytes(texture.pictureData, "astc", jacket.Png, "application/x-unity-astc",
+                new { width = texture.m_Width, height = texture.m_Height, format = texture.m_TextureFormat });
+        }
         foreach (var path in output.EmbeddedMedia) await CriMedia.Export(path, output, token);
         Require(output.Files.Count > 0, "No supported outputs"); return output.Files.ToArray();
     }
@@ -198,9 +206,15 @@ public static class Worker
                     try { var text = new UTF8Encoding(false, true).GetString(data); ext = text.StartsWith("#TITLE ", StringComparison.Ordinal) ? "sus" : "txt"; mime = "text/plain; charset=utf-8"; }
                     catch (DecoderFallbackException) { }
                 }
-                output.Bytes(data, ext, label, mime); break;
+                output.Bytes(data, ext, label, mime);
+                // nnnotes hashes the TextAsset as shipped, including the original gzip header.
+                if (output.Job.Mode == "score" && !ReferenceEquals(raw, data))
+                    output.Bytes(raw, "gz", label, "application/gzip");
+                break;
             case AssetClassID.Texture2D:
-                var texture = Texture(asset, output.Job.Config); WriteImage(output, label, texture.Pixels, texture.Width, texture.Height); break;
+                var music = output.Job.Mode == "jacket" && output.Job.Target.Key.Count(c => c == '/') == 2;
+                var texture = Texture(asset, output.Job.Config, music ? output : null);
+                WriteImage(output, label, texture.Pixels, texture.Width, texture.Height); break;
             case AssetClassID.Sprite:
                 ExportSprite(manager, asset, output, label); break;
             case AssetClassID.SpriteAtlas:
@@ -267,7 +281,7 @@ public static class Worker
         Require(bytes.AsSpan().StartsWith("@UTF"u8) || bytes.AsSpan().StartsWith("CRID"u8), "Unsupported embedded CRI container");
         return bytes;
     }
-    internal static (byte[] Pixels, int Width, int Height) Texture(AssetExternal asset, Config config)
+    internal static (byte[] Pixels, int Width, int Height) Texture(AssetExternal asset, Config config, Output? jacket = null)
     {
         var texture = TextureFile.ReadTextureFile(asset.baseField);
         var width = texture.m_Width; var height = texture.m_Height;
@@ -276,6 +290,11 @@ public static class Worker
         {
             Require(texture.m_StreamData.size <= config.ExpandedBytes && asset.file.parentBundle != null, "Missing texture stream");
             Require(texture.SetPictureDataFromBundle(asset.file.parentBundle), "Texture stream not found in bundle");
+        }
+        if (jacket != null && texture.m_TextureFormat is >= 48 and <= 59)
+        {
+            Require(jacket.Jacket == null, "Ambiguous ASTC jacket texture");
+            jacket.Jacket = (Path.GetFileName(jacket.PathFor("png")), texture);
         }
         var pixels = texture.DecodeTextureRaw(texture.pictureData, false);
         Require(pixels != null && pixels.Length == checked(width * height * 4), "Unsupported texture format");

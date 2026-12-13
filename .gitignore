@@ -8,3 +8,4 @@
 /artifacts/
 /CSharp/data/
 /config.docker.toml
+__pycache__/

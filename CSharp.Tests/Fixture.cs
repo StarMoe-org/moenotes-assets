@@ -24,6 +24,8 @@ internal static class Fixture
         using var gz = new MemoryStream(); using (var zip = new GZipStream(gz, CompressionLevel.Optimal, true)) zip.Write(body ?? Body);
         using var text = new MemoryStream(); using var tw = new BinaryWriter(text); String(tw, "fixture"); tw.Write((int)gz.Length); tw.Write(gz.ToArray());
         if (objectData != null) { text.SetLength(0); text.Write(objectData); }
+        // The following AssetBundle uses aligned strings regardless of the gzip payload length.
+        while (text.Position % 4 != 0) tw.Write((byte)0);
         using var bundle = new MemoryStream(); using var bw = new BinaryWriter(bundle);
         String(bw, "fixture"); bw.Write(0); bw.Write(1); String(bw, Internal); bw.Write(0); bw.Write(0); bw.Write(0); bw.Write(7L); bw.Write(new byte[20]); bw.Write(0); String(bw, "fixture"); bw.Write(0); bw.Write((byte)0);
         using var meta = new MemoryStream(); using var mw = new BinaryWriter(meta); mw.Write(Encoding.ASCII.GetBytes("6000.3.12f1\0")); mw.Write(13); mw.Write((byte)0); mw.Write(2);
@@ -53,12 +55,21 @@ internal static class Fixture
     public static void Be(Stream stream, ulong n) { Span<byte> b = stackalloc byte[8]; BinaryPrimitives.WriteUInt64BigEndian(b, n); stream.Write(b); }
     public static void Be(Stream stream, uint n) { Span<byte> b = stackalloc byte[4]; BinaryPrimitives.WriteUInt32BigEndian(b, n); stream.Write(b); }
     public static void Be(Stream stream, ushort n) { Span<byte> b = stackalloc byte[2]; BinaryPrimitives.WriteUInt16BigEndian(b, n); stream.Write(b); }
-    public static byte[] Catalog(int size, uint crc, string bundleProvider = MoenotesAssets.Catalog.Crypt, string type = "UnityEngine.TextAsset", string internalId = "https://dummy.net/asset/Android/fixture.bundle")
+    public static byte[] Catalog(int size, uint crc, string bundleProvider = MoenotesAssets.Catalog.Crypt, string type = "UnityEngine.TextAsset", string internalId = "https://dummy.net/asset/Android/fixture.bundle", string assetKey = Key, string? jacketKey = null)
     {
         var b = new Bin(); var hash = b.Put(Enumerable.Repeat((byte)1, 16).ToArray()); var bn = b.String("fixture"); var common = b.Words(0, 0); var opt = b.Words(hash, bn, crc, (uint)size, common); var ot = b.Type("UnityEngine.ResourceManagement.ResourceProviders.AssetBundleRequestOptions"); var extra = b.Words(ot, opt);
         var bk = b.String("fixture.bundle"); var bi = b.String(internalId); var bp = b.String(bundleProvider); var bt = b.Type("UnityEngine.ResourceManagement.ResourceProviders.IAssetBundleResource"); var bundle = b.Words(bk, bi, bp, uint.MaxValue, 0, extra, bt);
-        var key = b.String(Key); var inner = b.String(Internal); var provider = b.String("UnityEngine.ResourceManagement.ResourceProviders.BundledAssetProvider"); var deps = b.Array(bundle); var target = b.Type(type); var loc = b.Words(key, inner, provider, deps, 0, uint.MaxValue, target);
-        var kt = b.Type("System.String"); var ks = b.String(Key); var kv = b.Words(ks, 0); var k = b.Words(kt, kv); var ls = b.Array(loc); var keys = b.Array(k, ls); var bytes = b.Bytes(); BinaryPrimitives.WriteUInt32LittleEndian(bytes, 0x0de38942); BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(4), 2); BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(8), keys); return bytes;
+        var key = b.String(assetKey); var inner = b.String(Internal); var provider = b.String("UnityEngine.ResourceManagement.ResourceProviders.BundledAssetProvider"); var deps = b.Array(bundle); var target = b.Type(type); var loc = b.Words(key, inner, provider, deps, 0, uint.MaxValue, target);
+        var kt = b.Type("System.String"); var ks = b.String(assetKey); var kv = b.Words(ks, 0); var k = b.Words(kt, kv); var ls = b.Array(loc);
+        var entries = new List<uint> { k, ls };
+        if (jacketKey != null)
+        {
+            var image = b.String(jacketKey);
+            var jacket = b.Words(image, b.String("Assets/jacket.png"), provider, deps, 0, uint.MaxValue, b.Type("UnityEngine.Texture2D"));
+            entries.Add(b.Words(kt, b.Words(image, 0)));
+            entries.Add(b.Array(jacket));
+        }
+        var keys = b.Array(entries.ToArray()); var bytes = b.Bytes(); BinaryPrimitives.WriteUInt32LittleEndian(bytes, 0x0de38942); BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(4), 2); BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(8), keys); return bytes;
     }
     private sealed class Bin
     {

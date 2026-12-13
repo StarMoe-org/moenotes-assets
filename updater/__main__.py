@@ -1,0 +1,68 @@
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+
+from .jackets import JacketEncoder
+from .master import MasterData
+from .music import MusicEncoder
+from .pipeline import SOURCES, Updater, run_pipelines
+from .scores import ScoreUpdater
+from .source import open_source
+from .storage import LocalStore, S3Store
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Build shared assets and nnnotes music data in isolation.")
+    parser.add_argument("--scope", choices=("jackets", "scores", "all"), default="jackets")
+    parser.add_argument("--master-root", help="MasterData sync HTTPS root or local mirror with index.json (scores/all)")
+    parser.add_argument("--offline", action="store_true", help="Retry music from an existing local score snapshot and local master mirror")
+    parser.add_argument("--config", type=Path, help="C# TOML with version_url and regions")
+    parser.add_argument("--assembly", type=Path, default=Path("CSharp/bin/Release/net10.0/MoenotesAssets.dll"))
+    parser.add_argument("--language", action="append", choices=SOURCES, help="Repeat to select languages; default all five")
+    parser.add_argument("--allow-tw-ja", action="store_true", help="Offer marked TW candidates for missing native JP jackets")
+    parser.add_argument("--verify", action="store_true", help="Read and hash reused blobs too")
+    target = parser.add_mutually_exclusive_group(required=True)
+    target.add_argument("--store", type=Path, help="Separate local publication directory")
+    target.add_argument("--s3-bucket", help="Isolated test bucket, uses the SDK environment")
+    parser.add_argument("--prefix", help="Required with --s3-bucket, under pilot/")
+    args = parser.parse_args()
+    if args.scope != "jackets" and not args.master_root:
+        parser.error("--scope scores/all needs --master-root")
+    if args.offline and (args.scope != "scores" or not args.store or "://" in args.master_root):
+        parser.error("--offline needs --scope scores, --store and a local --master-root")
+    if not args.offline and (not args.config or not args.config.is_file() or not args.assembly.is_file()):
+        parser.error("TOML or assembly missing; build CSharp in Release mode first")
+    if args.store is not None:
+        if args.prefix is not None:
+            parser.error("--prefix needs --s3-bucket")
+        store = LocalStore(args.store)
+    else:
+        if not args.prefix or not args.prefix.startswith("pilot/"):
+            parser.error("--s3-bucket needs a pilot/ subdirectory")
+        import boto3
+        store = S3Store(boto3.client("s3"), args.s3_bucket, args.prefix)
+    started = time.monotonic()
+    pipelines = []
+    if args.scope in ("jackets", "all"):
+        pipelines.append(Updater(store, JacketEncoder(), verify=args.verify, allow_tw_ja=args.allow_tw_ja))
+    if args.scope in ("scores", "all"):
+        scores = ScoreUpdater(store, MasterData(args.master_root), MusicEncoder(), verify=args.verify)
+        pipelines.append(scores)
+    if args.offline:
+        report = scores.replay(args.language)
+    else:
+        with open_source(args.assembly, args.config) as source:
+            report = run_pipelines(source, args.language or SOURCES, pipelines)
+    report["elapsed_seconds"] = round(time.monotonic() - started, 3)
+    print(json.dumps(report, sort_keys=True))
+    return 1 if report["failures"] else 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as error:
+        print(f"Updater aborted ({type(error).__name__}); verify the current revision before retrying.", file=sys.stderr)
+        sys.exit(2)

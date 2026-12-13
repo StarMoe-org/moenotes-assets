@@ -1,9 +1,16 @@
 using MoenotesAssets;
-const string usage = "Usage: moenotes-assets serve CONFIG.toml | scan CONFIG.toml | refresh CONFIG.toml | update CONFIG.toml [--force] | list CONFIG.toml [PREFIX] | export CONFIG.toml KEY... | export CONFIG.toml --prefix PREFIX | chart-site CONFIG.toml [--force] [MUSIC_ID...] | model-site CONFIG.toml [--force] [MODEL_ID...] | chart-base NNNOTES_SITE OUT.zip SOURCE | apk-data BASE.APK OUT_DIR | --version";
+const string usage = "Usage: moenotes-assets serve CONFIG.toml | asset-source CONFIG.toml | jacket-source CONFIG.toml | scan CONFIG.toml | refresh CONFIG.toml | update CONFIG.toml [--force] | list CONFIG.toml [PREFIX] | export CONFIG.toml KEY... | export CONFIG.toml --prefix PREFIX | chart-site CONFIG.toml [--force] [MUSIC_ID...] | model-site CONFIG.toml [--force] [MODEL_ID...] | chart-base NNNOTES_SITE OUT.zip SOURCE | apk-data BASE.APK OUT_DIR | --version";
 try
 {
     if (args.Length == 1 && args[0] is "--help" or "-h") { Console.WriteLine(usage); return 0; }
     if (args.Length == 1 && args[0] == "--version") { Console.WriteLine("moenotes-assets 0.2.0-csharp (.NET 10)"); return 0; }
+    if (args.Length == 2 && args[0] is "asset-source" or "jacket-source")
+    {
+        Console.InputEncoding = new System.Text.UTF8Encoding(false);
+        Console.OutputEncoding = new System.Text.UTF8Encoding(false);
+        await AssetService.SupplyAssets(Config.Load(args[1]), Console.In, Console.Out, jacketsOnly: args[0] == "jacket-source");
+        return 0;
+    }
     if (args.Length == 4 && args[0] == "chart-base")
     {
         // Packs an nnnotes `web` site as a static base package (docs/CHART_SITE.md); prints its facts and sha256.

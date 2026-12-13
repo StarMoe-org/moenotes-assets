@@ -1,0 +1,282 @@
+import gzip
+import io
+import json
+import zlib
+
+from nnnotes import deckdata
+
+from .master import MasterError
+from .music import bindings, check_document, decode_facts
+from .pipeline import SOURCES, Pipeline, check_file, check_inputs, publish_results
+from .publication import IntegrityError, Snapshot, checked_hash, digest, encode, object_key
+from .source import SourceError
+
+
+PREFIX = "Live/MusicScore/"
+JSON = "application/json"
+GZIP = "application/gzip"
+SUS = "text/plain; charset=utf-8"
+EXTENSIONS = {JSON: ".json", SUS: ".sus"}
+CONVERSION_ERRORS = (ValueError, TypeError, KeyError, IndexError, ArithmeticError, OSError, zlib.error)
+
+
+def score_file(key, files):
+    if len(files) != 1:
+        raise IntegrityError("Expected a single decoded score")
+    name, ref = next(iter(files.items()))
+    suffix = EXTENSIONS.get(ref["media_type"])
+    if not suffix or name != key.rsplit("/", 1)[-1] + suffix:
+        raise IntegrityError("Unexpected score name or media type")
+    return ref
+
+
+def check_score(data, media_type):
+    if not data or len(data) > 64 << 20:
+        raise IntegrityError("Invalid decoded score size")
+    try:
+        text = data.decode("utf-8")
+        if media_type == SUS:
+            if not text.startswith("#TITLE "):
+                raise IntegrityError("Missing SUS title header")
+        elif not isinstance(json.loads(text), dict):
+            raise IntegrityError("Expected a JSON score object")
+    except (ValueError, RecursionError) as error:
+        raise IntegrityError("Invalid score text") from error
+
+
+def check_pair(raw, decoded):
+    try:
+        with gzip.GzipFile(fileobj=io.BytesIO(raw)) as stream:
+            if stream.read(len(decoded) + 1) != decoded:
+                raise IntegrityError("Score does not match the original TextAsset")
+    except (OSError, EOFError, zlib.error) as error:
+        raise IntegrityError("Invalid score compression") from error
+
+
+def original(asset):
+    return asset.get("raw") or next(iter(asset["files"].values()))
+
+
+def document_task(scope):
+    origin = scope["source"]
+    catalog = {field: origin.get(field) for field in ("region", "client_version", "resource_version",
+                                                     "resource_hash", "catalog_sha256")}
+    inputs = {sid: [rec["identity"], rec["file"]["sha256"]] for sid, rec in scope["facts"].items()}
+    return dict(recipe=scope["recipe"], catalog=catalog, master=scope["master"], charts=digest(encode(inputs)))
+
+
+class ScorePublication(Snapshot):
+    collection = "scores"
+    format = "moenotes.scores/1"
+    current = "published/scores/current.json"
+
+    def validate(self, languages, verify, changed):
+        pairs = set()
+        for language, scope in languages.items():
+            origin = scope["source"]
+            if (origin["region"], origin["locale"]) != SOURCES[language]:
+                raise IntegrityError("Inconsistent score scope")
+            for key, entry in scope["entries"].items():
+                asset = entry["asset"]
+                file = score_file(key, asset["files"])
+                if "raw" in asset and asset["raw"]["media_type"] != GZIP:
+                    raise IntegrityError("Invalid score input")
+                if "retained_from" in entry and key not in scope["failures"]:
+                    raise IntegrityError("Unmarked stale score")
+                if verify or (changed and "retained_from" in entry):
+                    if asset["identity"] not in pairs:
+                        decoded = self.load(file)
+                        check_score(decoded, file["media_type"])
+                        if "raw" in asset:
+                            check_pair(self.load(asset["raw"]), decoded)
+                        pairs.add(asset["identity"])
+            for sid, fact in scope["facts"].items():
+                entry = scope["entries"].get(fact["key"])
+                if not entry or "retained_from" in entry or original(entry["asset"])["sha256"] != fact["input"]:
+                    raise IntegrityError("Stats reference a different score")
+                if verify and object_key(fact["file"]) not in self.verified:
+                    decode_facts(fact, self.load(fact["file"]), int(sid))
+            if "document" in scope:
+                doc = scope["document"]
+                if not scope["facts"] or doc["identity"] != digest(encode(document_task(scope))):
+                    raise IntegrityError("Music document inputs differ")
+                if verify:
+                    self.verify(doc)
+            if "previous_document" in scope and (verify or changed):
+                self.verify(scope["previous_document"])
+
+
+class ScoreUpdater(Pipeline):
+    def __init__(self, store, master, encoder, *, verify=False):
+        super().__init__(ScorePublication(store), verify)
+        self.master = master
+        self.encoder = encoder
+        self.metrics.clear()
+        self.metrics.update(score_hits=0, facts_hits=0, document_hits=0, conversions=0, documents=0)
+        self.assets = {}
+        self.facts = {}
+        self.documents = {}
+        self.converted = {}
+        for scope in self.pub.languages.values():
+            for entry in scope["entries"].values():
+                asset = entry["asset"]
+                self.assets[asset["identity"]] = asset
+            for fact in scope["facts"].values():
+                self.facts[fact["identity"]] = fact
+            for field in ("document", "previous_document"):
+                if field in scope:
+                    doc = scope[field]
+                    self.documents[doc["identity"]] = doc
+
+    def extract(self, source, item):
+        identity = checked_hash(item["identity"])
+        asset = self.cached("score", identity, self.assets)
+        if asset:
+            return asset
+        result = source.extract(item["key"])
+        inputs = check_inputs(item, result)
+        if len(result["files"]) != 1:
+            raise IntegrityError("Unexpected score file count")
+        file = result["files"][0]
+        score_file(item["key"], {file["name"]: file})
+        data = check_file(file)
+        check_score(data, file["media_type"])
+        raw = result.get("raw")
+        if raw:
+            if raw["media_type"] != GZIP:
+                raise IntegrityError("Expected a gzip TextAsset")
+            check_pair(check_file(raw), data)
+        record = dict(identity=identity, profile=item["profile"], inputs=inputs,
+                      files={file["name"]: self.pub.blob(data, file["media_type"])})
+        if raw:
+            record["raw"] = self.pub.blob(raw["data"], GZIP)
+        self.assets[identity] = self.pub.checkpoint("score", identity, record)
+        return record
+
+    def language(self, source, language, previous):
+        region, locale = SOURCES[language]
+        prior = previous.get("entries", {})
+        retry_base = any(f["stage"] == "extract" for f in previous.get("failures", {}).values())
+        known = previous.get("source", {}).get("probe") if not retry_base else None
+        plan = source.plan_scores(region, locale, known)
+        entries, failures = {}, {}
+        if plan.get("unchanged"):
+            if not known or previous["source"]["metadata_region"] != plan["metadata_region"]:
+                raise IntegrityError("Missing or mismatched prior score plan")
+            origin = previous["source"].copy()
+            entries = prior
+            self.metrics["score_hits"] += len(entries)
+        else:
+            origin = plan["source"].copy()
+            if (origin["region"], origin["locale"]) != (region, locale):
+                raise IntegrityError("Score catalog scope mismatch")
+            checked_hash(origin["catalog_sha256"])
+            keys = [i["key"] for i in plan["items"]]
+            if not keys or len(keys) != len(set(keys)) or not all(k.startswith(PREFIX) for k in keys):
+                raise IntegrityError("Invalid score inventory")
+            for item in plan["items"]:
+                key = item["key"]
+                try:
+                    if item.get("error"):
+                        raise SourceError(item["error"])
+                    entries[key] = {"asset": self.extract(source, item)}
+                except SourceError as error:
+                    failures[key] = dict(stage="extract", error=str(error))
+                    if key in prior:
+                        old = prior[key]
+                        entries[key] = dict(asset=old["asset"], retained_from=old.get("retained_from", previous["source"]))
+        self.planned.add(origin["metadata_region"])
+        origin.update(master_version=plan.get("master_version"), client_version=plan.get("client_version"))
+        return self.derive(language, previous, origin, entries, failures)
+
+    def fact(self, row, key, asset):
+        ref = original(asset)
+        task = self.encoder.task(row, key, ref["sha256"])
+        identity = digest(encode(task))
+        cached = self.cached("facts", identity, self.facts)
+        if cached:
+            return cached
+        raw = self.pub.load(ref)
+        self.metrics["conversions"] += 1
+        data = self.encoder.facts(row, key, raw)
+        self.converted[identity] = decode_facts(task, data, row["_id"])
+        record = dict(task, identity=identity, file=self.pub.blob(data, JSON))
+        self.facts[identity] = self.pub.checkpoint("facts", identity, record)
+        return record
+
+    def document(self, scope, snapshot):
+        task = document_task(scope)
+        identity = digest(encode(task))
+        cached = self.cached("document", identity, self.documents)
+        if cached:
+            return cached
+        facts = {}
+        for sid, record in scope["facts"].items():
+            key = record["identity"]
+            if key not in self.converted:
+                self.converted[key] = decode_facts(record, self.pub.load(record["file"]), int(sid))
+            facts[int(sid)] = self.converted[key]
+        data = self.encoder.build(scope["source"], snapshot, facts)
+        check_document(data, scope["source"], snapshot, facts)
+        self.metrics["documents"] += 1
+        record = dict(task, identity=identity, file=self.pub.blob(data, JSON))
+        self.documents[identity] = self.pub.checkpoint("document", identity, record)
+        return record
+
+    def derive(self, language, previous, origin, entries, failures, *, offline=False):
+        scope = dict(source=origin, entries=entries, facts={}, failures=failures, recipe=self.encoder.document_recipe)
+        try:
+            scope["master"] = self.master.describe(origin)
+            if offline and "document" in previous and scope["master"] != previous["master"]:
+                raise MasterError("Offline mirror differs from the published music snapshot")
+            if (not failures and not previous.get("failures") and "document" in previous
+                    and all(scope[k] == previous.get(k) for k in ("source", "master", "recipe", "entries"))):
+                self.metrics["facts_hits"] += len(previous["facts"])
+                self.metrics["document_hits"] += 1
+                return previous
+            snapshot = self.master.load(origin)
+            rows = bindings(snapshot.tables)
+        except (MasterError, KeyError, ValueError, TypeError) as error:
+            if offline:
+                raise
+            failures["$master"] = dict(stage="master", error=type(error).__name__)
+        else:
+            for sid, row in rows.items():
+                try:
+                    key = deckdata.chart_key(row["_musicScoreTextFileName"])
+                    if key not in entries or "retained_from" in entries[key]:
+                        failures.setdefault(key, dict(stage="facts", error="MissingScore"))
+                        continue
+                    if score_file(key, entries[key]["asset"]["files"])["media_type"] != JSON:
+                        failures[key] = dict(stage="facts", error="UnsupportedScoreFormat")
+                        continue
+                    scope["facts"][str(sid)] = self.fact(row, key, entries[key]["asset"])
+                except CONVERSION_ERRORS as error:
+                    failures[f"score:{sid}"] = dict(stage="facts", error=type(error).__name__)
+            if len(scope["facts"]) == len(rows):
+                try:
+                    scope["document"] = self.document(scope, snapshot)
+                except CONVERSION_ERRORS as error:
+                    failures["$document"] = dict(stage="document", error=type(error).__name__)
+        if "document" not in scope:
+            held = previous.get("document") or previous.get("previous_document")
+            if held:
+                scope["previous_document"] = held
+        self.failures.extend(dict(language=language, key=k, **v) for k, v in failures.items())
+        return scope
+
+    def verify_source(self):
+        self.master.verify()
+
+    def replay(self, languages=None):
+        result = self.pub.languages.copy()
+        selected = dict.fromkeys(languages or result)
+        if not selected or not selected.keys() <= result.keys():
+            raise IntegrityError("Offline replay needs an existing score snapshot")
+        for language in selected:
+            scope = result[language]
+            failures = {k: v for k, v in scope["failures"].items() if v["stage"] == "extract"}
+            self.metrics["score_hits"] += len(scope["entries"])
+            result[language] = self.derive(language, scope, scope["source"], scope["entries"], failures, offline=True)
+        report = publish_results([(self, result)])[self.pub.collection]
+        return dict(downloads=0, download_bytes=0, extractions=0, **report)

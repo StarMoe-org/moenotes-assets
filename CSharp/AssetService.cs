@@ -353,6 +353,7 @@ public sealed partial class AssetService : IAsyncDisposable
             var path = Path.Combine(directory, "payload");
             var uri = snapshot.Assets?.AssetUri(location.Internal) ?? (Config with { CdnRoot = snapshot.CdnRoot }).AssetUri(location.Internal);
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token); timeout.CancelAfter(TimeSpan.FromSeconds(Config.DownloadTimeoutSecs));
+            if (updaterSession != null) Interlocked.Increment(ref updaterSession.Downloads);
             using var response = await SendAsset(uri, snapshot.Assets, false, timeout.Token);
             Require(response.StatusCode == HttpStatusCode.OK, $"CDN HTTP {(int)response.StatusCode}");
             Require(response.Content.Headers.ContentLength is null || response.Content.Headers.ContentLength == options.Size, "Content-Length mismatch");
@@ -365,6 +366,7 @@ public sealed partial class AssetService : IAsyncDisposable
             var encrypted = location.Provider == Catalog.Crypt && !Crypto.Builtin(name);
             while ((n = received == 0 ? await source.ReadAtLeastAsync(buffer, (int)Math.Min(8, options.Size), false, timeout.Token) : await source.ReadAsync(buffer, timeout.Token)) > 0)
             {
+                if (updaterSession != null) Interlocked.Add(ref updaterSession.DownloadBytes, n);
                 Require(received + n <= options.Size, "Download exceeds catalog size");
                 hash.AppendData(buffer, 0, n);
                 if (received == 0 && buffer.AsSpan(0, n).StartsWith("UnityFS\0"u8)) encrypted = false;
@@ -411,7 +413,8 @@ public sealed partial class AssetService : IAsyncDisposable
                 var reused = new Manifest(id, snapshot.Id, key, profile, sources, copied, snapshot.Region, previous.Id);
                 token.ThrowIfCancellationRequested();
                 lock (storageGate) Store.Publish(reused, true);
-                MaterializePaths(reused); return reused;
+                if (updaterSession == null) MaterializePaths(reused);
+                return reused;
             }
             // A new catalog version usually keeps most bundles byte-identical. When every
             // dependency has the same catalog identity as an earlier export, reuse it without downloading.
@@ -456,7 +459,9 @@ public sealed partial class AssetService : IAsyncDisposable
                     video |= magic.AsSpan().SequenceEqual("CRID"u8);
                 }
                 if (video) await videos.WaitAsync(token);
-                try { files = await Processes.Worker(new(Config.ForSnapshot(snapshot), target, leases.Select(l => l.Value.Input).ToArray(), output), stage, token); }
+                if (updaterSession != null) Interlocked.Increment(ref updaterSession.Extractions);
+                var mode = updaterSession == null ? null : key.StartsWith("Live/MusicScore/", StringComparison.Ordinal) ? "score" : "jacket";
+                try { files = await Processes.Worker(new(Config.ForSnapshot(snapshot), target, leases.Select(l => l.Value.Input).ToArray(), output, Mode: mode), stage, token); }
                 finally { if (video) videos.Release(); }
             }
             finally { workers.Release(); }
@@ -479,7 +484,7 @@ public sealed partial class AssetService : IAsyncDisposable
                 Blobs.PublishBatch(files.Select(f => (Path.Combine(output, f.Name), f.Sha256, f.Bytes)));
                 Store.Publish(manifest, true);
             }
-            MaterializePaths(manifest);
+            if (updaterSession == null) MaterializePaths(manifest);
             Store.Put("conversion", conversionId, manifest.Id); return manifest;
         }
         finally

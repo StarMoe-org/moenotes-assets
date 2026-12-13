@@ -240,9 +240,9 @@ public sealed partial class AssetService
         var cue = acb.TryGetValue(song.Cue, out var c) ? c : throw new InvalidDataException($"{song.Sheet}: cue {song.Cue} missing");
         var layers = await BgmLayers(bgm, acb, cue, token);
         // The key holds the jacket Texture2D (named like the asset) and its Sprite; the stage samples the texture.
-        var pngs = (await ExportKey(snapshot, catalog, $"Image/Jacket/{song.Jacket}", token)).Files.Where(f => f.MediaType == "image/png").ToArray();
-        var jacket = pngs.FirstOrDefault(f => f.Label == song.Jacket) ?? pngs.FirstOrDefault()
-            ?? throw new InvalidDataException($"Image/Jacket/{song.Jacket}: no PNG");
+        var jacketExport = await ExportKey(snapshot, catalog, $"Image/Jacket/{song.Jacket}", token);
+        var pngs = jacketExport.Files.Where(f => f.MediaType == "image/png");
+        var jacket = JacketTexture(jacketExport, song.Jacket);
         var sprite = pngs.FirstOrDefault(f => f.Label != jacket.Label)?.Label ?? jacket.Label;
         var png = await ReadBlob(jacket, token);
         var (width, height) = PngSize(png);
