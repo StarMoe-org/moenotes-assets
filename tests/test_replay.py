@@ -96,7 +96,7 @@ class ReplaySnapshotTests(unittest.TestCase):
             self.assertEqual((repeat["gets"], repeat["puts"], repeat["revision"]), (2, 0, resumed["revision"]))
         pub = ScorePublication(store)
         doc = pub.languages["zh-tw"]["document"]
-        self.assertEqual(doc["file"]["sha256"], "535149f4a30a7815f2d4e647b259db4e48c93818278468094523cbce2b40d7a6")
+        self.assertEqual(doc["file"]["sha256"], "a3ece2a7cdb502f455b52d40ac3a1286b7a4eaa7471396e6c546f7baccaf0864")
         self.assertEqual(len(doc["replay_files"]), 413)
         tw = json.loads(pub.load(doc["file"]))
         self.assertEqual(tw["replay"]["charts"], 404)

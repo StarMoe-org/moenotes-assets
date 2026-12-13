@@ -81,6 +81,19 @@ class BgmTests(unittest.TestCase):
             for repeat in (self.build("zh-cn", "zh-tw"), self.updater().replay()):
                 self.assertEqual((repeat["gets"], repeat["puts"], repeat["revision"]), (2, 0, updated["revision"]))
 
+    def test_offline_upgrade_restores_nnnotes_length_order_from_sorted_checkpoint(self):
+        self.encoder.document_recipe["bgm"] = True  # Legacy recipe before field order was versioned.
+        with patch.object(musicdata, "cue_length", side_effect=length):
+            old = self.build()
+        self.encoder = MusicEncoder(bgm=True)
+        upgraded = self.updater().replay()
+        self.assertNotEqual(upgraded["revision"], old["revision"])
+        self.assertEqual((upgraded["documents"], upgraded["bgm_reads"], upgraded["conversions"]), (1, 0, 0))
+        actual = self.document()["songs"][0]["bgm"]["length"]
+        self.assertEqual(list(actual.items()), list(length(b"one", "", "").items()))
+        repeat = self.updater().replay()
+        self.assertEqual((repeat["revision"], repeat["puts"]), (upgraded["revision"], 0))
+
     def test_missing_or_invalid_cue_keeps_pointer_and_retry_uses_acb_checkpoint(self):
         self.encoder = MusicEncoder()
         self.build()

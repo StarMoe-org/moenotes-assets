@@ -8,6 +8,9 @@ from .bgm import music_sounds
 from .publication import IntegrityError, checked_hash, digest, encode
 
 
+LENGTH_FIELDS = ("lengthMs", "samples", "sampleRate", "durationMs")
+
+
 class MusicError(ValueError):
     pass
 
@@ -119,7 +122,8 @@ class MusicEncoder:
             raise RuntimeError("Install updater/requirements.txt")
         self.recipe = {"stage": "nnnotes.musicdata.chart_facts/1", **versions}
         self.document_recipe = {"stage": "nnnotes.musicdata.build/1", "format": musicdata.FORMAT,
-                                "facts": self.recipe, "deck": False, "bgm": bgm, "full": False}
+                                "facts": self.recipe, "bgm": {"fields": list(LENGTH_FIELDS)} if bgm else False,
+                                "deck": False, "full": False}
         if deck:
             self.document_recipe["deck"] = dict(model=deck.info(), seeds=deck.seeds, aptitude=deck.aptitude)
             if replay:
@@ -143,7 +147,13 @@ class MusicEncoder:
         songs = {song["_id"]: song for song in tables["MasterLiveMusic"]}
         columns = {f"_{d}ID" for d in musicdata.DIFFICULTIES}
         metadata_rows = [{k: v for k, v in song.items() if k not in columns} for song in songs.values()]
-        bgm = (lambda sheet, cue: lengths[sheet][cue]) if self.bgm else None
+
+        def cue_length(sheet, cue):
+            # Published checkpoints sort keys, while nnnotes preserves the original ACB field order.
+            length = lengths[sheet][cue]
+            return {field: length[field] for field in LENGTH_FIELDS}
+
+        bgm = cue_length if self.bgm else None
         doc = musicdata.build({**tables, "MasterLiveMusic": metadata_rows}, snapshot.shas, None, bgm,
                               **metadata(origin, snapshot))
         for song in doc["songs"]:
