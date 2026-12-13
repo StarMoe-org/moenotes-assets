@@ -1,0 +1,160 @@
+# 通用资源导出器进度与接入方案
+
+截至 2026-12-13，`feat/asset-updater` 的验收基线为 `4d60128`（曲绘、谱面、检查点和合并发布）与 `126a5bc`（普通组卡统计、激奏适性选项和离线升级）。本文记录本地验证结果与后续方案。主站仍沿用现有资源服务和 nnnotes 站点，统一 updater 尚未切换生产流量。
+
+**下一步优先接入 BGM 真实时长。** C# 已能读取歌曲的 ACB。把它接入共享资源管线，既能验证通用导出方案，也能为回放和主站组卡计算器提供必需的歌曲长度。激奏适性的模型误差可以并行排查。
+
+## 1. 当前能力与边界
+
+[现有服务](../README.md#export-formats) 负责 Catalog、依赖下载、Unity 资源提取、媒体转换和按路径提供文件。新 [updater](../updater/__main__.py) 通过 [C# 数据源](../CSharp/AssetService.UpdaterSource.cs) 获取指定范围的资源，再由 Python 调用 nnnotes、保存检查点和发布版本清单。在线构建由 updater 启动 C# 子进程。离线升级只需已有谱面存储、匹配的本地母表镜像和 Python 环境。
+
+`--scope` 默认值为 `jackets`。`--scope all` 目前只合并 `jackets` 与 `scores`。普通组卡统计还需 `--deck`，激奏适性还需 `--gekisou-aptitude`。`--stats-cache` 指定模型本地缓存，与发布存储中的检查点分开管理。
+
+| 资源或场景 | 已有实现 | 距离统一发布还缺什么 |
+| --- | --- | --- |
+| 曲绘 | `Image/Jacket/`、PNG/WebP、音乐缩略图、跨语言复用 | 五语真实资源验收、主站路径映射 |
+| 谱面与基础音乐文档 | `Live/MusicScore/`、原始 gzip、JSON/SUS、正式谱面统计、母表校验 | 新旧站点产物兼容、更多区服验收 |
+| 普通组卡统计 | 原生模型期望值、技能事件、回放种子、统计检查点 | 完整运行时数据与回放包 |
+| 激奏适性 | 显式选项，成功和超界样本均有回归测试 | 原版模型未通过整批谱面校验 |
+| 通用图片、文本、音频、视频 | C# 支持 Texture2D、Sprite、部分图集、TextAsset、ACB、分片 ACB、受支持的 USM 等 | 扩展资源选择、类型校验、缓存和发布范围 |
+| 3D 谱面站 | [chart-site](CHART_SITE.md) 已能组合静态舞台包、谱面、歌曲和曲绘 | 共享输入与版本清单，验证跨服合并和播放器 |
+| Live2D | [model-site](MODEL_SITE.md) 已能增量导出模型、贴图、动作、表情、着色器和索引 | APK 依赖版本、区服隔离、剧情共享模型及统一发布 |
+| 剧情 | C# 可导出部分原始脚本和媒体，nnnotes 可构建剧情站 | 按章节组织 ADV 指令、场景、语音、口型、模型和索引 |
+| 截图识别 | 主站已有识别客户端，nnnotes 已有图库构建流程 | 统一卡面输入、特征缓存、运行时文件和识别指针 |
+| 原生游戏 UI | 主站配置已有 TW、JP 资源库入口 | 盘点 Prefab、布局、字体和图集的来源及依赖，尚未验收 |
+
+### 五语与区服
+
+[来源映射](../updater/pipeline.py) 以语言选择 Catalog，以区服匹配母表。未传 `--language` 时会选择全部五种来源，重复传入可限定范围。
+
+| updater 语言 | 区服 / Catalog 语言 | 母表索引区域 | 真实联合验收 |
+| --- | --- | --- | --- |
+| `zh-cn` | `tw` / `zh-Hans` | `hk-tw-mo` | 已通过 |
+| `zh-tw` | `tw` / `zh-Hant` | `hk-tw-mo` | 已通过 |
+| `en-us` | `en` / `en` | `en` | 待验收 |
+| `ko-kr` | `kr` / `ko` | `kr` | 待验收 |
+| `ja-jp` | `jp` / `ja` | `jp` | 待验收 |
+
+[早期 Catalog 抽样](LIVE_ACCEPTANCE.md) 覆盖 TW 的五种语言。此处的五语验收还要覆盖 EN、KR、JP 自身的 Catalog 和母表。`--allow-tw-ja` 仅为日服原生曲绘失败的键尝试带来源标记的 TW 日语候选，原始失败仍保留。谱面、脚本和音频沿用所属区服的版本。
+
+## 2. 已验收的结果
+
+### 曲绘和谱面联合构建
+
+样本使用 TW 客户端 `1.3.1`，资源版本 `1.3.0.102.2f6b8331`，母表版本 `942eb22fedbb47397a5153774cdbfe3e`。简繁各有 204 个曲绘键、424 个谱面键。合计 1,256 条引用对应 628 个唯一资源包。本次计时来自本机基础模式，未启用组卡模型。
+
+| 指标 | 冷构建 | 无变化重跑 |
+| --- | ---: | ---: |
+| Catalog 刷新 | 2 | 0 |
+| 下载 / 解包 | 628 / 628 | 0 / 0 |
+| 曲绘音乐缩略图转换 | 102 | 0 |
+| 正式谱面基础统计 | 404 | 0 |
+| 生成音乐文档 | 2 | 0 |
+| 发布存储写入次数 | 3,002 | 0 |
+| 耗时 | 366.756 秒 | 1.439 秒 |
+
+- 424 个谱面键中有 420 个 JSON、4 个 SUS。母表引用 101 首歌的 404 张正式谱面。未被引用的资源保留在资源清单中。
+- 102 张曲绘的兼容纹理改用相对主图的 RGBA 差量，缓存从 35.83 MB 降至 10.43 MB。还原后的像素和最终 WebP 与旧快照一致。
+- 历史 372 张谱面中，371 张基础统计一致。`0036_03` 的原始谱面摘要发生变化，最后一段 Fever 结束时间由 84,097 ms 变为 90,786 ms。
+
+### 从基础快照离线升级组卡统计
+
+使用 [固定依赖](../updater/requirements.txt) 中的 nnnotes `0.2.7` 和 ournotes-sim `0.0.12`。扩展镜像校验了 65 张实有母表。此版本索引与清单均未列出可选的 `MasterArenaMusic`，按原版规则使用空表。
+
+简繁共享一次模型计算，复用已有 404 份基础统计，生成两份文档。带 `--verify` 的首次升级耗时 41.025 秒。随后未带 `--verify` 的无变化重跑耗时 0.025 秒，仅读取指针和版本清单，零下载、零解包、零模型计算、零写入。两次耗时对应不同校验范围。
+
+每份文档均有 101 首歌、404 张普通组卡统计，与原版关闭 BGM 和激奏适性后的同参数导出逐字节一致。两份文档各为 2,867,820 字节，Catalog 来源不同，摘要分别见 [快照测试](../tests/test_score_snapshot.py)。当前样本中实际 BGM 时长和激奏适性均为 0 条，未生成 `replay` 引用或完整 `master`、`charts` 输入。
+
+**激奏适性仍有上游限制。** 歌曲 `100001` 的四张谱面启用适性后与原版一致。谱面 `10009100` 在排名组合 `[5, 1, 1]` 下出现约 2,353.37 分的误差，超过模型给出的约 2,208.13 分上限。Windows 与 WSL Linux 均已复现。显式启用适性时，模型报错会中止发布。后续修复需重新对照原版、检查误差上限并覆盖整批谱面，保留普通模式的独立验收记录。
+
+## 3. 增量更新、发布与恢复
+
+1. [数据源](../updater/source.py) 按区服和语言取得资源计划。[母表读取器](../updater/master.py) 对照版本、资源版本、JP 资源哈希、清单与表文件摘要。
+2. [谱面管线](../updater/scores.py) 分开缓存提取结果、单谱面统计、组卡结果和最终文档。组卡检查点绑定母表、谱面和模型参数，文档另绑定 Catalog。简繁输入相同可共享计算，文档仍各自记录来源。
+3. [发布存储](../updater/publication.py) 把内容对象放在 `store/`，检查点放在 `state/`，不可变清单放在 `published/<集合>/versions/`。`--verify` 会额外读回并校验复用对象。
+4. [联合发布](../updater/pipeline.py) 在数据源稳定后先准备所有版本清单，再复核母表，最后依次更新 `published/jackets/current.json` 与 `published/scores/current.json`。
+
+| 发生的情况 | 已验证的行为 |
+| --- | --- |
+| 发布前母表换版、`--verify` 发现谱面损坏、第二份清单写入失败 | 两个旧指针均保留 |
+| 第一个指针已更新，第二个指针写入中断 | 会短暂出现不同版本。相同输入重跑只补写缺少的指针，旧文档仍可读取 |
+| 组卡统计检查点已保存，文档写入中断 | 重试复用已验证统计，恢复两份文档，无需重新运行模型 |
+| 统计对象损坏 | 读取检查点时拒绝损坏对象。恢复原对象后可重建相同版本 |
+| 单个资源提取失败 | 部分路径允许保留旧条目或旧文档并记录失败。需检查 `failures`、保留标记和实际指针 |
+
+当前两个指针独立更新。CLI 返回 `0` 表示报告无失败，`1` 表示报告含失败，`2` 表示参数错误或运行异常。非零退出后先读指针与清单，再决定恢复步骤。S3 验收使用本地模拟，CLI 的 S3 前缀限定在 `pilot/` 下。[工作流](../.github/workflows/asset-updater.yml) 仅配置手动验证，本阶段只在本机检查语法。
+
+## 4. 分阶段接入方案
+
+以下内容为拟议实现。每个阶段先在独立存储验证，再按业务切换主站读取来源。
+
+### P0 · 扩展资源管线，补齐音乐与回放
+
+| 工作 | 实现路径 | 验收条件 |
+| --- | --- | --- |
+| 通用资源选择 | 扩展 C# 的 `plan` 和 `extract`，按键前缀、类型和转换器选择输入。明确输出名、媒体类型、大小、摘要和转换版本。扩展 Python 对象类型映射 | 图片、文本、音频、视频各有真实样本。与现有 C# 导出一致。相同输入不重复提取，单项变化只重建受影响的结果 |
+| BGM 时长 | 复用 [ReadCueSheet](../CSharp/AssetService.Charts.cs)，按母表的 cue sheet 和 cue 名取得 ACB。保留 `lengthMs`、`samples`、`sampleRate`、`durationMs`，与 nnnotes `cue_length` 对照 | 101 首歌逐首对照。回放使用正整数 `lengthMs`。缺 cue、时长无效、来源错版均阻止对应回放发布 |
+| 运行时输入和回放 | 复用生成组卡统计时的运行时谱面记录，按需保存规范化母表与音符。调用 nnnotes `replaydata.bundle` 生成 `deck-data.json`、逐谱面文件、标签、引擎文件和 manifest | 404 张谱面与音乐文档逐项对应。校验文件长度和 SHA-256。用主站实际加载器读取组卡数据并播放样例，模拟缺件和版本不匹配 |
+| 音乐站兼容输出 | 生成 `music-data.json`、曲绘、回放引用、压缩版本和归档，完成依赖校验后最后更新 `build.json` | 主站曲目列表、谱面分析、回放与组卡都能读取同一版本。切换中断后旧版本仍可用 |
+
+主站 `src/lib/deck/runtime-source.ts` 先读取 `build.json` 的 `replay` 字段，缺少时查 `music-data.json`。即使外部推荐引擎已配置，仍需要回放 manifest 中的 `deckData`。使用随包推荐引擎时还需核对推荐与回放模型提交。3D 谱面预览由独立的 `chart-site` 提供。
+
+### P1 · 五语、统一发布和现有播放器
+
+- **五语验收**。分别记录 EN、KR、JP 的客户端、母表、Catalog 摘要、正式谱面覆盖、候选来源和失败项。每个区服执行冷构建、增量重跑和损坏对象校验。用跨服同键不同内容、简繁同内容两个样例验证隔离与复用。
+- **统一版本**。拟增加一个根清单，引用曲绘、谱面和播放器等集合的不可变版本。先校验全部依赖，再条件更新单一根指针。先让兼容层按同一根版本解析旧路径，保留旧指针供迁移期使用。模拟写入中断、并发发布和回滚，验证读取端不会混用两批数据。
+- **主站路径**。对照主站 `src/config/assets.ts` 和 `src/lib/assets/release.ts` 验证语言图片路径、区服脚本与媒体路径。当前国际服音乐站由 TW、KR、EN 共用，JP 独立。切换前明确各区服选择哪份产物，并测试同 ID 冲突和缓存更新。
+- **Live2D 与 3D 谱面站**。复用现有构建器。把 APK 依赖、静态舞台包、模型和曲目输入版本纳入检查点。验证 `models.json`、`charts.json`、逐项 manifest 及其所有引用。实测模型动作、表情、遮罩、音画同步和跨服选曲。
+
+### P2 · 剧情、识别和原生 UI
+
+| 业务 | 建议复用 | 验收条件 |
+| --- | --- | --- |
+| 剧情 | nnnotes 的 `story_site.py` 与 `web --story`，共享模型、背景、音频和视频 | 逐集生成 manifest 和 `stories.json`。验证多语言文本、语音、口型和场景切换。脚本缺失可延后重试，保留可播放的旧集 |
+| 卡牌识别 | nnnotes 的 `recognition.py`，按卡面摘要、预处理参数和编码模型版本缓存特征 | 多服卡牌去重。新增或变更卡只重算受影响特征。验证图库、ONNX、OpenCV 和 WASM 依赖后更新 `recognition/current.json`，用截图回归 |
+| 原生 UI | 先核对主站已配置的 TW、JP UI manifest，再确定所需的 Prefab、布局、字体和图集转换 | 选取一个真实页面，验证资源引用完整、语言切换、字体和布局。记录缺失资源及替代来源 |
+
+### P3 · 生产运维
+
+按区服记录版本变化、下载字节数、复用次数、失败阶段和发布结果。接入现有版本检测后，先在隔离前缀演练自动更新和回滚。清理前从当前版本、保留历史和可恢复检查点遍历引用，先输出待清理清单，再在临时存储验证回滚与重建。生产切换前确认公开地址的文件摘要、缓存策略和主站读取结果。
+
+## 5. 本地复验
+
+在资源仓库根目录运行。使用 Python 3.13 和 [固定依赖](../updater/requirements.txt)，S3 测试另需 `moto[s3]==5.2.7`。本机已有虚拟环境时，Windows Git Bash 执行 `source artifacts/updater-venv/Scripts/activate`，WSL Linux 执行 `source artifacts/updater-linux/bin/activate`。用 `python -V` 确认当前解释器为 Python 3.13。
+
+真实快照存放在本机 `artifacts/`，未随仓库分发。下方四个环境变量仅在对应快照可用时设置。没有快照时直接运行最后一行，测试报告会标记跳过的快照用例。
+
+```bash
+python -B -m updater --help
+export MOENOTES_JACKET_SNAPSHOT=artifacts/jacket-check/trial
+export MOENOTES_SCORE_SNAPSHOT=artifacts/score-check
+export MOENOTES_ALL_SNAPSHOT=artifacts/score-check/cold-all
+export MOENOTES_DECK_MIRROR=artifacts/score-check/deck-mirror
+python -B -m unittest discover -s tests -v
+```
+
+`MOENOTES_SCORE_SNAPSHOT` 指向包含 `trial/`、`mirror/` 和 `reference.json` 的父目录。`MOENOTES_DECK_MIRROR` 指向同版本的扩展镜像。`--offline` 仍会写入所选发布存储。下面的示例将基础谱面快照复制到新建临时目录，连续执行升级与重跑。退出时只清理临时副本。
+
+```bash
+python -B - <<'PY'
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+root = Path('artifacts/score-check')
+with tempfile.TemporaryDirectory() as tmp:
+    store = shutil.copytree(root / 'trial', Path(tmp) / 'store')
+    command = [sys.executable, '-B', '-m', 'updater', '--scope', 'scores', '--offline',
+               '--deck', '--master-root', str(root / 'deck-mirror'), '--store', str(store)]
+    subprocess.run([*command, '--verify'], check=True)
+    subprocess.run(command, check=True)
+PY
+```
+
+基础快照升级预期为 `deck_runs=1`、`deck_hits=1`、`documents=2`。重跑预期为相同 `revision`、`published=false`、`puts=0`、`deck_runs=0`，两次 `failures` 均为空。耗时仅用于记录本次样本。
+
+验收基线包括 Windows Python 69 项通过、WSL Linux Python 完整回归成功和 C# 124 项通过。主站 `lint:i18n`、`lint:i18n-routing`、`lint:text`、`check:search-seo` 通过，非核心语言存在回退英文提示。后续更新本页时一并记录提交、数据版本、运行参数和未覆盖项。
+
+相关回归用例见 [联合快照](../tests/test_combined_snapshot.py)、[曲绘快照](../tests/test_jacket_snapshot.py)、[音乐和组卡快照](../tests/test_score_snapshot.py)、[提交中断与恢复](../tests/test_scores.py) 和 [母表校验](../tests/test_master.py)。

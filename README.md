@@ -4,8 +4,12 @@ C# / .NET 10 service and CLI for retrieving and exporting Our Notes Android asse
 It parses Addressables binary-v2 catalogs, downloads and decrypts dependencies,
 and exports TextAsset content, PNG/WebP image pairs, AAC audio and VP9/H.264 MP4 video.
 
-This is an independent interoperability project. No game login, player credentials,
-Unity Editor, Python, Rust runtime or proprietary CRI plugin is required.
+This is an independent interoperability project. The C# service runs without a game login,
+player credentials, Unity Editor, Python, a Rust runtime or a proprietary CRI plugin.
+
+The optional Python 3.13 updater publishes jackets, scores and music statistics to an isolated store.
+See [通用资源导出器进度与接入方案](docs/ASSET_UPDATER.md) for verified coverage, local replay instructions,
+known limits and the integration roadmap.
 
 ## Build and run
 
@@ -123,8 +127,8 @@ The embedded class database can be overridden with `class_data = "/path/classdat
 Use a **new data directory** for this C# release. It stores `csharp.sqlite`, retained
 catalog binaries, immutable exports, and temporary jobs. A directory containing
 the old Rust `index.sqlite` is rejected before cleanup; automatic migration of
-old tasks/exports is not implemented. This branch contains only the C# implementation;
-the previous Rust implementation remains available in Git history.
+old tasks/exports is not implemented. The previous Rust implementation remains available
+in Git history. Keep the Python updater's publication store separate from the C# data directory.
 The new API omits the old `/v1` prefix; see the API document for exact routes.
 
 Concurrent requests share downloads and exports. A cancelled caller does not
