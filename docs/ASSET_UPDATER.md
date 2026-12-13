@@ -2,7 +2,7 @@
 
 截至 2026-12-13，`feat/asset-updater` 的验收基线为 `4d60128`（曲绘、谱面、检查点和合并发布）与 `126a5bc`（普通组卡统计、激奏适性选项和离线升级）。本文记录本地验证结果与后续方案。主站仍沿用现有资源服务和 nnnotes 站点，统一 updater 尚未切换生产流量。
 
-**TW 简繁音乐链路已在本机验收。** `8a3dc9b` 接入 BGM 时长，`09fad06` 接入回放和组卡运行时。`59ec906` 增加本地音乐站输出。`--bgm` 与 `--deck` 可分别开启。`--replay` 自动启用两者，双引擎需另外提供匹配的 WASM 包。
+**四服五语音乐链路已在本机验收。** `8a3dc9b` 接入 BGM 时长，`09fad06` 接入回放和组卡运行时，`59ec906` 增加本地音乐站输出，`93a94e3` 增加通用媒体选择。`--bgm` 和 `--deck` 可独立开启。`--replay` 自动启用两者，双引擎需另外提供匹配的 WASM 包。
 
 ## 1. 当前能力与边界
 
@@ -12,9 +12,9 @@
 
 | 资源或场景 | 已有实现 | 距离统一发布还缺什么 |
 | --- | --- | --- |
-| 曲绘 | `Image/Jacket/`、PNG/WebP、音乐缩略图、跨语言复用 | 五语真实资源验收、主站路径映射 |
-| 谱面与基础音乐文档 | `Live/MusicScore/`、原始 gzip、JSON/SUS、正式谱面统计、母表校验 | 新旧站点产物兼容、更多区服验收 |
-| 普通组卡统计 | 原生模型期望值、技能事件、回放种子、统计检查点 | 回放与运行时已在本机通过，待多服验收 |
+| 曲绘 | `Image/Jacket/`、PNG/WebP、音乐缩略图、跨语言复用 | 主站路径映射 |
+| 谱面与基础音乐文档 | `Live/MusicScore/`、原始 gzip、JSON/SUS、正式谱面统计、母表校验 | 线上挂载和版本切换 |
+| 普通组卡统计 | 原生模型期望值、技能事件、回放种子、统计检查点 | 统一发布后复验主站运行时 |
 | 激奏适性 | 显式选项，成功和超界样本均有回归测试 | 原版模型未通过整批谱面校验 |
 | 通用图片、文本、音频、视频 | `--scope assets` 按前缀、转换器和完整键选择，独立检查点和指针 | 目前仅按显式键发布，待扩展业务清单和路径映射 |
 | 3D 谱面站 | [chart-site](CHART_SITE.md) 已能组合静态舞台包、谱面、歌曲和曲绘 | 共享输入与版本清单，验证跨服合并和播放器 |
@@ -31,11 +31,33 @@
 | --- | --- | --- | --- |
 | `zh-cn` | `tw` / `zh-Hans` | `hk-tw-mo` | 已通过 |
 | `zh-tw` | `tw` / `zh-Hant` | `hk-tw-mo` | 已通过 |
-| `en-us` | `en` / `en` | `en` | 待验收 |
-| `ko-kr` | `kr` / `ko` | `kr` | 待验收 |
-| `ja-jp` | `jp` / `ja` | `jp` | 待验收 |
+| `en-us` | `en` / `en` | `en` | 已通过 |
+| `ko-kr` | `kr` / `ko` | `kr` | 已通过 |
+| `ja-jp` | `jp` / `ja` | `jp` | 已通过 |
 
-[早期 Catalog 抽样](LIVE_ACCEPTANCE.md) 覆盖 TW 的五种语言。此处的五语验收还要覆盖 EN、KR、JP 自身的 Catalog 和母表。`--allow-tw-ja` 仅为日服原生曲绘失败的键尝试带来源标记的 TW 日语候选，原始失败仍保留。谱面、脚本和音频沿用所属区服的版本。
+[早期 Catalog 抽样](LIVE_ACCEPTANCE.md) 覆盖 TW 的五种语言。本轮独立存储验收已覆盖 EN、KR、JP 自身的 Catalog 和母表。`--allow-tw-ja` 仅为日服原生曲绘失败的键尝试带来源标记的 TW 日语候选，原始失败仍保留。谱面、脚本和音频沿用所属区服的版本。
+
+#### 五语独立存储验收（2026-12-13）
+
+分别在 TW、EN、KR、JP 原生 Catalog 和匹配母表上构建。每种语言有 204 个曲绘键和 424 个谱面键，音乐站使用 101 张曲绘、101 首歌和 404 张正式谱面，回放目录各有 413 个文件。最终清单没有失败项、保留的旧条目或 TW 候选曲绘。无变化重跑零下载、零写入，日服重跑耗时 1.436 秒。
+
+| 语言 | 客户端 | Catalog SHA-256 前 12 位 | 母表版本 | 资源版本 | 验收存储 |
+| --- | --- | --- | --- | --- | --- |
+| `zh-cn` | `1.3.1` | `163ee9eb7a12` | `942eb22fedbb47397a5153774cdbfe3e` | `1.3.0.102.2f6b8331` | `replay-all` |
+| `zh-tw` | `1.3.1` | `0d90dc60bf4c` | `942eb22fedbb47397a5153774cdbfe3e` | `1.3.0.102.2f6b8331` | `replay-all` |
+| `en-us` | `1.3.1` | `73a5814d1a5c` | `b130bae158a162eba3e87f917fcb9811` | `1.3.0.102.2f6b8331` | `multi-intl` |
+| `ko-kr` | `1.3.1` | `344e2b333433` | `36d1d4900b83e72aaf57ea1c19ec803d` | `1.3.0.102.2f6b8331` | `multi-intl` |
+| `ja-jp` | `1.3.0` | `67a46d437a9b` | `1.3.0.100/9929ef221cc189e47b9e73046505300e` | `1.3.0.100` | `multi-jp` |
+
+本批五语的同键曲绘、谱面导出文件与 101 份 ACB 摘要均相同。简繁共享 `snap-labels.json`，四服共四份不同标签。`deck-data.json` 和音乐文档各有五份不同摘要。[五语专项测试](../tests/test_multi_snapshot.py) 校验各自来源与文件引用，并在读取 `deck-data.json` 时模拟损坏。五种语言均抛出 `IntegrityError`，写入次数为 0，当前版本指针不变。
+
+独立对照使用 nnnotes `0.2.7` 的 `musicdata.export` 读取四服母表、原始 gzip 和 ACB，重新计算时长和普通组卡统计。修正后，五份音乐文档及按语言计的 2,065 个回放文件与各自的原版输出逐字节一致。五个站点的音乐文档、归档和回放文件也与对应存储一致。
+
+旧的繁中参考文件中，时长字段已按键名排序，未能检出简繁离线升级后的 JSON 字段顺序差异。`97bcbae` 恢复原版时长字段顺序，并将顺序纳入文档缓存标识。旧版 BGM 存储首次升级会重建文档。三份存储在 `--scope scores --offline --replay --verify` 下合计命中 2,020 条谱面统计和 5 份组卡检查点，未重新解析 ACB 或运行模型。去掉 `--verify` 重跑，三份存储各读取两次，版本不变且零写入。
+
+[主站加载器](../tests/check_music_runtime.mjs) 在五个本地站点上均完成谱面 `10000100` 的回放，结果为 6,121 帧、997,307 分。
+
+**日服长时间构建仍有中断。** 连续提取约 5 分钟后曾多次批量失败，退出码为 1 或 2。按检查点续跑后，已提取谱面从 217 份增至 424 份，ACB 从 25 份增至 101 份。已验证恢复后的产物，单次冷构建的稳定性仍待排查。
 
 ## 2. 已验收的结果
 
@@ -77,7 +99,7 @@
 
 ### 回放与音乐站兼容输出
 
-[回放管线](../updater/replay.py) 使用与 `ournotes-sim` 匹配的 v0.0.12 回放、推荐引擎包（提交 `564b8911208cb1c5e91170a87f0c2deba7efd7a0`）。在 BGM 快照副本上离线升级，简繁共解析 404 张谱面，未重算组卡。带 `--verify` 耗时 32.153 秒。无变化重跑未带 `--verify`，耗时 0.145 秒，仅读两次，零写入。每种语言各有 413 份文件，按摘要共 415 个对象。繁中音乐文档及 413 份回放文件与 nnnotes 原版逐字节一致。缺件、引擎提交错版及中断恢复见 [回放测试](../tests/test_replay.py)。
+[回放管线](../updater/replay.py) 使用与 `ournotes-sim` 匹配的 v0.0.12 回放、推荐引擎包（提交 `564b8911208cb1c5e91170a87f0c2deba7efd7a0`）。在 BGM 快照副本上离线升级，简繁共解析 404 张谱面，未重算组卡。带 `--verify` 耗时 32.153 秒。无变化重跑未带 `--verify`，耗时 0.145 秒，仅读两次，零写入。每种语言各有 413 份文件，按摘要共 415 个对象。原始 ACB 对照和离线升级修正见上方五语验收记录。缺件、引擎提交错版及中断恢复见 [回放测试](../tests/test_replay.py)。
 
 [本地站点导出器](../updater/music_site.py) 校验曲绘与谱面的 Catalog、母表、时长和文件引用，写入不可变目录后更新外层 `build.json`。将其中 `siteRoot` 指向的目录挂载为站点根，每个版本保留自己的 `build.json`、音乐文档、归档、回放、缩略图和压缩文件。切换中断时原目录仍可读。主站曲绘仍走原资源服务。此次验证使用 Bun、本地文件和主站真实加载器，未切换浏览器或 CDN 流量。简繁各加载 101 首、404 张谱面，`10000100` 均完整回放 6,121 帧、得分 997,307。
 
@@ -107,9 +129,9 @@
 | 工作 | 实现路径 | 验收条件 |
 | --- | --- | --- |
 | 通用资源选择 | 已接入 [通用管线](../updater/assets.py)，校验依赖、文件名、媒体类型、大小、摘要和转换版本 | TW 简中图片、文本、音频、视频实测通过。覆盖范围见下文 |
-| BGM 时长 | 已接入 [ReadCueSheet](../CSharp/AssetService.Charts.cs) 和 nnnotes `cue_length` | 简繁 101 首歌通过，其他区服待验收 |
-| 运行时输入和回放 | 已接入 `replaydata.bundle`、标签和可选双引擎 | TW 简繁通过，其他区服待验收 |
-| 音乐站兼容输出 | 已接入本地版本目录和外层 `build.json` | 主站加载器通过，线上挂载和切换待验收 |
+| BGM 时长 | 已接入 [ReadCueSheet](../CSharp/AssetService.Charts.cs) 和 nnnotes `cue_length` | 五语各 101 首歌通过，原始 ACB 与文档绑定校验通过 |
+| 运行时输入和回放 | 已接入 `replaydata.bundle`、标签和可选双引擎 | 五语各 404 张谱面、413 个回放文件通过，损坏拦截通过 |
+| 音乐站兼容输出 | 已接入本地版本目录和外层 `build.json` | 五语主站加载器通过，线上挂载和切换待验收 |
 
 主站 `src/lib/deck/runtime-source.ts` 先读取 `build.json` 的 `replay` 字段，缺少时查 `music-data.json`。即使外部推荐引擎已配置，仍需要回放 manifest 中的 `deckData`。使用随包推荐引擎时还需核对推荐与回放模型提交。3D 谱面预览由独立的 `chart-site` 提供。
 
@@ -131,7 +153,7 @@ python -B -m updater --scope assets --language zh-cn --verify \
 
 ### P1 · 五语、统一发布和现有播放器
 
-- **五语验收**。分别记录 EN、KR、JP 的客户端、母表、Catalog 摘要、正式谱面覆盖、候选来源和失败项。每个区服执行冷构建、增量重跑和损坏对象校验。用跨服同键不同内容、简繁同内容两个样例验证隔离与复用。
+- **五语验收**。四服原生快照和主站加载器已通过。当前同键曲绘、谱面和 ACB 内容相同，跨服同键不同内容仍需用存在差异的真实资源复验。
 - **统一版本**。拟增加一个根清单，引用曲绘、谱面和播放器等集合的不可变版本。先校验全部依赖，再条件更新单一根指针。先让兼容层按同一根版本解析旧路径，保留旧指针供迁移期使用。模拟写入中断、并发发布和回滚，验证读取端不会混用两批数据。
 - **主站路径**。对照主站 `src/config/assets.ts` 和 `src/lib/assets/release.ts` 验证语言图片路径、区服脚本与媒体路径。当前国际服音乐站由 TW、KR、EN 共用，JP 独立。切换前明确各区服选择哪份产物，并测试同 ID 冲突和缓存更新。
 - **Live2D 与 3D 谱面站**。复用现有构建器。把 APK 依赖、静态舞台包、模型和曲目输入版本纳入检查点。验证 `models.json`、`charts.json`、逐项 manifest 及其所有引用。实测模型动作、表情、遮罩、音画同步和跨服选曲。
@@ -161,10 +183,13 @@ export MOENOTES_SCORE_SNAPSHOT=artifacts/score-check
 export MOENOTES_ALL_SNAPSHOT=artifacts/score-check/cold-all
 export MOENOTES_MEDIA_SNAPSHOT=artifacts/score-check/media-trial
 export MOENOTES_REPLAY_ROOT=artifacts/score-check
+export MOENOTES_MULTI_ROOT=artifacts/score-check
 export MOENOTES_BGM_SNAPSHOT=artifacts/score-check/bgm-trial
 export MOENOTES_DECK_MIRROR=artifacts/score-check/deck-mirror
 python -B -m unittest discover -s tests -v
 ```
+
+`MOENOTES_MULTI_ROOT` 下应包含上表的三份存储、四服镜像 `multi-mirror` 和 `replay-engines` 中的两个 v0.0.12 引擎压缩包。单独运行 `python -B -m unittest discover -s tests -p test_multi_snapshot.py -v` 可复验五语来源、损坏拦截和原版导出。原版仅写入临时目录。
 
 `MOENOTES_SCORE_SNAPSHOT` 指向包含 `trial/`、`mirror/` 和 `reference.json` 的父目录。`MOENOTES_DECK_MIRROR` 指向同版本的扩展镜像。`--offline` 仍会写入所选发布存储。下面的示例将基础谱面快照复制到新建临时目录，连续执行升级与重跑。退出时只清理临时副本。
 
@@ -197,6 +222,12 @@ python -B -m updater.music_site --store "$root/replay-all" --language zh-tw --ou
 (cd ../moenotes && bun ../moenotes-assets/tests/check_music_runtime.mjs "$site")
 ```
 
-验收基线包括 Windows Python 69 项通过、WSL Linux Python 完整回归成功和 C# 124 项通过。主站 `lint:i18n`、`lint:i18n-routing`、`lint:text`、`check:search-seo` 通过，非核心语言存在回退英文提示。后续更新本页时一并记录提交、数据版本、运行参数和未覆盖项。
+在资源仓库根目录激活 Python 环境后，运行以下命令可同时覆盖 C# 与 Python 的集成测试。未指定解释器时有 3 项会跳过。
+
+```bash
+MOENOTES_UPDATER_PYTHON="$(python -c 'import sys; print(sys.executable)')" dotnet test MoenotesAssets.slnx -c Release
+```
+
+Windows 和 WSL Linux 各通过 95 项 Python 回归。加入离线零写入断言后，两端又分别通过最终版 4 项五语专项，其中 3 项与前一轮重叠。Windows C# Release 测试 135 项通过，零跳过。主站 `lint:i18n`、`lint:i18n-routing`、`lint:text`、`check:search-seo` 通过，非核心语言存在回退英文提示。
 
 相关回归用例见 [联合快照](../tests/test_combined_snapshot.py)、[曲绘快照](../tests/test_jacket_snapshot.py)、[音乐和组卡快照](../tests/test_score_snapshot.py)、[提交中断与恢复](../tests/test_scores.py) 和 [母表校验](../tests/test_master.py)。

@@ -7,9 +7,10 @@ and exports TextAsset content, PNG/WebP image pairs, AAC audio and VP9/H.264 MP4
 This is an independent interoperability project. The C# service runs without a game login,
 player credentials, Unity Editor, Python, a Rust runtime or a proprietary CRI plugin.
 
-The optional Python 3.13 updater publishes jackets, scores and music statistics to an isolated store.
-See [通用资源导出器进度与接入方案](docs/ASSET_UPDATER.md) for verified coverage, local replay instructions,
-known limits and the integration roadmap.
+The optional Python 3.13 updater publishes jackets, scores, music statistics, replays and selected media
+to an isolated store. It can also export a local music site.
+See [通用资源导出器进度与接入方案](docs/ASSET_UPDATER.md) for verified coverage, five-language acceptance,
+local replay instructions, known limits and the integration roadmap.
 
 ## Build and run
 
