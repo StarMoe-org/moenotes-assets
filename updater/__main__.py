@@ -4,6 +4,8 @@ import sys
 import time
 from pathlib import Path
 
+from nnnotes import musicdata
+
 from .jackets import JacketEncoder
 from .master import MasterData
 from .music import MusicEncoder
@@ -17,6 +19,9 @@ def main():
     parser = argparse.ArgumentParser(description="Build shared assets and nnnotes music data in isolation.")
     parser.add_argument("--scope", choices=("jackets", "scores", "all"), default="jackets")
     parser.add_argument("--master-root", help="MasterData sync HTTPS root or local mirror with index.json (scores/all)")
+    parser.add_argument("--deck", action="store_true", help="Measure chart expectations and replay seeds (scores/all)")
+    parser.add_argument("--gekisou-aptitude", action="store_true", help="Also measure Gekisou aptitude with --deck")
+    parser.add_argument("--stats-cache", type=Path, help="Local ournotes-sim cache directory for --deck")
     parser.add_argument("--offline", action="store_true", help="Retry music from an existing local score snapshot and local master mirror")
     parser.add_argument("--config", type=Path, help="C# TOML with version_url and regions")
     parser.add_argument("--assembly", type=Path, default=Path("CSharp/bin/Release/net10.0/MoenotesAssets.dll"))
@@ -30,6 +35,10 @@ def main():
     args = parser.parse_args()
     if args.scope != "jackets" and not args.master_root:
         parser.error("--scope scores/all needs --master-root")
+    if args.deck and args.scope == "jackets":
+        parser.error("--deck needs --scope scores/all")
+    if not args.deck and (args.gekisou_aptitude or args.stats_cache):
+        parser.error("--gekisou-aptitude and --stats-cache need --deck")
     if args.offline and (args.scope != "scores" or not args.store or "://" in args.master_root):
         parser.error("--offline needs --scope scores, --store and a local --master-root")
     if not args.offline and (not args.config or not args.config.is_file() or not args.assembly.is_file()):
@@ -48,7 +57,8 @@ def main():
     if args.scope in ("jackets", "all"):
         pipelines.append(Updater(store, JacketEncoder(), verify=args.verify, allow_tw_ja=args.allow_tw_ja))
     if args.scope in ("scores", "all"):
-        scores = ScoreUpdater(store, MasterData(args.master_root), MusicEncoder(), verify=args.verify)
+        deck = musicdata.Deck(aptitude=args.gekisou_aptitude, cache=args.stats_cache) if args.deck else None
+        scores = ScoreUpdater(store, MasterData(args.master_root, deck=args.deck), MusicEncoder(deck), verify=args.verify)
         pipelines.append(scores)
     if args.offline:
         report = scores.replay(args.language)

@@ -12,8 +12,6 @@ from .publication import IntegrityError, checked_hash, digest
 
 
 REGIONS = {"tw": "hk-tw-mo", "en": "en", "kr": "kr", "jp": "jp"}
-TABLES = musicdata.tables_of(False, False)
-FILES = (deckdata.MANIFEST, *(f"{table}.json" for table in TABLES))
 DOCUMENT_LIMIT = 8 << 20
 TABLE_LIMIT = 128 << 20
 BATCH_LIMIT = 256 << 20
@@ -53,7 +51,7 @@ def _document(data):
     return value
 
 
-def _identity(regions, region):
+def _identity(regions, region, tables):
     slug = REGIONS[region]
     try:
         item = regions[slug]
@@ -70,7 +68,9 @@ def _identity(regions, region):
         resource_hash = entry["resource_hash"] if region == "jp" else None
         if region == "jp" and not re.fullmatch(r"[0-9a-fA-F]{32}", resource_hash):
             raise MasterError("Invalid JP resource hash")
-        files = {name: checked_hash(item["files"][name]) for name in FILES}
+        names = [deckdata.MANIFEST]
+        names.extend(f"{t}.json" for t in tables if t not in deckdata.OPTIONAL_TABLES or f"{t}.json" in item["files"])
+        files = {name: checked_hash(item["files"][name]) for name in names}
         if "manifest_sha256" in entry and entry["manifest_sha256"] != files[deckdata.MANIFEST]:
             raise MasterError("Inconsistent master manifest digest")
     except (KeyError, TypeError, IntegrityError):
@@ -80,7 +80,8 @@ def _identity(regions, region):
 
 
 class MasterData:
-    def __init__(self, root: str | Path):
+    def __init__(self, root: str | Path, *, deck=False):
+        self.tables = musicdata.tables_of(deck, False)
         if not isinstance(root, (str, Path)) or not str(root).strip():
             raise MasterError("Missing master data root")
         self._opener = None
@@ -130,7 +131,7 @@ class MasterData:
             raise MasterError("Unexpected master data region")
         if self._regions is None:
             self._regions = self._index()
-        identity = _identity(self._regions, region)
+        identity = _identity(self._regions, region, self.tables)
         if (identity["version"] != origin.get("master_version") or identity["resource_version"] != origin.get("resource_version")
                 or identity["resource_hash"] != origin.get("resource_hash")):
             raise MasterError("Master data and catalog versions differ")
@@ -144,6 +145,8 @@ class MasterData:
             return self._snapshots[region]
 
         def verified(name, limit):
+            if name not in identity["files"]:
+                raise MasterError(f"Unindexed master data: {name}")
             expected = identity["files"][name]
             data = self._read(f"{region}/master/{name}", limit)
             if digest(data) != expected:
@@ -168,7 +171,9 @@ class MasterData:
                 raise MasterError("Invalid master manifest inventory")
             # The index hashes decoded JSON. nnnotes uses the upstream .bin hashes for provenance.
             source = deckdata.MasterSource(deckdata.API, region, identity["version"], hashes, read, decoded=True)
-            tables, shas = deckdata.read_master(source, None, TABLES)
+            tables, shas = deckdata.read_master(source, None, self.tables)
+            if set(shas) != {name.removesuffix(".json") for name in identity["files"] if name != deckdata.MANIFEST}:
+                raise MasterError("Master manifest and indexed tables differ")
         except (AttributeError, KeyError, TypeError, deckdata.DeckDataError):
             raise MasterError("Invalid master manifest or decoded table") from None
         snapshot = Snapshot(tables, shas, source.version, source.source, identity)
@@ -179,5 +184,5 @@ class MasterData:
         if self._used:
             current = self._index()
             for region in self._used:
-                if _identity(current, region) != _identity(self._regions, region):
+                if _identity(current, region, self.tables) != _identity(self._regions, region, self.tables):
                     raise MasterError("Master data changed during conversion")

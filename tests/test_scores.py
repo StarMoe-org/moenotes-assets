@@ -110,7 +110,8 @@ class ScoreTests(unittest.TestCase):
         (self.root / "index.json").write_bytes(encode(dict(schema_version=1, regions=self.regions)))
 
     def updater(self, verify=False):
-        return ScoreUpdater(self.store, MasterData(self.root), self.encoder, verify=verify)
+        master = MasterData(self.root, deck=self.encoder.deck is not None)
+        return ScoreUpdater(self.store, master, self.encoder, verify=verify)
 
     def build(self, *languages, verify=False):
         self.source.work.clear()
@@ -371,6 +372,42 @@ class ScoreTests(unittest.TestCase):
 
         with patch.object(self.source, "plan", jackets.plan, create=True), patch.object(self.source, "extract", extract):
             return run_pipelines(self.source, ["zh-tw"], [Updater(self.store, JacketEncoder()), self.updater(verify=True)])
+
+    def test_deck_model_failure_keeps_both_publications_and_rejects_incomplete_results(self):
+        jackets = Replay()
+        for name in musicdata.tables_of(True, False):
+            self.tables.setdefault(name, [])
+        self.save()
+        self.combined(jackets)
+        before = [self.store.read(key) for key in (CURRENT, ScorePublication.current)]
+        jackets.seeds[KEY] += 1
+        self.encoder = MusicEncoder(musicdata.Deck(aptitude=True))
+        with patch.object(self.encoder, "measure", side_effect=musicdata.MusicDataError("outside search domain")) as measure:
+            with self.assertRaisesRegex(IntegrityError, "Deck conversion"):
+                self.combined(jackets)
+            self.assertEqual([c["scoreId"] for c in measure.call_args.args[-1]], [11, 12])
+        with patch.object(self.encoder, "measure", return_value=dict(format=musicdata.DECK_STATS_FORMAT, charts=[])):
+            with self.assertRaisesRegex(IntegrityError, "Deck conversion"):
+                self.updater().replay()
+        self.assertFalse((self.root / "store/state/deck").exists())
+        self.assertEqual(before, [self.store.read(key) for key in (CURRENT, ScorePublication.current)])
+
+    def test_deck_requires_matching_extended_mirror_and_optional_manifest(self):
+        self.tables.update({k: [] for k in musicdata.tables_of(True, False) if k not in self.tables})
+        self.save()
+        before = self.build()["revision"]
+        self.encoder = MusicEncoder(musicdata.Deck(aptitude=False))
+        index = self.root / "index.json"
+        files = self.regions["hk-tw-mo"]["files"]
+        for name in ("MasterLiveSettings.json", "MasterArenaMusic.json", "MasterText.json"):
+            saved = files.pop(name)
+            if name == "MasterText.json":
+                files[name] = digest(b"changed")
+            index.write_bytes(encode(dict(schema_version=1, regions=self.regions)))
+            with self.subTest(name=name), self.assertRaises(MasterError):
+                self.updater().replay()
+            files[name] = saved
+        self.assertEqual(ScorePublication(self.store).revision, before)
 
     def test_combined_master_change_prevents_both_pointer_writes(self):
         jackets = Replay()

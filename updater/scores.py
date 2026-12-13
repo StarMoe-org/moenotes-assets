@@ -17,7 +17,7 @@ JSON = "application/json"
 GZIP = "application/gzip"
 SUS = "text/plain; charset=utf-8"
 EXTENSIONS = {JSON: ".json", SUS: ".sus"}
-CONVERSION_ERRORS = (ValueError, TypeError, KeyError, IndexError, ArithmeticError, OSError, zlib.error)
+CONVERSION_ERRORS = (ValueError, TypeError, KeyError, IndexError, ArithmeticError, zlib.error)
 
 
 def score_file(key, files):
@@ -113,6 +113,8 @@ class ScoreUpdater(Pipeline):
         self.encoder = encoder
         self.metrics.clear()
         self.metrics.update(score_hits=0, facts_hits=0, document_hits=0, conversions=0, documents=0)
+        self.metrics.update(deck_runs=0, deck_hits=0)
+        self.measurements = {}
         self.assets = {}
         self.facts = {}
         self.documents = {}
@@ -204,6 +206,21 @@ class ScoreUpdater(Pipeline):
         self.facts[identity] = self.pub.checkpoint("facts", identity, record)
         return record
 
+    def measure(self, task, scope, snapshot, facts):
+        # Catalog hashes and locale differ even when all model inputs are identical.
+        identity = digest(encode({k: task[k] for k in ("recipe", "master", "charts")}))
+        cached = self.cached("deck", identity, self.measurements)
+        if cached:
+            data = self.pub.load(cached["file"])
+            return json.loads(data, parse_float=deckdata._Num), None
+        self.metrics["deck_runs"] += 1
+        records = []
+        for sid in sorted(facts):
+            key = facts[sid]["asset"]["key"]
+            raw = self.pub.load(original(scope["entries"][key]["asset"]))
+            records.append(deckdata.chart_record(sid, key, raw))
+        return self.encoder.measure(scope["source"], snapshot, records), identity
+
     def document(self, scope, snapshot):
         task = document_task(scope)
         identity = digest(encode(task))
@@ -216,8 +233,14 @@ class ScoreUpdater(Pipeline):
             if key not in self.converted:
                 self.converted[key] = decode_facts(record, self.pub.load(record["file"]), int(sid))
             facts[int(sid)] = self.converted[key]
-        data = self.encoder.build(scope["source"], snapshot, facts)
-        check_document(data, scope["source"], snapshot, facts)
+        stats = pending = None
+        if self.encoder.deck:
+            stats, pending = self.measure(task, scope, snapshot, facts)
+        data = self.encoder.build(scope["source"], snapshot, facts, stats)
+        check_document(data, scope["source"], snapshot, facts, self.encoder.deck)
+        if pending:
+            ref = self.pub.blob(deckdata.encode(stats), JSON)
+            self.measurements[pending] = self.pub.checkpoint("deck", pending, dict(identity=pending, file=ref))
         self.metrics["documents"] += 1
         record = dict(task, identity=identity, file=self.pub.blob(data, JSON))
         self.documents[identity] = self.pub.checkpoint("document", identity, record)
@@ -227,8 +250,11 @@ class ScoreUpdater(Pipeline):
         scope = dict(source=origin, entries=entries, facts={}, failures=failures, recipe=self.encoder.document_recipe)
         try:
             scope["master"] = self.master.describe(origin)
-            if offline and "document" in previous and scope["master"] != previous["master"]:
-                raise MasterError("Offline mirror differs from the published music snapshot")
+            if offline and "document" in previous:
+                old = previous["master"]
+                current = scope["master"]
+                if old != dict(current, files=old["files"]) or not old["files"].items() <= current["files"].items():
+                    raise MasterError("Offline mirror differs from the published music snapshot")
             if (not failures and not previous.get("failures") and "document" in previous
                     and all(scope[k] == previous.get(k) for k in ("source", "master", "recipe", "entries"))):
                 self.metrics["facts_hits"] += len(previous["facts"])
@@ -237,7 +263,7 @@ class ScoreUpdater(Pipeline):
             snapshot = self.master.load(origin)
             rows = bindings(snapshot.tables)
         except (MasterError, KeyError, ValueError, TypeError) as error:
-            if offline:
+            if offline or self.encoder.deck:
                 raise
             failures["$master"] = dict(stage="master", error=type(error).__name__)
         else:
@@ -257,8 +283,12 @@ class ScoreUpdater(Pipeline):
                 try:
                     scope["document"] = self.document(scope, snapshot)
                 except CONVERSION_ERRORS as error:
+                    if self.encoder.deck:
+                        raise IntegrityError("Deck conversion failed before publication") from error
                     failures["$document"] = dict(stage="document", error=type(error).__name__)
         if "document" not in scope:
+            if self.encoder.deck:
+                raise IntegrityError("Deck requires all referenced charts")
             held = previous.get("document") or previous.get("previous_document")
             if held:
                 scope["previous_document"] = held

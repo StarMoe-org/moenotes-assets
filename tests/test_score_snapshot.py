@@ -2,18 +2,29 @@
 import gzip
 import json
 import os
+import shutil
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 from nnnotes import deckdata, musicdata
 
+from updater.master import MasterData
+from updater.music import MusicEncoder, bindings, canonical, check_document, decode_facts, metadata
 from updater.publication import digest, encode
-from updater.scores import JSON, SUS, ScorePublication
+from updater.scores import JSON, SUS, ScorePublication, ScoreUpdater
 from updater.storage import LocalStore
 
 
 SNAPSHOT = os.environ.get("MOENOTES_SCORE_SNAPSHOT")
+DECK_MIRROR = os.environ.get("MOENOTES_DECK_MIRROR")
+# SHA-256 of independent nnnotes 0.2.7 exports with --no-bgm --no-gekisou-aptitude.
+DECK_EXPORTS = {
+    "zh-cn": "ff5a5b6309a649022324a92545d6dc053f02c204691c43a9e4abbb8283379cc0",
+    "zh-tw": "2fc93e15deadd9e946889fc7015289aed6a75ffaa571465a2538d07ccfaaefcc",
+}
 CATALOGS = {
     "zh-cn": "163ee9eb7a12025d9b4e085d3829ad8484e77d955e2ffd76fdefe1d1028edc55",
     "zh-tw": "0d90dc60bf4c762e84b845422acd09657979624a7f6572a432bea3953521ead6",
@@ -76,6 +87,69 @@ class ScoreSnapshotTests(unittest.TestCase):
                 self.assertEqual(result["sha256"], digest(actual))
                 self.assertTrue(out.read_bytes() == actual)
         self.assertEqual(self.pub.metrics["puts"], 0)
+
+    @unittest.skipUnless(DECK_MIRROR, "Set MOENOTES_DECK_MIRROR to the matching extended mirror")
+    def test_aptitude_matches_original_and_preserves_model_bounds(self):
+        origin = self.tw["source"]
+        snapshot = MasterData(DECK_MIRROR, deck=True).load(origin)
+        encoder = MusicEncoder(musicdata.Deck(aptitude=True))
+
+        def fetch(name):
+            return self.pub.load(self.tw["entries"][deckdata.chart_key(name)]["asset"]["raw"])
+
+        for music_id in (100001, 100091):
+            songs = [s for s in snapshot.tables["MasterLiveMusic"] if s["_id"] == music_id]
+            sample = replace(snapshot, tables={**snapshot.tables, "MasterLiveMusic": songs})
+            rows = bindings(sample.tables)
+            records = deckdata.charts(list(rows.values()), fetch)
+            if music_id == 100091:
+                with self.assertRaisesRegex(musicdata.MusicDataError, "chart 10009100: chart expectation check"):
+                    encoder.measure(origin, sample, records)
+                continue
+            facts = {}
+            for sid in rows:
+                record = self.tw["facts"][str(sid)]
+                facts[sid] = decode_facts(record, self.pub.load(record["file"]), sid)
+            stats = encoder.measure(origin, sample, records)
+            data = encoder.build(origin, sample, facts, stats)
+            check_document(data, origin, sample, facts, encoder.deck)
+            expected = musicdata.build(sample.tables, sample.shas, fetch, None, deck=musicdata.Deck(aptitude=True),
+                                       **metadata(origin, sample))
+            self.assertTrue(expected["songs"][0]["charts"][0]["deck"]["gekisouAptitude"])
+            self.assertTrue(data == canonical(expected))
+
+    @unittest.skipUnless(DECK_MIRROR, "Set MOENOTES_DECK_MIRROR to the matching extended mirror")
+    def test_deck_upgrade_recovers_after_measurement_and_matches_nnnotes(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())) / "copy"
+        shutil.copytree(self.root / "trial", root)
+        store = LocalStore(root)
+        deck = musicdata.Deck(aptitude=False)
+
+        def replay(verify=False):
+            return ScoreUpdater(store, MasterData(DECK_MIRROR, deck=True), MusicEncoder(deck), verify=verify).replay()
+
+        write = store.write
+
+        def interrupt(key, data, expected=None):
+            if key.startswith("state/document/"):
+                raise OSError("interrupted after deck checkpoint")
+            write(key, data, expected)
+
+        with patch.object(store, "write", side_effect=interrupt), self.assertRaisesRegex(OSError, "after deck"):
+            replay()
+        self.assertEqual(ScorePublication(store).revision, self.pub.revision)
+        with patch.object(deck, "stats", side_effect=AssertionError("recomputed deck")):
+            result = replay(verify=True)
+            self.assertFalse(result["failures"])
+            self.assertEqual((result["deck_runs"], result["deck_hits"], result["documents"]), (0, 2, 2))
+            self.assertEqual((result["downloads"], result["extractions"], result["conversions"]), (0, 0, 0))
+            pub = ScorePublication(store)
+            for language, expected in DECK_EXPORTS.items():
+                scope = pub.languages[language]
+                self.assertTrue(scope["facts"] == self.tw["facts"])
+                self.assertEqual(digest(pub.load(scope["document"]["file"])), expected)
+            repeat = replay()
+            self.assertEqual((repeat["gets"], repeat["puts"], repeat["documents"]), (2, 0, 0))
 
     def test_historical_charts_except_one_revised_fever(self):
         reference = (self.root / "reference.json").read_bytes()
