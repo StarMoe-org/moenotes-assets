@@ -8,9 +8,13 @@ This is an independent interoperability project. The C# service runs without a g
 player credentials, Unity Editor, Python, a Rust runtime or a proprietary CRI plugin.
 
 The optional Python 3.13 updater publishes jackets, scores, music statistics, replays and selected media
-to an isolated store. It can also export a local music site.
-See [通用资源导出器进度与接入方案](docs/ASSET_UPDATER.md) for verified coverage, five-language acceptance,
-local replay instructions, known limits and the integration roadmap.
+to an isolated store. After building matching jackets and scores with `--scope all --replay`, run
+`python -B -m updater.release --store "$store"` to verify all languages and activate one root revision.
+The root includes selected media when present. Export a local site with
+`python -B -m updater.music_site --require-root --store "$store" --language zh-cn --output "$site"`.
+Keep the returned root revision for rollback. Each site has its own output directory outside the store.
+See [通用资源导出器进度与接入方案](docs/ASSET_UPDATER.md) for the five-language acceptance results,
+rollback commands, known limits and the integration roadmap.
 
 ## Build and run
 
