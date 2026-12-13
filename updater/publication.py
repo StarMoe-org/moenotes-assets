@@ -33,7 +33,8 @@ def object_key(ref):
     sha = checked_hash(ref["sha256"])
     ext = {"image/png": "png", "image/webp": "webp", DELTA: "rgba.z",
            "application/json": "json", "application/gzip": "gz",
-           "text/plain; charset=utf-8": "sus", "application/x-cri-acb": "acb"}[ref["media_type"]]
+           "text/plain; charset=utf-8": "sus", "application/x-cri-acb": "acb",
+           "text/javascript": "js", "application/wasm": "wasm"}[ref["media_type"]]
     return f"store/{sha[:2]}/{sha}.{ext}"
 
 

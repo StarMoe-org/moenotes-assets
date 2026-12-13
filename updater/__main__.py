@@ -10,6 +10,7 @@ from .jackets import JacketEncoder
 from .master import MasterData
 from .music import MusicEncoder
 from .pipeline import SOURCES, Updater, run_pipelines
+from .replay import Replay
 from .scores import ScoreUpdater
 from .source import open_source
 from .storage import LocalStore, S3Store
@@ -19,6 +20,9 @@ def main():
     parser = argparse.ArgumentParser(description="Build shared assets and nnnotes music data in isolation.")
     parser.add_argument("--scope", choices=("jackets", "scores", "all"), default="jackets")
     parser.add_argument("--master-root", help="MasterData sync HTTPS root or local mirror with index.json (scores/all)")
+    parser.add_argument("--replay", action="store_true", help="Build replay and deck data (implies --deck --bgm)")
+    parser.add_argument("--replay-engine", type=Path, help="Matching WASM replay package for --replay")
+    parser.add_argument("--recommend-engine", type=Path, help="Matching WASM recommendation package for --replay-engine")
     parser.add_argument("--bgm", action="store_true", help="Read actual BGM lengths from cue sheets (scores/all)")
     parser.add_argument("--deck", action="store_true", help="Measure chart expectations and replay seeds (scores/all)")
     parser.add_argument("--gekisou-aptitude", action="store_true", help="Also measure Gekisou aptitude with --deck")
@@ -34,6 +38,12 @@ def main():
     target.add_argument("--s3-bucket", help="Isolated test bucket, uses the SDK environment")
     parser.add_argument("--prefix", help="Required with --s3-bucket, under pilot/")
     args = parser.parse_args()
+    if args.replay:
+        args.deck = args.bgm = True
+    if args.replay_engine and not args.replay:
+        parser.error("--replay-engine needs --replay")
+    if args.recommend_engine and not args.replay_engine:
+        parser.error("--recommend-engine needs --replay-engine")
     if args.scope != "jackets" and not args.master_root:
         parser.error("--scope scores/all needs --master-root")
     if args.bgm and args.scope == "jackets":
@@ -61,7 +71,9 @@ def main():
         pipelines.append(Updater(store, JacketEncoder(), verify=args.verify, allow_tw_ja=args.allow_tw_ja))
     if args.scope in ("scores", "all"):
         deck = musicdata.Deck(aptitude=args.gekisou_aptitude, cache=args.stats_cache) if args.deck else None
-        scores = ScoreUpdater(store, MasterData(args.master_root, deck=args.deck), MusicEncoder(deck, bgm=args.bgm), verify=args.verify)
+        replay = Replay(deck, args.replay_engine, args.recommend_engine) if args.replay else None
+        encoder = MusicEncoder(deck, bgm=args.bgm, replay=replay)
+        scores = ScoreUpdater(store, MasterData(args.master_root, deck=args.deck), encoder, verify=args.verify)
         pipelines.append(scores)
     if args.offline:
         report = scores.replay(args.language)

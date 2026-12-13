@@ -108,9 +108,12 @@ def attach_deck(doc, snapshot, deck, stats):
 
 
 class MusicEncoder:
-    def __init__(self, deck=None, *, bgm=False):
+    def __init__(self, deck=None, *, bgm=False, replay=None):
         self.deck = deck
         self.bgm = bgm
+        if replay and not (deck and bgm):
+            raise MusicError("Replay requires deck statistics and real BGM lengths")
+        self.replay = replay
         versions = {name: version(name) for name in ("nnnotes", "numpy")}
         if versions["nnnotes"] != "0.2.7":
             raise RuntimeError("Install updater/requirements.txt")
@@ -119,6 +122,8 @@ class MusicEncoder:
                                 "facts": self.recipe, "deck": False, "bgm": bgm, "full": False}
         if deck:
             self.document_recipe["deck"] = dict(model=deck.info(), seeds=deck.seeds, aptitude=deck.aptitude)
+            if replay:
+                self.document_recipe["replay"] = replay.recipe
 
     def task(self, row, key, sha):
         return dict(recipe=self.recipe, key=key, input=checked_hash(sha), row=digest(encode(row)))

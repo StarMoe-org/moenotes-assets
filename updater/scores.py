@@ -10,6 +10,7 @@ from .master import MasterError
 from .music import bindings, check_document, decode_facts
 from .pipeline import SOURCES, Pipeline, check_file, check_inputs, publish_results
 from .publication import IntegrityError, Snapshot, checked_hash, digest, encode, object_key
+from .replay import validate_files
 from .source import SourceError
 
 
@@ -74,6 +75,15 @@ class ScorePublication(Snapshot):
     format = "moenotes.scores/1"
     current = "published/scores/current.json"
 
+    def verify(self, record):
+        super().verify(record)
+        if "replay" in record.get("recipe", {}):
+            doc = json.loads(self.load(record["file"]))
+            files = {name: self.load(ref) for name, ref in record["replay_files"].items()}
+            provenance = validate_files(files, doc["replay"], doc["songs"])
+            if dict(doc["provenance"], replay=provenance["replay"]) != provenance:
+                raise IntegrityError("Replay and music provenance differ")
+
     def validate(self, languages, verify, changed):
         pairs = set()
         for language, scope in languages.items():
@@ -124,6 +134,7 @@ class ScoreUpdater(Pipeline):
         if self.cues:
             self.metrics.update(acb_hits=0, bgm_reads=0)
         self.measurements = {}
+        self.records = {}
         self.assets = {}
         self.facts = {}
         self.documents = {}
@@ -215,20 +226,29 @@ class ScoreUpdater(Pipeline):
         self.facts[identity] = self.pub.checkpoint("facts", identity, record)
         return record
 
+    def runtime(self, scope, facts):
+        records = []
+        for sid in sorted(facts):
+            asset = facts[sid]["asset"]
+            key = asset["key"]
+            identity = sid, key, asset["sha256"]
+            if identity not in self.records:
+                raw = self.pub.load(original(scope["entries"][key]["asset"]))
+                self.records[identity] = deckdata.chart_record(sid, key, raw)
+            records.append(self.records[identity])
+        return records
+
     def measure(self, task, scope, snapshot, facts):
         # Catalog hashes and locale differ even when all model inputs are identical.
         recipe = dict(task["recipe"], bgm=False)
+        recipe.pop("replay", None)
         identity = digest(encode(dict(recipe=recipe, master=task["master"], charts=task["charts"])))
         cached = self.cached("deck", identity, self.measurements)
         if cached:
             data = self.pub.load(cached["file"])
             return json.loads(data, parse_float=deckdata._Num), None
         self.metrics["deck_runs"] += 1
-        records = []
-        for sid in sorted(facts):
-            key = facts[sid]["asset"]["key"]
-            raw = self.pub.load(original(scope["entries"][key]["asset"]))
-            records.append(deckdata.chart_record(sid, key, raw))
+        records = self.runtime(scope, facts)
         return self.encoder.measure(scope["source"], snapshot, records), identity
 
     def document(self, scope, snapshot):
@@ -252,8 +272,13 @@ class ScoreUpdater(Pipeline):
         if pending:
             ref = self.pub.blob(deckdata.encode(stats), JSON)
             self.measurements[pending] = self.pub.checkpoint("deck", pending, dict(identity=pending, file=ref))
+        if self.encoder.replay:
+            records = self.runtime(scope, facts)
+            data, files = self.encoder.replay.build(self.pub, data, snapshot, records)
         self.metrics["documents"] += 1
         record = dict(task, identity=identity, file=self.pub.blob(data, JSON))
+        if self.encoder.replay:
+            record["replay_files"] = files
         self.documents[identity] = self.pub.checkpoint("document", identity, record)
         return record
 
