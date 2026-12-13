@@ -12,7 +12,10 @@ to an isolated store. After building matching jackets and scores with `--scope a
 `python -B -m updater.release --store "$store"` to verify all languages and activate one root revision.
 The root includes selected media when present. Export a local site with
 `python -B -m updater.music_site --require-root --store "$store" --language zh-cn --output "$site"`.
-Keep the returned root revision for rollback. Each site has its own output directory outside the store.
+For a single switch across languages, run `python -B -m updater.site --store "$store" --output "$combined"`.
+Optionally add `--player "$chart_site"` to include a verified local format 2 chart and model site.
+Use the outer `build.json` to locate the immutable `siteRoot` and its music directories. Keep the root revision
+and any player input for rollback. Use separate output directories outside the store for each export mode.
 See [通用资源导出器进度与接入方案](docs/ASSET_UPDATER.md) for the five-language acceptance results,
 rollback commands, known limits and the integration roadmap.
 
