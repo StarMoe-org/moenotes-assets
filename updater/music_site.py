@@ -1,0 +1,225 @@
+"""Publish a local music site. Serve the immutable siteRoot named by the outer build.json."""
+import argparse
+import gzip
+import io
+import json
+import re
+import sys
+from pathlib import Path
+
+import brotli
+from nnnotes import musicdata
+from PIL import Image
+
+from .master import REGIONS
+from .music import decode_facts
+from .pipeline import SOURCES
+from .publication import IntegrityError, Publication, checked_hash, digest, encode
+from .replay import TYPES
+from .scores import ScorePublication, document_task
+from .storage import Conflict, LocalStore, _validate_key
+
+
+FILE = "music-data.json"
+MARKER = "build.json"
+CATALOG = ("region", "locale", "metadata_region", "catalog_sha256", "resource_version", "resource_hash", "snapshot")
+
+
+def selected(pub, language):
+    scope = pub.languages.get(language)
+    if not scope or scope["failures"] or "previous_document" in scope:
+        raise IntegrityError(f"Missing or incomplete {pub.collection} snapshot for {language}")
+    for key, entry in scope["entries"].items():
+        if ("retained_from" in entry or "previous_music" in entry or entry.get("fallback")
+                or pub.collection == "jackets" and entry["source"] != scope["source"]):
+            raise IntegrityError(f"Stale or fallback entry: {key}")
+    return scope
+
+
+def check_source(language, scores, jackets):
+    origin = scores["source"]
+    master = scores["master"]
+    checked_hash(origin["catalog_sha256"])
+    if origin["region"] == "jp" and not re.fullmatch("[0-9a-fA-F]{32}", origin.get("resource_hash") or ""):
+        raise IntegrityError("Missing or invalid JP resource hash")
+    if ((origin["region"], origin["locale"]) != SOURCES[language]
+            or origin["metadata_region"] != REGIONS[origin["region"]] or not origin["resource_version"]
+            or any(origin.get(k) != jackets["source"].get(k) for k in CATALOG)
+            or any(origin.get(k) != master.get(k) for k in ("region", "metadata_region", "resource_version", "resource_hash"))
+            or master["version"] != origin["master_version"]):
+        raise IntegrityError("Mismatched score, jacket or master source")
+    record = scores.get("document")
+    if (not record or not record.get("replay_files") or record["file"]["media_type"] != "application/json"
+            or not scores["recipe"]["bgm"] or not scores["recipe"]["deck"] or not scores["recipe"].get("replay")
+            or not document_task(scores).items() <= record.items()):
+        raise IntegrityError("Expected a current music document with deck, BGM and replay")
+
+
+def check_music(pub, scope, doc):
+    source = scope["source"]
+    p = doc["provenance"]
+    catalog = p["catalog"]
+    if (doc["format"] != musicdata.FORMAT or not doc["songs"] or not doc["deck"]
+            or p["deck"] != scope["recipe"]["deck"]["model"] or p["region"] != source["region"]
+            or p["client"]["versionName"] != source["client_version"]
+            or p["master"]["version"] != source["master_version"]
+            or catalog["sha256"] != source["catalog_sha256"] or catalog["resourceVersion"] != source["resource_version"]
+            or catalog.get("resourceHash") != source.get("resource_hash")):
+        raise IntegrityError("Music document differs from the score snapshot")
+    ids = [song["id"] for song in doc["songs"]]
+    if ids != sorted(set(ids)):
+        raise IntegrityError("Expected unique ordered song IDs")
+    for field, table in (("bandIds", "bands"), ("vocalCharacterIds", "characters"), ("bestMusicTagIds", "tags")):
+        known = {item["id"] for item in doc[table]}
+        if any(set(song[field]) - known for song in doc["songs"]):
+            raise IntegrityError(f"Unknown song reference: {field}")
+    seen = set()
+    for song in doc["songs"]:
+        row = song["master"]["MasterLiveMusic"]
+        bgm = song["bgm"]
+        sheet = bgm["cueSheet"]
+        if (song["id"] != row["_id"] or song["jacket"] != row["_jacketAssetName"]
+                or bgm["soundId"] != row["_musicSoundID"] or sheet not in scope["bgm"]["sheets"]
+                or bgm["length"] != scope["bgm"]["lengths"][sheet][bgm["cue"]]):
+            raise IntegrityError(f"Invalid song binding: {song['id']}")
+        expected = [(d, row[f"_{d}ID"]) for d in musicdata.DIFFICULTIES if row.get(f"_{d}ID")]
+        if not expected or expected != [(c["difficulty"], c["scoreId"]) for c in song["charts"]]:
+            raise IntegrityError(f"Invalid song charts: {song['id']}")
+        for chart in song["charts"]:
+            sid = str(chart["scoreId"])
+            record = scope["facts"][sid]
+            facts = decode_facts(record, pub.load(record["file"]), int(sid))
+            if (sid in seen or not set(musicdata.DECK_CHART_KEYS) <= chart["deck"].keys()
+                    or chart != dict(facts, difficulty=chart["difficulty"], deck=chart["deck"])):
+                raise IntegrityError(f"Invalid music chart: {sid}")
+            seen.add(sid)
+    if seen != scope["facts"].keys():
+        raise IntegrityError("Music document does not cover the published charts")
+
+
+def replay_files(pub, record, doc):
+    # ScorePublication.validate already checked the manifest, provenance and every runtime binding.
+    prefix = f"replay/{checked_hash(doc['replay']['sha256'])}/"
+    refs = record["replay_files"]
+    engines = {}
+    for name, ref in refs.items():
+        _validate_key(name)
+        if TYPES.get(Path(name).suffix) != ref["media_type"]:
+            raise IntegrityError(f"Invalid replay media type: {name}")
+        if name.startswith(("engine/", "recommend/")):
+            engines[name] = ref["sha256"]
+    if engines != record["recipe"]["replay"]["engines"]:
+        raise IntegrityError("Replay engine package differs from the published recipe")
+    return {prefix + name: pub.load(ref) for name, ref in refs.items()}
+
+
+def covers(pub, scope, songs):
+    files = {}
+    for name in sorted({song["jacket"] for song in songs}):
+        if not re.fullmatch(r"[\w-][\w.-]*", name):
+            raise IntegrityError("Invalid jacket name")
+        entry = scope["entries"].get("Image/Jacket/" + name)
+        if not entry or "music" not in entry or entry["music"]["file"]["media_type"] != "image/webp":
+            raise IntegrityError(f"Missing music thumbnail: {name}")
+        data = pub.load(entry["music"]["file"])
+        with Image.open(io.BytesIO(data), formats=["WEBP"]) as image:
+            image.load()
+        files[f"jackets/{name}.webp"] = data
+    if len({name.casefold() for name in files}) != len(files):
+        raise IntegrityError("Conflicting jacket names")
+    return files
+
+
+def outputs(scores, jackets, language):
+    scope = selected(scores, language)
+    images = selected(jackets, language)
+    check_source(language, scope, images)
+    for pub, selected_scope in ((scores, scope), (jackets, images)):
+        pub.validate({language: selected_scope}, verify=True, changed=False)
+    record = scope["document"]
+    raw = scores.load(record["file"])
+    doc = json.loads(raw)
+    check_music(scores, scope, doc)
+    files = covers(jackets, images, doc["songs"])
+    p = doc["provenance"]
+    version = re.sub(r"[^A-Za-z0-9._-]", "_", p["master"]["version"])
+    sha = digest(raw)
+    marker = dict(format="moenotes.music-data-build/1", file=FILE, sha256=sha, bytes=len(raw),
+                  archive=f"archive/{version}/{sha}.json", replay=doc["replay"], songs=len(doc["songs"]),
+                  charts=len(scope["facts"]), jackets=len(files),
+                  inputs=dict(language=language, scores=scores.revision, jackets=jackets.revision),
+                  provenance=dict(region=p["region"], client=p["client"], masterVersion=p["master"]["version"],
+                                  deckCommit=p["deck"]["commit"], exporterVersion=p["exporter"]["version"]))
+    files.update(replay_files(scores, record, doc))
+    files[marker["archive"]] = raw
+    files[FILE] = raw
+    files[FILE + ".br"] = brotli.compress(raw, quality=9)
+    if brotli.decompress(files[FILE + ".br"]) != raw:
+        raise IntegrityError("Brotli round trip failed")
+    files[MARKER] = encode(marker)
+    for name, data in list(files.items()):
+        if name.endswith((".json", ".js", ".wasm")):
+            compressed = gzip.compress(data, compresslevel=6, mtime=0)
+            if gzip.decompress(compressed) != data:
+                raise IntegrityError(f"Gzip round trip failed: {name}")
+            files[name + ".gz"] = compressed
+    return marker, files
+
+
+def immutable(site, key, data):
+    existing = site.read(key)
+    if existing is None:
+        try:
+            site.write(key, data)
+        except Conflict:
+            pass
+        existing = site.read(key)
+    if not existing or existing[0] != data:
+        raise IntegrityError(f"Missing or damaged site file: {key}")
+
+
+def publish(store, language, output):
+    if not store.is_dir() or store.resolve().is_relative_to(output.resolve()) or output.resolve().is_relative_to(store.resolve()):
+        raise ValueError("Expected an existing store and an independent output directory")
+    source, site = LocalStore(store), LocalStore(output)
+    previous = site.read(MARKER)
+    if previous and not json.loads(previous[0]).get("siteRoot"):
+        raise IntegrityError("Output already contains a different site")
+    scores, jackets = ScorePublication(source), Publication(source)
+    marker, files = outputs(scores, jackets, language)
+    revision = digest(encode({name: digest(data) for name, data in files.items()}))
+    root = f"versions/{revision}"
+    # The nested marker makes this directory a standalone nnnotes site.
+    build = files.pop(MARKER)
+    for name, data in files.items():
+        immutable(site, f"{root}/{name}", data)
+    immutable(site, f"{root}/{MARKER}", build)
+    pointer = dict(marker, siteRoot=root, file=f"{root}/{FILE}", archive=f"{root}/{marker['archive']}",
+                   replay=dict(marker["replay"], manifestUrl=f"{root}/{marker['replay']['manifestUrl']}"))
+    for pub in (scores, jackets):
+        current = pub.read(pub.current)
+        if not current or current[1] != pub.etag:
+            raise IntegrityError(f"{pub.collection} changed while publishing")
+    data = encode(pointer)
+    changed = not previous or previous[0] != data
+    if changed:
+        site.write(MARKER, data, previous[1] if previous else None)
+    return dict(pointer, published=changed)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--store", required=True, type=Path)
+    parser.add_argument("--language", required=True, choices=SOURCES)
+    parser.add_argument("--output", required=True, type=Path)
+    args = parser.parse_args()
+    try:
+        print(json.dumps(publish(args.store, args.language, args.output), sort_keys=True))
+    except Exception as error:
+        print(f"Music site aborted ({type(error).__name__}): {error}", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

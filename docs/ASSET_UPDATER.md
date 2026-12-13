@@ -2,7 +2,7 @@
 
 截至 2026-12-13，`feat/asset-updater` 的验收基线为 `4d60128`（曲绘、谱面、检查点和合并发布）与 `126a5bc`（普通组卡统计、激奏适性选项和离线升级）。本文记录本地验证结果与后续方案。主站仍沿用现有资源服务和 nnnotes 站点，统一 updater 尚未切换生产流量。
 
-**BGM 真实时长已接入。** `scores` 和 `all` 可加 `--bgm`，与 `--deck` 独立。默认仍不读取音频。下一步接通回放和主站组卡运行时。
+**TW 简繁音乐链路已在本机验收。** `8a3dc9b` 接入 BGM 时长，`09fad06` 接入回放和组卡运行时。`--bgm` 与 `--deck` 可分别开启。`--replay` 自动启用两者，双引擎需另外提供匹配的 WASM 包。
 
 ## 1. 当前能力与边界
 
@@ -14,7 +14,7 @@
 | --- | --- | --- |
 | 曲绘 | `Image/Jacket/`、PNG/WebP、音乐缩略图、跨语言复用 | 五语真实资源验收、主站路径映射 |
 | 谱面与基础音乐文档 | `Live/MusicScore/`、原始 gzip、JSON/SUS、正式谱面统计、母表校验 | 新旧站点产物兼容、更多区服验收 |
-| 普通组卡统计 | 原生模型期望值、技能事件、回放种子、统计检查点 | 完整运行时数据与回放包 |
+| 普通组卡统计 | 原生模型期望值、技能事件、回放种子、统计检查点 | 回放与运行时已在本机通过，待多服验收 |
 | 激奏适性 | 显式选项，成功和超界样本均有回归测试 | 原版模型未通过整批谱面校验 |
 | 通用图片、文本、音频、视频 | C# 支持 Texture2D、Sprite、部分图集、TextAsset、ACB、分片 ACB、受支持的 USM 等 | 扩展资源选择、类型校验、缓存和发布范围 |
 | 3D 谱面站 | [chart-site](CHART_SITE.md) 已能组合静态舞台包、谱面、歌曲和曲绘 | 共享输入与版本清单，验证跨服合并和播放器 |
@@ -63,7 +63,7 @@
 
 简繁共享一次模型计算，复用已有 404 份基础统计，生成两份文档。带 `--verify` 的首次升级耗时 41.025 秒。随后未带 `--verify` 的无变化重跑耗时 0.025 秒，仅读取指针和版本清单，零下载、零解包、零模型计算、零写入。两次耗时对应不同校验范围。
 
-每份文档均有 101 首歌、404 张普通组卡统计，与原版关闭 BGM 和激奏适性后的同参数导出逐字节一致。两份文档各为 2,867,820 字节，Catalog 来源不同，摘要分别见 [快照测试](../tests/test_score_snapshot.py)。当前样本中实际 BGM 时长和激奏适性均为 0 条，未生成 `replay` 引用或完整 `master`、`charts` 输入。
+每份文档均有 101 首歌、404 张普通组卡统计，与原版关闭 BGM 和激奏适性后的同参数导出逐字节一致。两份文档各为 2,867,820 字节，Catalog 来源不同，摘要分别见 [快照测试](../tests/test_score_snapshot.py)。此处未启用 `--bgm`，该阶段样本中实际 BGM 时长和激奏适性均为 0 条，未生成 `replay` 引用或完整 `master`、`charts` 输入。
 
 **激奏适性仍有上游限制。** 歌曲 `100001` 的四张谱面启用适性后与原版一致。谱面 `10009100` 在排名组合 `[5, 1, 1]` 下出现约 2,353.37 分的误差，超过模型给出的约 2,208.13 分上限。Windows 与 WSL Linux 均已复现。显式启用适性时，模型报错会中止发布。后续修复需重新对照原版、检查误差上限并覆盖整批谱面，保留普通模式的独立验收记录。
 
@@ -74,6 +74,12 @@
 两份文档各 2,875,050 字节，与 nnnotes 0.2.7 原版读取相同 ACB、母表和原始谱面后导出的结果逐字节一致。101 首歌的 `lengthMs` 范围为 89,447 到 174,345 ms，历史 93 首的四项时长字段也全部一致。摘要及逐首复验见 [BGM 测试](../tests/test_bgm.py)。
 
 [时长管线](../updater/bgm.py) 按母表选择 `Cri/Sound/<sheet>`，按 ACB 摘要和 cue 复用计算。`lengthMs` 取自 CueTable，`samples`、`sampleRate` 和 `durationMs` 来自首条音轨。缺少 cue、版本不一致、时长无效会中止发布。101 份原始 ACB 占 376,645,184 字节，仅供隔离存储复用。离线运行 `--bgm` 需要当前版本已有 BGM 输入。
+
+### 回放与音乐站兼容输出
+
+[回放管线](../updater/replay.py) 使用与 `ournotes-sim` 匹配的 v0.0.12 回放、推荐引擎包（提交 `564b8911208cb1c5e91170a87f0c2deba7efd7a0`）。在 BGM 快照副本上离线升级，简繁共解析 404 张谱面，未重算组卡。带 `--verify` 耗时 32.153 秒。无变化重跑未带 `--verify`，耗时 0.145 秒，仅读两次，零写入。每种语言各有 413 份文件，按摘要共 415 个对象。繁中音乐文档及 413 份回放文件与 nnnotes 原版逐字节一致。缺件、引擎提交错版及中断恢复见 [回放测试](../tests/test_replay.py)。
+
+[本地站点导出器](../updater/music_site.py) 校验曲绘与谱面的 Catalog、母表、时长和文件引用，写入不可变目录后更新外层 `build.json`。将其中 `siteRoot` 指向的目录挂载为站点根，每个版本保留自己的 `build.json`、音乐文档、归档、回放、缩略图和压缩文件。切换中断时原目录仍可读。主站曲绘仍走原资源服务。此次验证使用 Bun、本地文件和主站真实加载器，未切换浏览器或 CDN 流量。简繁各加载 101 首、404 张谱面，`10000100` 均完整回放 6,121 帧、得分 997,307。
 
 ## 3. 增量更新、发布与恢复
 
@@ -102,8 +108,8 @@
 | --- | --- | --- |
 | 通用资源选择 | 扩展 C# 的 `plan` 和 `extract`，按键前缀、类型和转换器选择输入。明确输出名、媒体类型、大小、摘要和转换版本。扩展 Python 对象类型映射 | 图片、文本、音频、视频各有真实样本。与现有 C# 导出一致。相同输入不重复提取，单项变化只重建受影响的结果 |
 | BGM 时长 | 已接入 [ReadCueSheet](../CSharp/AssetService.Charts.cs) 和 nnnotes `cue_length` | 简繁 101 首歌通过，其他区服待验收 |
-| 运行时输入和回放 | 复用生成组卡统计时的运行时谱面记录，按需保存规范化母表与音符。调用 nnnotes `replaydata.bundle` 生成 `deck-data.json`、逐谱面文件、标签、引擎文件和 manifest | 404 张谱面与音乐文档逐项对应。校验文件长度和 SHA-256。用主站实际加载器读取组卡数据并播放样例，模拟缺件和版本不匹配 |
-| 音乐站兼容输出 | 生成 `music-data.json`、曲绘、回放引用、压缩版本和归档，完成依赖校验后最后更新 `build.json` | 主站曲目列表、谱面分析、回放与组卡都能读取同一版本。切换中断后旧版本仍可用 |
+| 运行时输入和回放 | 已接入 `replaydata.bundle`、标签和可选双引擎 | TW 简繁通过，其他区服待验收 |
+| 音乐站兼容输出 | 已接入本地版本目录和外层 `build.json` | 主站加载器通过，线上挂载和切换待验收 |
 
 主站 `src/lib/deck/runtime-source.ts` 先读取 `build.json` 的 `replay` 字段，缺少时查 `music-data.json`。即使外部推荐引擎已配置，仍需要回放 manifest 中的 `deckData`。使用随包推荐引擎时还需核对推荐与回放模型提交。3D 谱面预览由独立的 `chart-site` 提供。
 
@@ -137,6 +143,7 @@ python -B -m updater --help
 export MOENOTES_JACKET_SNAPSHOT=artifacts/jacket-check/trial
 export MOENOTES_SCORE_SNAPSHOT=artifacts/score-check
 export MOENOTES_ALL_SNAPSHOT=artifacts/score-check/cold-all
+export MOENOTES_REPLAY_ROOT=artifacts/score-check
 export MOENOTES_BGM_SNAPSHOT=artifacts/score-check/bgm-trial
 export MOENOTES_DECK_MIRROR=artifacts/score-check/deck-mirror
 python -B -m unittest discover -s tests -v
@@ -163,6 +170,15 @@ PY
 ```
 
 基础快照升级预期为 `deck_runs=1`、`deck_hits=1`、`documents=2`。重跑预期为相同 `revision`、`published=false`、`puts=0`、`deck_runs=0`，两次 `failures` 均为空。耗时仅用于记录本次样本。
+
+回放快照测试需要 `MOENOTES_REPLAY_ROOT` 下的 `bgm-trial`、`deck-mirror` 和 `replay-engines/ournotes-{replay,recommend}-wasm-v0.0.12.tar.gz`。测试写入临时目录。实际站点导出还需要同一存储中对应语言的曲绘。本机 `replay-all` 是已合并曲绘的独立验收副本。下面的命令在资源仓库根目录执行，站点输出使用新建临时目录。
+
+```bash
+root=artifacts/score-check
+site=$(mktemp -d)
+python -B -m updater.music_site --store "$root/replay-all" --language zh-tw --output "$site"
+(cd ../moenotes && bun ../moenotes-assets/tests/check_music_runtime.mjs "$site")
+```
 
 验收基线包括 Windows Python 69 项通过、WSL Linux Python 完整回归成功和 C# 124 项通过。主站 `lint:i18n`、`lint:i18n-routing`、`lint:text`、`check:search-seo` 通过，非核心语言存在回退英文提示。后续更新本页时一并记录提交、数据版本、运行参数和未覆盖项。
 
