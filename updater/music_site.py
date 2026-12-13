@@ -14,7 +14,7 @@ from PIL import Image
 from .master import REGIONS
 from .music import decode_facts
 from .pipeline import SOURCES
-from .publication import IntegrityError, Publication, checked_hash, digest, encode
+from .publication import ROOT, IntegrityError, Publication, checked_hash, digest, encode, root_collections, root_pointer
 from .replay import TYPES
 from .scores import ScorePublication, document_task
 from .storage import Conflict, LocalStore, _validate_key
@@ -130,7 +130,7 @@ def covers(pub, scope, songs):
     return files
 
 
-def outputs(scores, jackets, language):
+def verified_music(scores, jackets, language):
     scope = selected(scores, language)
     images = selected(jackets, language)
     check_source(language, scope, images)
@@ -141,6 +141,11 @@ def outputs(scores, jackets, language):
     doc = json.loads(raw)
     check_music(scores, scope, doc)
     files = covers(jackets, images, doc["songs"])
+    return scope, raw, doc, files, replay_files(scores, record, doc)
+
+
+def outputs(scores, jackets, language, root_revision=None):
+    scope, raw, doc, files, runtime = verified_music(scores, jackets, language)
     p = doc["provenance"]
     version = re.sub(r"[^A-Za-z0-9._-]", "_", p["master"]["version"])
     sha = digest(raw)
@@ -150,7 +155,9 @@ def outputs(scores, jackets, language):
                   inputs=dict(language=language, scores=scores.revision, jackets=jackets.revision),
                   provenance=dict(region=p["region"], client=p["client"], masterVersion=p["master"]["version"],
                                   deckCommit=p["deck"]["commit"], exporterVersion=p["exporter"]["version"]))
-    files.update(replay_files(scores, record, doc))
+    if root_revision is not None:
+        marker["inputs"]["root"] = root_revision
+    files.update(runtime)
     files[marker["archive"]] = raw
     files[FILE] = raw
     files[FILE + ".br"] = brotli.compress(raw, quality=9)
@@ -178,15 +185,24 @@ def immutable(site, key, data):
         raise IntegrityError(f"Missing or damaged site file: {key}")
 
 
-def publish(store, language, output):
+def publish(store, language, output, *, require_root=False):
     if not store.is_dir() or store.resolve().is_relative_to(output.resolve()) or output.resolve().is_relative_to(store.resolve()):
         raise ValueError("Expected an existing store and an independent output directory")
     source, site = LocalStore(store), LocalStore(output)
     previous = site.read(MARKER)
     if previous and not json.loads(previous[0]).get("siteRoot"):
         raise IntegrityError("Output already contains a different site")
-    scores, jackets = ScorePublication(source), Publication(source)
-    marker, files = outputs(scores, jackets, language)
+    initial_root = source.read(ROOT)
+    root_revision, _ = root_pointer(initial_root)
+    if root_revision:
+        refs = root_collections(source, root_revision)
+        scores = ScorePublication(source, revision=refs["scores"])
+        jackets = Publication(source, revision=refs["jackets"])
+    else:
+        if require_root or (previous and "root" in json.loads(previous[0]).get("inputs", {})):
+            raise IntegrityError("Missing publication root")
+        scores, jackets = ScorePublication(source), Publication(source)
+    marker, files = outputs(scores, jackets, language, root_revision)
     revision = digest(encode({name: digest(data) for name, data in files.items()}))
     root = f"versions/{revision}"
     # The nested marker makes this directory a standalone nnnotes site.
@@ -196,10 +212,13 @@ def publish(store, language, output):
     immutable(site, f"{root}/{MARKER}", build)
     pointer = dict(marker, siteRoot=root, file=f"{root}/{FILE}", archive=f"{root}/{marker['archive']}",
                    replay=dict(marker["replay"], manifestUrl=f"{root}/{marker['replay']['manifestUrl']}"))
-    for pub in (scores, jackets):
-        current = pub.read(pub.current)
-        if not current or current[1] != pub.etag:
-            raise IntegrityError(f"{pub.collection} changed while publishing")
+    if not initial_root:
+        for pub in (scores, jackets):
+            current = pub.read(pub.current)
+            if not current or current[1] != pub.etag:
+                raise IntegrityError(f"{pub.collection} changed while publishing")
+    if source.read(ROOT) != initial_root:
+        raise IntegrityError("Root changed while publishing")
     data = encode(pointer)
     changed = not previous or previous[0] != data
     if changed:
@@ -212,9 +231,11 @@ def main():
     parser.add_argument("--store", required=True, type=Path)
     parser.add_argument("--language", required=True, choices=SOURCES)
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--require-root", action="store_true", help="Reject stores without a publication root")
     args = parser.parse_args()
     try:
-        print(json.dumps(publish(args.store, args.language, args.output), sort_keys=True))
+        report = publish(args.store, args.language, args.output, require_root=args.require_root)
+        print(json.dumps(report, sort_keys=True))
     except Exception as error:
         print(f"Music site aborted ({type(error).__name__}): {error}", file=sys.stderr)
         return 2

@@ -54,25 +54,50 @@ def version_key(revision, collection="jackets"):
     return f"published/{collection}/versions/{checked_hash(revision)}.json"
 
 
+ROOT = "published/root/current.json"
+ROOT_FORMAT = "moenotes.root/1"
+
+
+def read_version(store, revision, collection, expected_format):
+    snapshot = store.read(version_key(revision, collection))
+    if not snapshot or digest(snapshot[0]) != revision:
+        raise IntegrityError(f"Invalid or missing publication: {collection}")
+    index = json.loads(snapshot[0])
+    if index["format"] != expected_format:
+        raise IntegrityError(f"Unknown publication format: {collection}")
+    return index
+
+
+def root_pointer(pointer):
+    if pointer is None:
+        return None, 0
+    data = json.loads(pointer[0])
+    generation = data.get("generation") if isinstance(data, dict) else None
+    if type(generation) is not int or generation < 1:
+        raise IntegrityError("Invalid root generation")
+    return checked_hash(data.get("revision")), generation
+
+
+def root_collections(store, revision):
+    refs = read_version(store, revision, "root", ROOT_FORMAT)["collections"]
+    if not isinstance(refs, dict) or not {"jackets", "scores"} <= refs.keys() <= {"jackets", "scores", "assets"}:
+        raise IntegrityError("Invalid root collections")
+    return {name: checked_hash(value) for name, value in refs.items()}
+
+
 class Snapshot:
-    def __init__(self, store):
+    def __init__(self, store, *, revision=None):
         self.store = store
         self.metrics = Counter(gets=0, puts=0, read_bytes=0, written_bytes=0)
         self.verified = set()
         self.verified_deltas = set()
-        pointer = self.read(self.current)
+        self.pinned = revision is not None
+        pointer = None if self.pinned else self.read(self.current)
         self.etag = pointer[1] if pointer else None
-        self.revision = None
+        self.revision = checked_hash(json.loads(pointer[0])["revision"]) if pointer else revision
         self.languages = {}
-        if pointer:
-            self.revision = json.loads(pointer[0])["revision"]
-            snapshot = self.read(version_key(self.revision, self.collection))
-            if not snapshot or digest(snapshot[0]) != self.revision:
-                raise IntegrityError("Invalid or missing publication")
-            index = json.loads(snapshot[0])
-            if index["format"] != self.format:
-                raise IntegrityError("Unknown publication format")
-            self.languages = index["languages"]
+        if self.revision is not None:
+            self.languages = read_version(self, self.revision, self.collection, self.format)["languages"]
 
     def read(self, key):
         self.metrics["gets"] += 1
@@ -182,6 +207,8 @@ class Snapshot:
         return revision
 
     def activate(self, revision):
+        if self.pinned:
+            raise IntegrityError("Cannot activate a pinned publication")
         if revision != self.revision:
             if version_key(revision, self.collection) not in self.verified:
                 raise IntegrityError("Publication was not staged")
