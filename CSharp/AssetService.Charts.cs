@@ -40,8 +40,7 @@ public sealed partial class AssetService
                 Console.Error.WriteLine($"[chart-site] base {site.BaseDir} ({(site.IsPackage ? "static package" : "nnnotes site")}), imported {imported.Length} charts");
                 var sources = await ChartSources(snapshot, catalog, token);
                 var merged = ChartMaster.Merge([.. sources.Select(s => (s.Region, ChartMaster.Charts(s.Master)))]);
-                var baseIdentity = Config.ChartBaseUrl.Length > 0 ? Config.ChartBaseSha256
-                    : site.IsPackage ? Crypto.Sha256(File.ReadAllBytes(Path.Combine(site.BaseDir, "base.json"))) : "nnnotes-site";
+                var baseIdentity = Config.ChartBaseUrl.Length > 0 ? Config.ChartBaseSha256 : site.LocalBaseIdentity();
                 // Plan from the cheap inputs (export manifests and master rows) before composing anything. Titles use the
                 // default snapshot's locale whichever server a song comes from.
                 var results = new List<ItemResult>(); var plan = new List<(ChartSource Source, List<ChartMaster.Chart> Charts, Dictionary<string, string> Inputs)>();

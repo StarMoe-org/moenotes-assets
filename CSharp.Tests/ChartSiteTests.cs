@@ -256,6 +256,53 @@ public sealed class ChartSiteTests
         Bad("templates/sub/x.json", "{}");
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void SameSizeStageChangeInvalidatesComposedCharts(bool package)
+    {
+        using var dir = new TempDirectory();
+        var source = Path.Combine(dir.Path, "source"); WriteBase(source);
+        var output = Path.Combine(dir.Path, "site");
+        ChartSite Open(string version)
+        {
+            var folder = source;
+            if (package)
+            {
+                folder = Path.Combine(dir.Path, version);
+                ChartSite.PackBase(source, folder + ".zip", "synthetic");
+                ChartSite.ExtractBase(folder + ".zip", folder, 1 << 30);
+            }
+            var site = new ChartSite(output, folder, (_, _) => false);
+            site.ImportBase();
+            return site;
+        }
+
+        var first = Open("first");
+        var old = first.LocalBaseIdentity();
+        first.Build(SampleInput() with { Inputs = old });
+        Assert.False(first.NeedsBuild("100009_hard", false, first.LocalBaseIdentity()));
+        const string background = "livescene/textures/bg.png";
+        var replacement = new ChartSite(source, source, (_, _) => false).Put(background, "BG"u8);
+        foreach (var path in Directory.GetFiles(Path.Combine(source, "charts"), "*.json"))
+        {
+            var manifest = JsonNode.Parse(File.ReadAllBytes(path))!;
+            var files = manifest["files"]!;
+            Assert.Equal((int)files[background]!["size"]!, (int)replacement["size"]!);
+            files[background] = replacement.DeepClone();
+            File.WriteAllText(path, manifest.ToJsonString());
+        }
+        var next = Open("next");
+        if (package) Assert.Equal(File.ReadAllBytes(Path.Combine(first.BaseDir, "base.json")), File.ReadAllBytes(Path.Combine(next.BaseDir, "base.json")));
+        var updated = next.LocalBaseIdentity();
+        Assert.NotEqual(old, updated);
+        Assert.True(next.NeedsBuild("100009_hard", false, updated));
+        var built = next.Build(SampleInput() with { Inputs = updated });
+        Assert.Equal((string?)replacement["asset"], (string?)built["files"]![background]!["asset"]);
+        var unchanged = Open("unchanged");
+        Assert.False(unchanged.NeedsBuild("100009_hard", false, unchanged.LocalBaseIdentity()));
+    }
+
     /// chart_base_url: downloaded once (redirects followed), checked against chart_base_sha256, kept in data_dir.
     [Fact]
     public async Task DownloadsTheStaticBaseOnce()
