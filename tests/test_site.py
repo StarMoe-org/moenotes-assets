@@ -143,8 +143,23 @@ class SiteTests(unittest.TestCase):
                      parts=[["a", name, len(data)], ["b", name, len(data)]])
         chart = dict(musicId=1, difficulty="easy")
         model = dict(id="m", key="Character/Live2D/001_adv/m/model/m")
-        for kind, key, fields, files in [("charts", "1_easy", chart, {"live.json": direct}),
-                                          ("models", "m", model, {"model.json": direct, "m.prefab.json": parts})]:
+        def document(value):
+            raw = json.dumps(value).encode()
+            path = f"assets/{digest(raw)}.json"
+            store.write(path, raw)
+            return dict(asset=path, size=len(raw))
+
+        live = dict(chart, notes="notes.json", scene="scene.json", noteAssets="sprites.json",
+                    liveAudio="sounds.json", audio=dict(file="song.m4a"))
+        sound = dict(musicId=1, music=dict(soundId=1), sounds={"1": dict(layers=[dict(file="song.m4a")]),
+                                                            "2": dict(layers=[dict(file="tap.flac")])})
+        chart_files = {"live.json": document(live), "notes.json": direct, "scene.json": direct,
+                       "sprites.json": direct, "sounds.json": document(sound), "song.m4a": direct, "tap.flac": direct}
+        info = dict(format=1, name="m", key=model["key"], moc3="m.moc3", prefab="m.prefab.json",
+                    textures=["body.png"], shaders="shaders.json")
+        model_files = {"model.json": document(info), "m.prefab.json": parts, "m.moc3": direct,
+                       "body.png": direct, "shaders.json": direct}
+        for kind, key, fields, files in [("charts", "1_easy", chart, chart_files), ("models", "m", model, model_files)]:
             path = f"{kind}/{key}.json"
             row = dict(fields, id=key, manifest=path, files=len(files), bytes=sum(f["size"] for f in files.values()))
             store.write(path, json.dumps(dict(fields, format=2, files=files)).encode())
@@ -284,6 +299,29 @@ class SiteTests(unittest.TestCase):
                 with self.assertRaises(IntegrityError):
                     site.player_site.verify(folder)
                 file.write_text(data)
+
+    def test_missing_internal_references_preserve_root_and_site(self):
+        folder, _ = self.player()
+        release.publish(self.store, player=folder)
+        self.export()
+        root = self.store.read(ROOT)
+        marker = self.output / "build.json"
+        before = marker.read_bytes()
+        for kind, key, missing in [("charts", "1_easy", ["notes.json", "scene.json", "sprites.json", "sounds.json",
+                                                        "song.m4a", "tap.flac"]),
+                                   ("models", "m", ["m.moc3", "m.prefab.json", "body.png", "shaders.json"])]:
+            manifest = folder / kind / f"{key}.json"
+            original = manifest.read_bytes()
+            for path in missing:
+                with self.subTest(path=path):
+                    doc = json.loads(original)
+                    doc["files"]["unrelated.bin"] = doc["files"].pop(path)
+                    manifest.write_text(json.dumps(doc))
+                    with self.assertRaisesRegex(IntegrityError, "Missing logical player file"):
+                        release.publish(self.store, player=folder)
+                    self.assertEqual(self.store.read(ROOT), root)
+                    self.assertEqual(marker.read_bytes(), before)
+            manifest.write_bytes(original)
 
     def test_malformed_player_metadata_preserves_site(self):
         release.publish(self.store)

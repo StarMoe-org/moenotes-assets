@@ -69,6 +69,51 @@ def restore(store, revision):
     return hashes, counts
 
 
+def _check_references(read, kind, doc):
+    files = doc["files"]
+
+    def require(path):
+        if not isinstance(path, str) or path not in files:
+            raise IntegrityError(f"Missing logical player file: {path}")
+        return files[path]
+
+    def document(path):
+        entry = require(path)
+        if "asset" in entry:
+            return json.loads(read(entry["asset"]))
+        return {key: json.loads(read(asset)) for key, asset, _ in entry["parts"]}
+
+    try:
+        if kind == "models":
+            model = document("model.json")
+            if (model["format"] != 1 or model["name"] != doc["id"] or model["key"] != doc["key"]
+                    or not isinstance(model["textures"], list)):
+                raise IntegrityError("Mismatched model.json")
+            for path in (model["moc3"], model["prefab"], model["shaders"], *model["textures"]):
+                require(path)
+            return
+
+        live = document("live.json")
+        if live["musicId"] != doc["musicId"] or live["difficulty"] != doc["difficulty"]:
+            raise IntegrityError("Mismatched live.json")
+        for field in ("notes", "scene", "noteAssets"):
+            require(live[field])
+        if "audio" in live:
+            require(live["audio"]["file"])
+            for path in live["audio"].get("cues", {}).values():
+                require(path)
+        audio = document(live["liveAudio"])
+        sounds = audio["sounds"]
+        music = sounds[str(audio["music"]["soundId"])]
+        if audio["musicId"] != doc["musicId"] or not music["layers"]:
+            raise IntegrityError("Mismatched player audio")
+        for sound in sounds.values():
+            for layer in sound.get("layers", []):
+                require(layer["file"])
+    except (AttributeError, KeyError, TypeError, ValueError) as error:
+        raise IntegrityError(f"Invalid {kind} entry document: {error}") from error
+
+
 def _verify(read, exists):
     hashes = {}
     sizes = {}
@@ -144,6 +189,7 @@ def _verify(read, exists):
                 raise IntegrityError(f"Mismatched model: {name}")
             if sum(check_file(entry) for entry in files.values()) != row["bytes"]:
                 raise IntegrityError(f"Mismatched byte count: {name}")
+            _check_references(read, kind, doc)
         counts[kind] = len(seen)
     if not any(counts.values()):
         raise IntegrityError("No player charts or models")

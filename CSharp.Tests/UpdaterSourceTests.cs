@@ -33,8 +33,15 @@ public class UpdaterSourceTests(ITestOutputHelper log)
         var root = Path.Combine(dir.Path, "site");
         ChartSiteTests.WriteBase(root);
         File.WriteAllText(Path.Combine(dir.Path, Live2DModel.SummaryFile), """{"canvas":{},"textures":[],"nodes":1}""");
-        File.WriteAllText(Path.Combine(dir.Path, "model.json"), """{"format":1}""");
-        ModelSite.Ingest(root, "m", "Character/Live2D/001_adv/m/model/m", dir.Path, ["model.json"], null, "fixture");
+        File.WriteAllText(Path.Combine(dir.Path, "model.json"), """
+            {"format":1,"name":"m","key":"Character/Live2D/001_adv/m/model/m",
+             "moc3":"m.moc3","prefab":"m.prefab.json","textures":[],"shaders":"shaders.json"}
+            """);
+        File.WriteAllText(Path.Combine(dir.Path, "m.moc3"), "fixture");
+        File.WriteAllText(Path.Combine(dir.Path, "m.prefab.json"), "{}");
+        File.WriteAllText(Path.Combine(dir.Path, "shaders.json"), "[]");
+        ModelSite.Ingest(root, "m", "Character/Live2D/001_adv/m/model/m", dir.Path,
+            ["model.json", "m.moc3", "m.prefab.json", "shaders.json"], null, "fixture");
         ChartSite.WriteIndex(root);
         var start = new ProcessStartInfo(Environment.GetEnvironmentVariable("MOENOTES_UPDATER_PYTHON")!)
         {
