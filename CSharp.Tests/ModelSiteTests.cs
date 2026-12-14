@@ -71,6 +71,30 @@ public sealed class ModelSiteTests
     }
 
     [Fact]
+    public void ModelBundlesTreatsJpRemoteAssetDirAsRemoteButRejectsOtherLocalInputs()
+    {
+        const string key = "Character/Live2D/003_adv/m/model/m";
+        var options = new BundleOptions(new string('a', 32), "model", 1, 100);
+        var catalog = new Catalog
+        {
+            Keys = new SortedDictionary<string, List<uint>>(StringComparer.Ordinal) { [key] = [1] },
+            Locations = new Dictionary<uint, Location>
+            {
+                [1] = new(1, key, "https://cdn.example.invalid/model.bundle", Catalog.Crypt, "bundle", [2, 3], options),
+                [2] = new(2, "jp-model-dependency", JpAssetSource.Placeholder + "character-live2d.bundle", Catalog.Crypt, "bundle", [], options),
+                [3] = new(3, "apk-scripts", "{UnityEngine.AddressableAssets.Addressables.RuntimePath}/Android/shared_monoscripts.bundle", Catalog.Crypt, "bundle", [], options),
+            },
+        };
+
+        Assert.Equal(new uint[] { 1, 2 }, AssetService.ModelBundles(catalog, key).Select(location => location.Id));
+
+        catalog.Locations.Add(4, new(4, "other-local", "{UnityEngine.AddressableAssets.Addressables.RuntimePath}/Android/unsupported.bundle", Catalog.Crypt, "bundle", [], options));
+        catalog.Locations[1] = catalog.Locations[1] with { Dependencies = [2, 3, 4] };
+        var error = Assert.Throws<InvalidDataException>(() => AssetService.ModelBundles(catalog, key));
+        Assert.Contains("Unsupported local dependency: {UnityEngine.AddressableAssets.Addressables.RuntimePath}/Android/unsupported.bundle", error.Message);
+    }
+
+    [Fact]
     public void NamesModelsFromMasterData()
     {
         var master = new Dictionary<string, JsonArray>

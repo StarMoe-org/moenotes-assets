@@ -1,6 +1,8 @@
+using System.Runtime.CompilerServices;
 using System.Text.Json.Nodes;
 using System.Threading.Channels;
 using static MoenotesAssets.Config;
+[assembly: InternalsVisibleTo("MoenotesAssets.Tests")]
 namespace MoenotesAssets;
 
 public sealed record ModelSiteRequest(string[]? Models = null, bool Force = false, string? Snapshot = null, string? Region = null, string? Locale = null);
@@ -81,10 +83,10 @@ public sealed partial class AssetService
     /// The CDN bundles of a model's closure. Its only APK-local dependency is shared_monoscripts, whose script classes
     /// come from the APK data instead.
     /// </summary>
-    private static Location[] ModelBundles(Catalog catalog, string key)
+    internal static Location[] ModelBundles(Catalog catalog, string key)
     {
         var locations = catalog.Closure(key);
-        var local = locations.Where(l => !Uri.TryCreate(l.Internal, UriKind.Absolute, out var u) || u.Scheme is not ("http" or "https")).ToArray();
+        var local = locations.Where(l => !Catalog.IsRemote(l.Internal)).ToArray();
         Require(local.All(l => l.Internal.EndsWith("/shared_monoscripts.bundle", StringComparison.Ordinal)),
             $"Unsupported local dependency: {local.FirstOrDefault(l => !l.Internal.EndsWith("/shared_monoscripts.bundle", StringComparison.Ordinal))?.Internal}");
         return [.. locations.Except(local)];
