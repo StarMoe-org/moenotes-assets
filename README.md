@@ -18,7 +18,7 @@ Run `updater.site` without `--player` to export the stored files. Save the root 
 `python -B -m updater.release --store "$store" --rollback "$revision"` restores a pinned player without its source directory.
 Run the export again to switch the site. Read the outer `build.json` to locate the immutable `siteRoot`.
 Use separate output directories outside the store for each export mode.
-Local checks covered five-language music snapshots and rollback with synthetic player files. Rendering still needs a complete stage and model build.
+Local checks covered five-language music snapshots, rollback with synthetic player files and equal-size stage replacements in both local base formats. Rendering still needs a complete stage and model build.
 See [通用资源导出器进度与接入方案](docs/ASSET_UPDATER.md) for the five-language acceptance results,
 rollback commands, known limits and the integration roadmap.
 
