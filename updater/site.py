@@ -54,6 +54,9 @@ def routes(publications):
         default = next(choices[locale] for locale in LOCALES if locale in choices)
         for locale in LOCALES:
             add(prefix + locale + suffix, choices.get(locale, default))
+        # The chart sheet always requests TW jacket PNGs through the default UI locale.
+        if region == "tw" and suffix.startswith("/Image/Jacket/") and suffix.endswith(".png"):
+            add("zh-cn" + suffix, choices.get("zh-Hans", default))
     return files
 
 

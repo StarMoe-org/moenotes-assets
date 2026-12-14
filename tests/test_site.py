@@ -40,6 +40,14 @@ class RouteTests(unittest.TestCase):
         self.assertNotIn(f"en/{script}/demo-Text.json", paths)
         self.assertNotIn(f"ja-jp/{SCORE}/0001_00.json", paths)
 
+    def test_tw_chart_jacket_uses_same_server_when_only_traditional_is_available(self):
+        png = sample("zh-tw", JACKET, "cover.png", b"tw", "image")
+        other = sample("zh-tw", "Image/Card/cover", "cover.png", b"card", "image")
+        paths = site.routes([png, other])
+        self.assertEqual(paths[f"zh-cn/{JACKET}/cover.png"], paths[f"zh-tw/{JACKET}/cover.png"])
+        self.assertNotIn("zh-cn/Image/Card/cover/cover.png", paths)
+        self.assertNotIn(f"zh-cn/{JACKET}/cover.png", site.routes([sample("en-us", JACKET, "cover.png", b"en", "image")]))
+
     def test_reject_conflicts_and_unsafe_paths(self):
         one = sample(LANGUAGE, SCORE, "a.json", b"a")
         self.assertEqual(site.routes([one, one]), site.routes([one]))
@@ -186,6 +194,26 @@ class SiteTests(unittest.TestCase):
                 with self.assertRaises(IntegrityError):
                     site.player_site.verify(folder)
                 file.write_text(data)
+
+    def test_malformed_player_metadata_preserves_site(self):
+        release.publish(self.store)
+        self.export()
+        marker = self.output / "build.json"
+        before = marker.read_bytes()
+        folder, _ = self.player()
+        for paths, old, new in [(["models.json", "models/m.json"], "/m/model/m", "/other/model/other"),
+                                (["charts.json", "charts/1_easy.json"], '"musicId": 1', '"musicId": true'),
+                                (["charts.json"], '"charts": [', '"charts": {} ,"ignored": [')]:
+            with self.subTest(change=new):
+                originals = {folder / path: (folder / path).read_text() for path in paths}
+                for path, text in originals.items():
+                    self.assertIn(old, text)
+                    path.write_text(text.replace(old, new))
+                with self.assertRaises(IntegrityError):
+                    site.publish(self.root, self.output, player=folder)
+                self.assertEqual(marker.read_bytes(), before)
+                for path, text in originals.items():
+                    path.write_text(text)
 
     def test_refuses_overlapping_or_unrelated_output(self):
         with self.assertRaises(ValueError):

@@ -24,7 +24,7 @@ def verify(directory):
         data = read_file(directory, name)
         hashes[name] = digest(data)
         doc = json.loads(data)
-        if not isinstance(doc, dict) or doc.get("format") != 2:
+        if not isinstance(doc, dict) or type(doc.get("format")) is not int or doc["format"] != 2:
             raise IntegrityError(f"Expected format 2: {name}")
         return doc
 
@@ -63,22 +63,30 @@ def verify(directory):
         index = kind + ".json"
         if not (directory / index).exists():
             continue
-        rows = document(index)[kind]
+        rows = document(index).get(kind)
+        if not isinstance(rows, list):
+            raise IntegrityError(f"Expected player list: {index}")
         seen = set()
         for row in rows:
-            key = row["id"]
+            key = row.get("id") if isinstance(row, dict) else None
             name = f"{kind}/{key}.json"
-            if not re.fullmatch(r"[a-z0-9_]+", key) or key in seen or row["manifest"] != name:
+            if (not isinstance(key, str) or not re.fullmatch(r"[a-z0-9_]+", key)
+                    or key in seen or row.get("manifest") != name):
                 raise IntegrityError(f"Invalid or duplicate player manifest: {name}")
             seen.add(key)
             doc = document(name)
-            files = doc["files"]
+            files = doc.get("files")
+            if not isinstance(files, dict) or type(row.get("bytes")) is not int:
+                raise IntegrityError(f"Invalid player file list: {name}")
             if kind == "charts":
-                if (key != f"{doc['musicId']}_{doc['difficulty']}" or "live.json" not in files
-                        or row["musicId"] != doc["musicId"] or row["difficulty"] != doc["difficulty"]):
+                if (type(doc.get("musicId")) is not int or doc["musicId"] <= 0 or type(row.get("musicId")) is not int
+                        or doc.get("difficulty") not in ("easy", "normal", "hard", "expert")
+                        or key != f"{doc['musicId']}_{doc['difficulty']}" or "live.json" not in files
+                        or row["musicId"] != doc["musicId"] or row.get("difficulty") != doc["difficulty"]):
                     raise IntegrityError(f"Mismatched chart: {name}")
-            elif (key != doc["id"] or "model.json" not in files or row["files"] != len(files)
-                  or row["key"] != doc["key"]):
+            elif (key != doc.get("id") or "model.json" not in files or type(row.get("files")) is not int
+                  or row["files"] != len(files) or not isinstance(doc.get("key"), str) or row.get("key") != doc["key"]
+                  or not re.fullmatch(rf"Character/Live2D/[^/]+/{key}/model/{key}", doc["key"])):
                 raise IntegrityError(f"Mismatched model: {name}")
             if sum(check_file(entry) for entry in files.values()) != row["bytes"]:
                 raise IntegrityError(f"Mismatched byte count: {name}")
