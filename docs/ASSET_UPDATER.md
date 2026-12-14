@@ -255,6 +255,16 @@ Windows Python 启用全部本地快照后通过 121 项。Windows 和 WSL 的�
 
 五语回滚演练使用真实音乐数据和合成播放器文件。根绑定的是构建产物。仍需用完整的真实舞台包和模型依赖核对构建输入、跨服同 ID 异内容、着色器渲染、动作、表情、遮罩和音画同步。主站配置与线上流量不变。
 
+#### 2026-12-14 临时统一导出器前端验收
+
+所有真实输入、APK 提取、构建、发布和站点导出都写入系统临时目录；五语发布存储和 C# 目录缓存先复制后操作。没有改主站源码、原始 APK、仓库里的验收快照、生产配置或流量。静态舞台包 SHA-256 为 `ab6ee0103e32812be74e61735a5479b6403ceb624d96613d0e70dbd17b3cca7a`，本机 `1.3.1-115/base.apk` SHA-256 为 `4db2c99175b7c272bc5f6be91a9ca9d45c574c7df7a0f5e38b9e60abdcb8be49`。
+
+实际 C# 构建生成 404 张谱面：多服主构建成功 340 张；其余 16 首（64 张谱面）在 TW/EN/KR 缓存目录缺失，改用 JP 目录逐首构建后全部成功。五语目录仍有 101 首歌、404 张谱面，交由主站 `check_music_runtime.mjs --all-charts` 完整回放，五语共 2,020 次、14,360,380 帧，无失败。Live2D 以真实 APK 和依赖闭包成功构建 TW/EN/KR 共用的 239 个模型；另有 JP 独有 54 个模型依赖 `{Fwk.Resource.RemoteAssetDir}` 本地包，当前构建器仅支持 APK 内 `shared_monoscripts.bundle`，这些模型在规划阶段明确拒绝。临时 Play APK 补拉返回 Google Play `DF-DFERH-01`，因此不宣称 JP 独有模型通过。
+
+用临时副本执行 `release --player` 与统一 `site` 导出，根 `451379ae74a7ee845677786c5fc6c96d923c67a3314b84e450c6760ea27d92be` 的 generation 为 2，播放器 revision 为 `fdecdb1c4769194f26ead31d3f0e2dc57efbc38a1fc896b97621195d88350222`。站点 `versions/f0d10e1c99428dfab558801db161a89b964b682b3654eb9c93918216e1d51120` 共 28,447 个文件，播放器索引为 404 charts / 239 models。独立 `player_site.verify` 复算 4,089 个索引与清单文件、3,444 个去重共享资产及所有引用摘要、大小，全部通过。`tests/test_site.py` 14 项通过。
+
+临时主站将 `PUBLIC_CHART_SITE` 与 `PUBLIC_ASSET_API` 都指向该版本，并启用 `PUBLIC_ASSET_LOCALE_PATHS`；把 TW/JP 故事站指向空测试根，确保 Live2D 模型来自统一站的 chart 集合。Windows Chromium 真实打开谱面预览和 Live2D 页面，分别得到可见 WebGL2 画布（1152×648、840×800）；主站从 chart 集合读取角色模型、遮罩着色器及纹理，动作与表情控件正常，点击 `bye02_C` 和 `smile02` 后均进入选中态。3D 播放时间轴由 0:00 前进至 0:03 / 2:02，播放器清单、资产请求及加载均无失败。静态统一站未包含与播放器无关的 `Band/2/band_small_Icon` 图标，测试页记录该图标 404；Google Tag Manager 外网加载失败和开发环境 `/api/me` 404 也与播放器无关。未部署、推送或切换生产流量。
+
 ### P2 · 剧情、识别和原生 UI
 
 | 业务 | 建议复用 | 验收条件 |
