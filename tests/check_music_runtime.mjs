@@ -4,6 +4,8 @@ import { createHash } from "node:crypto";
 import { resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 
+const allCharts = process.argv[2] === "--all-charts";
+const folders = process.argv.slice(allCharts ? 3 : 2);
 const site = "https://site.invalid";
 let base;
 const sha = (bytes) => createHash("sha256").update(new Uint8Array(bytes)).digest("hex");
@@ -35,13 +37,32 @@ async function replay(site, marker) {
   assert.equal(deck.runtime.modelCommit, p.deck.commit);
   assert.equal(runtime.data.charts.length, marker.charts);
   assert.equal(doc.songs.length, marker.songs);
+  const ids = runtime.data.charts.map((chart) => chart.scoreId);
+  const language = marker.inputs.language;
+  const catalog = doc.songs.flatMap((song) => song.charts.map((chart) => chart.scoreId));
+  assert.ok(ids.length > 0 && ids.every(Number.isSafeInteger), language);
+  assert.equal(new Set(ids).size, ids.length, `${language} duplicate replay IDs`);
+  assert.equal(catalog.length, ids.length, language);
+  assert.deepEqual(new Set(catalog), new Set(ids), `${language} replay IDs differ from music catalog`);
   const session = runtime.factory(JSON.stringify(runtime.data));
   try {
-    const scoreId = runtime.data.charts[0].scoreId;
-    const result = JSON.parse(session.run(session.template(scoreId, 300000, 60)));
-    assert.equal(result.complete, true);
-    assert.ok(result.frameCount > 0);
-    console.log(marker.inputs.language, marker.songs, marker.charts, scoreId, result.frameCount, result.score);
+    const selected = allCharts ? ids : ids.slice(0, 1);
+    let frames = 0;
+    for (const scoreId of selected) {
+      try {
+        const result = JSON.parse(session.run(session.template(scoreId, 300000, 60)));
+        assert.equal(result.format, "ournotes.replay-result/1");
+        assert.equal(result.scoreId, scoreId);
+        assert.equal(result.complete, true);
+        assert.ok(Number.isSafeInteger(result.frameCount) && result.frameCount > 0);
+        assert.ok(Number.isSafeInteger(result.score) && result.score >= 0);
+        frames += result.frameCount;
+        if (scoreId === ids[0]) console.log(language, marker.songs, marker.charts, scoreId, result.frameCount, result.score);
+      } catch (cause) {
+        throw new Error(`Replay failed for ${language} score ${scoreId}`, { cause });
+      }
+    }
+    if (allCharts) console.log(language, selected.length, "completed replays", frames, "frames");
   } finally {
     session.free();
   }
@@ -150,8 +171,8 @@ async function checkSite(marker) {
   console.log(marker.siteRoot, marker.assets, "asset paths", marker.files, "files");
 }
 
-assert.ok(process.argv.length > 2, "Pass a local music_site or site output directory");
-for (const folder of process.argv.slice(2)) {
+assert.ok(folders.length, "Pass a local music_site or site output directory");
+for (const folder of folders) {
   const marker = await Bun.file(resolve(folder, "build.json")).json();
   assert.match(marker.siteRoot, /^versions\/[a-f0-9]{64}$/);
   base = resolve(folder);
