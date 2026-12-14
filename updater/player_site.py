@@ -2,8 +2,12 @@
 import json
 import re
 
-from .publication import IntegrityError, digest
-from .storage import _reject_links, _validate_key
+from .music_site import immutable
+from .publication import IntegrityError, checked_hash, digest, encode, read_version, version_key
+from .storage import Conflict, _reject_links, _validate_key
+
+
+FORMAT = "moenotes.player/1"
 
 
 def read_file(directory, name):
@@ -16,12 +20,62 @@ def read_file(directory, name):
 
 
 def verify(directory):
+    return _verify(lambda name: read_file(directory, name), lambda name: (directory / name).exists())
+
+
+def blob_key(sha):
+    return f"store/player/{checked_hash(sha)[:2]}/{sha}"
+
+
+def load(store, sha):
+    item = store.read(blob_key(sha))
+    if not item or digest(item[0]) != sha:
+        raise IntegrityError(f"Missing or damaged player object: {sha}")
+    return item[0]
+
+
+def stage(store, directory, previous=None):
+    files, counts = verify(directory)
+    if previous:
+        prior = read_version(store, previous, "player", FORMAT)["counts"]
+        for kind in ("charts", "models"):
+            if prior.get(kind) and not counts.get(kind):
+                raise IntegrityError(f"Missing previously included player {kind}")
+    for name, sha in files.items():
+        data = read_file(directory, name)
+        if digest(data) != sha:
+            raise Conflict(f"Player file changed during publication: {name}")
+        immutable(store, blob_key(sha), data)
+    index = encode(dict(format=FORMAT, files=files, counts=counts))
+    revision = digest(index)
+    immutable(store, version_key(revision, "player"), index)
+    return revision
+
+
+def restore(store, revision):
+    index = read_version(store, revision, "player", FORMAT)
+    files = index.get("files")
+    if not isinstance(files, dict):
+        raise IntegrityError("Invalid player file map")
+
+    def read(name):
+        if name not in files:
+            raise IntegrityError(f"Missing player file: {name}")
+        return load(store, files[name])
+
+    hashes, counts = _verify(read, files.__contains__)
+    if hashes != files or counts != index.get("counts"):
+        raise IntegrityError("Player snapshot differs from its manifests")
+    return hashes, counts
+
+
+def _verify(read, exists):
     hashes = {}
     sizes = {}
     counts = {}
 
     def document(name):
-        data = read_file(directory, name)
+        data = read(name)
         hashes[name] = digest(data)
         doc = json.loads(data)
         if not isinstance(doc, dict) or type(doc.get("format")) is not int or doc["format"] != 2:
@@ -32,7 +86,7 @@ def verify(directory):
         if not isinstance(name, str) or not re.fullmatch(r"assets/[a-f0-9]{64}\.[a-z0-9]+", name):
             raise IntegrityError(f"Invalid player asset path: {name}")
         if name not in hashes:
-            data = read_file(directory, name)
+            data = read(name)
             if digest(data) != name[7:71]:
                 raise IntegrityError(f"Damaged player asset: {name}")
             hashes[name] = name[7:71]
@@ -61,7 +115,7 @@ def verify(directory):
 
     for kind in ("charts", "models"):
         index = kind + ".json"
-        if not (directory / index).exists():
+        if not exists(index):
             continue
         rows = document(index).get(kind)
         if not isinstance(rows, list):

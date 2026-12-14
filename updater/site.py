@@ -71,13 +71,16 @@ def publish(store, output, *, player=None):
     if previous and old.get("format") != FORMAT:
         raise IntegrityError("Output already contains a different site")
     prior_player = old.get("player", {})
-    if prior_player and player is None:
-        raise IntegrityError("Missing previously included player site")
     initial = source.read(ROOT)
     root, generation = root_pointer(initial)
     if not root:
         raise IntegrityError("Missing publication root")
     refs = root_collections(source, root)
+    pinned = refs.get("player")
+    if pinned and player is not None:
+        raise IntegrityError("Cannot override the player pinned in the publication root")
+    if not pinned and player is None and prior_player:
+        raise IntegrityError("Missing previously included player site")
     pubs = {cls.collection: cls(source, revision=refs[cls.collection]) for cls in COLLECTIONS if cls.collection in refs}
     scores, jackets = pubs["scores"], pubs["jackets"]
     if not scores.languages or scores.languages.keys() != jackets.languages.keys():
@@ -98,13 +101,15 @@ def publish(store, output, *, player=None):
     hashes.update({name: digest(value) for name, value in data.items()})
     player_files = {}
     extra = {}
-    if player is not None:
-        player_files, counts = player_site.verify(player)
+    if pinned or player is not None:
+        player_files, counts = player_site.restore(source, pinned) if pinned else player_site.verify(player)
         for kind in ("charts", "models"):
             if prior_player.get(kind) and not counts.get(kind):
                 raise IntegrityError(f"Missing previously included player {kind}")
         hashes.update({f"chart-site/{name}": sha for name, sha in player_files.items()})
         extra["player"] = dict(path="chart-site", **counts)
+        if pinned:
+            extra["player"]["revision"] = pinned
     index = encode(dict(format=FORMAT, root=root, music=music, servers=servers, files=hashes, **extra))
     directory = f"versions/{digest(index)}"
     for name, ref in paths.items():
@@ -112,7 +117,7 @@ def publish(store, output, *, player=None):
     for name, value in data.items():
         immutable(site, f"{directory}/{name}", value)
     for name, sha in player_files.items():
-        value = player_site.read_file(player, name)
+        value = player_site.load(source, sha) if pinned else player_site.read_file(player, name)
         if digest(value) != sha:
             raise Conflict(f"Player file changed during export: {name}")
         immutable(site, f"{directory}/chart-site/{name}", value)

@@ -1,4 +1,7 @@
 import json
+import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -6,9 +9,9 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from tests.test_music_site import LANGUAGE, JACKET, SCORE, snapshot
-from updater import music_site, release, site
+from updater import music_site, player_site, release, site
 from updater.assets import AssetPublication
-from updater.publication import IntegrityError, Publication, digest
+from updater.publication import ROOT, IntegrityError, Publication, digest
 from updater.scores import ScorePublication
 from updater.storage import Conflict, LocalStore
 
@@ -129,15 +132,15 @@ class SiteTests(unittest.TestCase):
             self.export()
         self.assertEqual(marker.read_bytes(), before)
 
-    def player(self):
+    def player(self, data=b"{}"):
         folder = self.output.parent / "player"
         store = LocalStore(folder)
-        data = b"{}"
         name = f"assets/{digest(data)}.json"
         store.write(name, data)
         store.write("assets/unused.bin", b"unused")
-        direct = dict(asset=name, size=2)
-        parts = dict(size=len(b'{"a":{},"b":{}}'), parts=[["a", name, 2], ["b", name, 2]])
+        direct = dict(asset=name, size=len(data))
+        parts = dict(size=len(b'{"a":' + data + b',"b":' + data + b'}'),
+                     parts=[["a", name, len(data)], ["b", name, len(data)]])
         chart = dict(musicId=1, difficulty="easy")
         model = dict(id="m", key="Character/Live2D/001_adv/m/model/m")
         for kind, key, fields, files in [("charts", "1_easy", chart, {"live.json": direct}),
@@ -148,6 +151,93 @@ class SiteTests(unittest.TestCase):
             store.write(kind + ".json", json.dumps({"format": 2, kind: [row]}).encode())
         return folder, name
 
+    def test_root_player_restores_files_after_input_removal(self):
+        folder, name = self.player()
+        first = release.publish(self.store, player=folder)
+        old = self.export()
+        self.assertEqual(old["player"]["revision"], first["collections"]["player"])
+        target = self.output / old["siteRoot"] / "chart-site"
+        expected = {path: (folder / path).read_bytes() for path in
+                    (name, "charts.json", "charts/1_easy.json", "models.json", "models/m.json")}
+        self.assertEqual({path: (target / path).read_bytes() for path in expected}, expected)
+        self.assertFalse((target / "assets/unused.bin").exists())
+        with patch.object(LocalStore, "write", side_effect=AssertionError("unexpected write")):
+            self.assertFalse(release.publish(self.store, player=folder)["published"])
+            self.assertFalse(self.export()["published"])
+
+        shutil.rmtree(folder)
+        folder, other = self.player(b"[]")
+        second = release.publish(self.store, player=folder)
+        shutil.rmtree(folder)
+        new = self.export()
+        self.assertNotEqual(first["collections"]["player"], second["collections"]["player"])
+        self.assertNotEqual(first["revision"], second["revision"])
+        self.assertNotEqual(old["siteRoot"], new["siteRoot"])
+        self.assertEqual((self.output / new["siteRoot"] / "chart-site" / other).read_bytes(), b"[]")
+
+        shutil.rmtree(self.output / old["siteRoot"])
+        restored = release.publish(self.store, first["revision"])
+        self.assertEqual(restored["collections"], first["collections"])
+        self.assertEqual(restored["previous"], second["revision"])
+        self.assertEqual(self.export(), dict(old, generation=3))
+        self.assertEqual({path: (target / path).read_bytes() for path in expected}, expected)
+
+    def test_root_player_rejects_omission_category_loss_and_override(self):
+        folder, _ = self.player()
+        release.publish(self.store, player=folder)
+        self.export()
+        marker = self.output / "build.json"
+        root, before = self.store.read(ROOT), marker.read_bytes()
+        with self.assertRaises(IntegrityError):
+            release.publish(self.store)
+        self.assertEqual(self.store.read(ROOT), root)
+        with self.assertRaises(IntegrityError):
+            site.publish(self.root, self.output, player=folder)
+        self.assertEqual(marker.read_bytes(), before)
+        for kind in ("charts", "models"):
+            index = folder / f"{kind}.json"
+            original = index.read_bytes()
+            for content in (None, json.dumps({"format": 2, kind: []}).encode()):
+                with self.subTest(kind=kind, content=content):
+                    if content is None:
+                        index.unlink()
+                    else:
+                        index.write_bytes(content)
+                    with self.assertRaises(IntegrityError):
+                        release.publish(self.store, player=folder)
+                    self.assertEqual(self.store.read(ROOT), root)
+            index.write_bytes(original)
+        self.assertEqual(marker.read_bytes(), before)
+
+    def test_damaged_historical_player_blocks_rollback(self):
+        folder, name = self.player()
+        first = release.publish(self.store, player=folder)
+        blob = self.root / player_site.blob_key(Path(name).stem)
+        self.assertEqual(blob.read_bytes(), b"{}")
+        shutil.rmtree(folder)
+        folder, _ = self.player(b"[]")
+        release.publish(self.store, player=folder)
+        shutil.rmtree(folder)
+        self.export()
+        marker = self.output / "build.json"
+        root, before = self.store.read(ROOT), marker.read_bytes()
+        blob.write_bytes(b"[]")
+        with self.assertRaises(IntegrityError):
+            release.publish(self.store, first["revision"])
+        self.assertEqual(self.store.read(ROOT), root)
+        self.assertFalse(self.export()["published"])
+        self.assertEqual(marker.read_bytes(), before)
+
+    def test_release_cli_pins_player_and_rejects_combined_rollback(self):
+        folder, _ = self.player()
+        command = [sys.executable, "-B", "-m", "updater.release", "--store", str(self.root), "--player", str(folder)]
+        first = json.loads(subprocess.check_output(command))
+        self.assertRegex(first["collections"]["player"], r"^[a-f0-9]{64}$")
+        self.assertEqual(self.export()["player"]["revision"], first["collections"]["player"])
+        before = self.store.read(ROOT)
+        failed = subprocess.run(command + ["--rollback", first["revision"]], capture_output=True)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertEqual(self.store.read(ROOT), before)
 
     def test_player_pins_verified_files_and_rejects_damage(self):
         release.publish(self.store)

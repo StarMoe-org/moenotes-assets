@@ -59,7 +59,7 @@ async function checkSite(marker) {
   const raw = await (await fetch(`${root}/index.json`)).arrayBuffer();
   assert.equal(marker.siteRoot, `versions/${sha(raw)}`);
   const index = JSON.parse(new TextDecoder().decode(raw));
-  for (const key of ["root", "servers", "music"]) assert.deepEqual(index[key], marker[key]);
+  for (const key of ["root", "servers", "music", "player"]) assert.deepEqual(index[key], marker[key]);
   assert.equal(Object.keys(index.files).length, marker.files);
   const read = async (url) => {
     assert.ok(url.startsWith(`${root}/`), url);
@@ -76,16 +76,39 @@ async function checkSite(marker) {
     const { getChartManifestUrl } = await load("music/chart-preview.ts");
     const { getLive2DModelManifestUrl, getLive2DModelsIndexUrl } = await load("live2d/models.ts");
     assetConfig.chartSite = `${root}/${index.player.path}`;
-    for (const kind of ["models", "charts"]) {
-      if (!index.player[kind]) continue;
+    const prefix = `${index.player.path}/`;
+    const files = {};
+    const counts = {};
+    for (const [path, hash] of Object.entries(index.files)) {
+      if (path.startsWith(prefix)) files[path.slice(prefix.length)] = hash;
+    }
+    const assets = new Map();
+    for (const kind of ["charts", "models"]) {
+      if (!Object.hasOwn(index.player, kind)) continue;
       const url = kind === "charts" ? `${assetConfig.chartSite}/charts.json` : getLive2DModelsIndexUrl();
       const rows = JSON.parse(new TextDecoder().decode(await read(url)))[kind];
       assert.equal(rows.length, index.player[kind]);
+      counts[kind] = rows.length;
       for (const row of rows) {
         const manifest = kind === "charts" ? getChartManifestUrl(row) : getLive2DModelManifestUrl(row.id);
         assert.equal(manifest, `${assetConfig.chartSite}/${row.manifest}`);
-        await read(manifest);
+        const doc = JSON.parse(new TextDecoder().decode(await read(manifest)));
+        for (const entry of Object.values(doc.files)) {
+          for (const [, name, size] of entry.parts ?? [[null, entry.asset, entry.size]]) {
+            if (!assets.has(name)) {
+              const data = await read(`${assetConfig.chartSite}/${name}`);
+              assert.equal(sha(data), name.slice(7, 71));
+              assets.set(name, data.byteLength);
+            }
+            assert.equal(assets.get(name), size, name);
+          }
+        }
       }
+    }
+    if (index.player.revision) {
+      const snapshot = JSON.stringify({ counts, files, format: "moenotes.player/1" });
+      assert.equal(sha(new TextEncoder().encode(snapshot)), index.player.revision);
+      console.log("player", index.player.revision, counts, assets.size, "shared assets");
     }
   }
   const { SUPPORTED_LOCALES } = await load("../config/locales.ts");

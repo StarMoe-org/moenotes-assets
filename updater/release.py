@@ -4,6 +4,7 @@ import json
 import sys
 from pathlib import Path
 
+from . import player_site
 from .assets import AssetPublication
 from .music_site import CATALOG, verified_music
 from .publication import (ROOT, ROOT_FORMAT, IntegrityError, Publication, checked_hash, digest, encode,
@@ -36,7 +37,9 @@ def validate_assets(scores, assets):
         assets.validate(assets.languages, verify=True, changed=False)
 
 
-def publish(store, rollback=None):
+def publish(store, rollback=None, *, player=None):
+    if rollback is not None and player is not None:
+        raise ValueError("Rollback always uses the player stored in the root")
     before = store.read(ROOT)
     previous, generation = root_pointer(before)
     if rollback is None:
@@ -44,9 +47,12 @@ def publish(store, rollback=None):
         pubs = {pub.collection: pub for pub in candidates if pub.revision is not None}
         if not {"jackets", "scores"} <= pubs.keys():
             raise IntegrityError("Missing jacket or score publication")
-        if previous and not root_collections(store, previous).keys() <= pubs.keys():
-            raise IntegrityError("Missing previously published collection")
+        prior = root_collections(store, previous) if previous else {}
         refs = {name: pub.revision for name, pub in pubs.items()}
+        if player is not None:
+            refs["player"] = player_site.stage(store, player, prior.get("player"))
+        if not prior.keys() <= refs.keys():
+            raise IntegrityError("Missing previously published collection")
         data = encode(dict(format=ROOT_FORMAT, collections=refs))
         revision = digest(data)
     else:
@@ -58,6 +64,8 @@ def publish(store, rollback=None):
                 for cls in COLLECTIONS if cls.collection in refs}
 
     validate(**pubs)
+    if "player" in refs:
+        player_site.restore(store, refs["player"])
     if rollback is None:
         if revision != previous:
             key = version_key(revision, "root")
@@ -84,12 +92,14 @@ def publish(store, rollback=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--store", required=True, type=Path, help="Existing isolated local store")
-    parser.add_argument("--rollback", metavar="SHA256", help="Revalidate and activate an immutable root revision")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--rollback", metavar="SHA256", help="Revalidate and activate an immutable root revision")
+    mode.add_argument("--player", type=Path, help="Pin a local format 2 player site in the root")
     args = parser.parse_args()
     if not args.store.is_dir():
         parser.error("Expected an existing publication store")
     try:
-        print(json.dumps(publish(LocalStore(args.store), args.rollback), sort_keys=True))
+        print(json.dumps(publish(LocalStore(args.store), args.rollback, player=args.player), sort_keys=True))
     except Exception as error:
         print(f"Release aborted ({type(error).__name__}): {error}", file=sys.stderr)
         return 2

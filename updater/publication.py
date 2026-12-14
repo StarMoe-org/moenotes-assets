@@ -80,7 +80,7 @@ def root_pointer(pointer):
 
 def root_collections(store, revision):
     refs = read_version(store, revision, "root", ROOT_FORMAT)["collections"]
-    if not isinstance(refs, dict) or not {"jackets", "scores"} <= refs.keys() <= {"jackets", "scores", "assets"}:
+    if not isinstance(refs, dict) or not {"jackets", "scores"} <= refs.keys() <= {"jackets", "scores", "assets", "player"}:
         raise IntegrityError("Invalid root collections")
     return {name: checked_hash(value) for name, value in refs.items()}
 
