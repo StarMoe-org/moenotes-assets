@@ -88,9 +88,11 @@ and group. Names of models already built are refreshed on every build.
 ## Stale models and automatic builds
 
 Every model records `builder: "moenotes-assets"` and `inputs`: a hash of the build version (`ModelSite.BuildVersion`),
-the APK (its sha256), the key and internal id, and the bundles of the key's closure (their catalog file names, which
-carry the content hash, with size and CRC). A build compares these from the catalog alone, before downloading anything,
-and builds the models the site lacks and those whose inputs differ: a new costume, a changed model bundle or a new APK.
+the APK SHA-256, the key and internal ID, and each dependency's catalog filename, declared hash, size and CRC.
+Each model-site build reads the APK to compute its digest, even if the path, size and timestamp are unchanged.
+An unchanged APK reuses its extracted data. The planner sorts the dependency records before comparing inputs,
+so a different catalog order alone does not trigger a rebuild. The first build with the new hash format refreshes
+models whose old inputs omitted the declared bundle hash.
 
 With version tracking (`version_url`, see [API](API.md)) the model site follows the chart site: a build starts after a
 release of the default region whose default language succeeded or was partial, and after a master data change at an
