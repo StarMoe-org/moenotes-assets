@@ -100,12 +100,12 @@ public static partial class ModelSite
 
     /// <summary>
     /// A hash of what a model is built from: the build version, the APK data, the key and internal id and the bundles of
-    /// its closure (their catalog file names carry their content hash; with size and CRC).
+    /// its closure (catalog file name, declared content hash, size and CRC).
     /// </summary>
     public static string Inputs(string apkSha256, Location target, IEnumerable<Location> bundles)
     {
         var parts = new List<string> { $"build {BuildVersion}", $"apk {apkSha256}", $"key {target.Key}", $"internal {target.Internal}" };
-        parts.AddRange(bundles.Select(b => $"bundle {b.Internal.Split('/')[^1]} {b.Options?.Size} {b.Options?.Crc}").Order(StringComparer.Ordinal));
+        parts.AddRange(bundles.Select(b => $"bundle {b.Internal.Split('/')[^1]} {b.Options?.Hash.ToLowerInvariant()} {b.Options?.Size} {b.Options?.Crc}").Order(StringComparer.Ordinal));
         return Crypto.Sha256(Encoding.UTF8.GetBytes(string.Join('\n', parts)));
     }
 

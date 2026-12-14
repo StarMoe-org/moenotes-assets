@@ -15,7 +15,6 @@ public sealed partial class AssetService
     private int pendingModelRequests;
     private Task modelRunner = Task.CompletedTask;
     private readonly SemaphoreSlim apkGate = new(1);
-    private readonly Dictionary<(string, long, DateTime), string> apkHashes = [];
     public TaskInfo? LastAutomaticModelSite { get; private set; }
     private bool ModelSiteConfigured => Config.Apk.Length > 0 || Config.Playfetch.Length > 0;
     public string ApkRoot => Path.Combine(Config.DataDir, "apk");
@@ -126,8 +125,7 @@ public sealed partial class AssetService
         {
             var apk = Config.Apk.Length > 0 ? Config.Apk : await PullApk(token);
             Require(File.Exists(apk), $"APK {apk} not found");
-            var info = new FileInfo(apk); var cacheKey = (info.FullName, info.Length, info.LastWriteTimeUtc);
-            if (!apkHashes.TryGetValue(cacheKey, out var sha256)) apkHashes[cacheKey] = sha256 = await Task.Run(() => ApkData.FileSha256(apk), token);
+            var sha256 = await Task.Run(() => ApkData.FileSha256(apk), token);
             var directory = Path.Combine(ApkDataRoot, sha256);
             if (!File.Exists(Path.Combine(directory, ApkData.Manifest)))
             {
