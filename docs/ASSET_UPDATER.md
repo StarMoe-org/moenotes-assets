@@ -263,7 +263,7 @@ Windows Python 启用全部本地快照后通过 121 项。Windows 和 WSL 的�
 
 用临时副本执行 `release --player` 与统一 `site` 导出，根 `451379ae74a7ee845677786c5fc6c96d923c67a3314b84e450c6760ea27d92be` 的 generation 为 2，播放器 revision 为 `fdecdb1c4769194f26ead31d3f0e2dc57efbc38a1fc896b97621195d88350222`。站点 `versions/f0d10e1c99428dfab558801db161a89b964b682b3654eb9c93918216e1d51120` 共 28,447 个文件，播放器索引为 404 charts / 239 models。独立 `player_site.verify` 复算 4,089 个索引与清单文件、3,444 个去重共享资产及所有引用摘要、大小，全部通过。`tests/test_site.py` 14 项通过。
 
-临时主站将 `PUBLIC_CHART_SITE` 与 `PUBLIC_ASSET_API` 都指向该版本，并启用 `PUBLIC_ASSET_LOCALE_PATHS`；把 TW/JP 故事站指向空测试根，确保 Live2D 模型来自统一站的 chart 集合。Windows Chromium 真实打开谱面预览和 Live2D 页面，分别得到可见 WebGL2 画布（1152×648、840×800）；主站从 chart 集合读取角色模型、遮罩着色器及纹理，动作与表情控件正常，点击 `bye02_C` 和 `smile02` 后均进入选中态。3D 播放时间轴由 0:00 前进至 0:03 / 2:02，播放器清单、资产请求及加载均无失败。静态统一站未包含与播放器无关的 `Band/2/band_small_Icon` 图标，测试页记录该图标 404；Google Tag Manager 外网加载失败和开发环境 `/api/me` 404 也与播放器无关。未部署、推送或切换生产流量。
+临时主站将 `PUBLIC_CHART_SITE` 与 `PUBLIC_ASSET_API` 都指向该版本，并启用 `PUBLIC_ASSET_LOCALE_PATHS`；把 TW/JP 故事站指向空测试根，确保 Live2D 模型来自统一站的 chart 集合。Windows Chromium 真实打开谱面预览和 Live2D 页面，分别得到可见 WebGL2 画布（1152×648、840×800）；主站从 chart 集合读取角色模型、遮罩着色器及纹理，动作与表情控件正常，点击 `bye02_C` 和 `smile02` 后均进入选中态。3D 播放时间轴由 0:00 前进至 0:03 / 2:02，播放器清单、资产请求及加载均无失败。静态统一站未包含与播放器无关的 `Band/2/band_small_Icon` 图标，测试页记录该图标 404；它也不提供资源服务的 `/versions/current_version.json`，因此把 `PUBLIC_ASSET_API` 指向该静态根时，主站会按现有回退逻辑只启用 TW。生产接入应只把 `PUBLIC_CHART_SITE` 指向统一导出版本，并保留完整资源 API，除非另行发布版本清单和其它 UI 资源。Google Tag Manager 外网加载失败和开发环境 `/api/me` 404 也与播放器无关。未部署、推送或切换生产流量。
 
 ### P2 · 剧情、识别和原生 UI
 
