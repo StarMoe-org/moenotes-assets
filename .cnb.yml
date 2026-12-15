@@ -6,6 +6,8 @@ main:
         cpus: 16
       docker:
         image: mcr.microsoft.com/dotnet/sdk:10.0-noble
+        volumes:
+          - moenotes-assets:/workspace/.cnb-cache:read-write
       lock:
         key: moenotes-assets-production-release
         expires: 72000
@@ -43,6 +45,7 @@ main:
                 export UV_CACHE_DIR="$PWD/.cnb-cache/uv-cache"
                 export UV_PYTHON_INSTALL_DIR="$PWD/.cnb-cache/python"
                 mkdir -p "$CACHE" "$UV_CACHE_DIR" "$UV_PYTHON_INSTALL_DIR"
+                chmod -R u+rwX "$PWD/.cnb-cache"
                 uv python install 3.13
                 VENV="$CACHE/venv"
                 if [ ! -x "$VENV/bin/python" ]; then uv venv --python 3.13 "$VENV"; fi
@@ -70,9 +73,15 @@ main:
                 PYTHON="$CACHE/venv/bin/python"
                 STORE="$CACHE/store"
                 mkdir -p "$STORE"
-                "$PYTHON" -B -m updater --scope all --replay --verify \
+                attempt=1
+                until "$PYTHON" -B -m updater --scope all --replay --verify \
                   --config config.runner.toml --store "$STORE" \
-                  --master-root https://metadata.bdon.moe
+                  --master-root https://metadata.bdon.moe; do
+                  code=$?
+                  if [ "$code" -ne 2 ] || [ "$attempt" -ge 3 ]; then exit "$code"; fi
+                  echo "Updater failed with environment/upstream validation error; retrying attempt $((attempt + 1))/3"
+                  attempt=$((attempt + 1))
+                done
         - name: Verify root and export combined site
           jobs:
             - name: package
