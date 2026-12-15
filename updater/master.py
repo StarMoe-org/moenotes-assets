@@ -1,3 +1,4 @@
+import hashlib
 import json
 import re
 from dataclasses import dataclass
@@ -96,6 +97,9 @@ class MasterData:
             self._root = root.rstrip("/")
         else:
             self._root = Path(root)
+        self._repository_layout = (isinstance(self._root, Path) and not (self._root / "index.json").is_file()
+                                   and (self._root / "current_version.json").is_file())
+        self._repository_paths = {}
         self._regions = None
         self._used = set()
         self._snapshots = {}
@@ -103,7 +107,19 @@ class MasterData:
     def _read(self, path, limit):
         try:
             if isinstance(self._root, Path):
-                stream = (self._root / path).open("rb")
+                if self._repository_layout:
+                    parts = Path(path).parts
+                    if len(parts) != 3 or parts[1] != "master" or parts[0] not in REGIONS:
+                        raise MasterError("Invalid local repository table path")
+                    folder = self._repository_paths.get(parts[0])
+                    if folder is None:
+                        self._index()
+                        folder = self._repository_paths.get(parts[0])
+                    if folder is None:
+                        raise MasterError("Missing local repository region")
+                    stream = (folder / parts[2]).open("rb")
+                else:
+                    stream = (self._root / path).open("rb")
             else:
                 if self._opener is None:
                     self._opener = build_opener(_NoRedirect)
@@ -118,7 +134,51 @@ class MasterData:
             raise MasterError(f"Master data exceeds size limit: {path}")
         return data
 
+    def _repository_index(self):
+        try:
+            document = _document((self._root / "current_version.json").read_bytes())
+        except OSError:
+            raise MasterError("Cannot read cloned masterdata current_version.json") from None
+        if (type(document.get("schema_version")) is not int or document["schema_version"] != 1
+                or not isinstance(document.get("regions"), dict)):
+            raise MasterError("Invalid cloned masterdata current_version.json")
+        root = self._root.resolve()
+        regions, folders = {}, {}
+        for region, slug in REGIONS.items():
+            entry = document["regions"].get(slug)
+            if not isinstance(entry, dict):
+                raise MasterError(f"Missing cloned masterdata region: {slug}")
+            data_path = entry.get("data_path") or entry.get("snapshot_path") or slug
+            if (not isinstance(data_path, str) or not data_path or data_path.startswith("/") or "\\" in data_path
+                    or any(part in ("", ".", "..") for part in data_path.split("/"))):
+                raise MasterError(f"Invalid cloned masterdata path: {slug}")
+            folder = self._root.joinpath(*data_path.split("/"))
+            resolved = folder.resolve()
+            if not resolved.is_relative_to(root) or folder.is_symlink() or not folder.is_dir():
+                raise MasterError(f"Invalid cloned masterdata directory: {slug}")
+            names = [deckdata.MANIFEST, *(f"{table}.json" for table in self.tables)]
+            files = {}
+            for name in names:
+                path = folder / name
+                if not path.exists():
+                    continue
+                if path.is_symlink() or not path.is_file():
+                    raise MasterError(f"Invalid cloned masterdata file: {name}")
+                checksum = hashlib.sha256()
+                with path.open("rb") as stream:
+                    while chunk := stream.read(1 << 20):
+                        checksum.update(chunk)
+                files[name] = checksum.hexdigest()
+            if files.get(deckdata.MANIFEST) != entry.get("manifest_sha256"):
+                raise MasterError(f"Cloned masterdata manifest mismatch: {slug}")
+            regions[slug] = {"path": f"/{region}/master/", "entry": entry, "files": files}
+            folders[region] = resolved
+        self._repository_paths = folders
+        return regions
+
     def _index(self):
+        if self._repository_layout:
+            return self._repository_index()
         doc = _document(self._read("index.json", DOCUMENT_LIMIT))
         schema = doc.get("schema_version")
         if type(schema) is not int or schema != 1 or not isinstance(doc.get("regions"), dict):

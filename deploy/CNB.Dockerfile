@@ -12,6 +12,7 @@ RUN apt-get update \
         ca-certificates \
         curl \
         ffmpeg \
+        git \
         openssh-client \
         python3 \
         python3-pip \

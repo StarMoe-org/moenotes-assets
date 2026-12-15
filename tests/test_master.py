@@ -1,5 +1,6 @@
 import io
 import json
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -76,6 +77,29 @@ class MasterDataTests(unittest.TestCase):
                     files=self.regions[origin["metadata_region"]]["files"]))
                 self.assertEqual(snapshot.tables, {name: [{"_id": 1, "region": region}] for name in TABLES})
                 self.assertEqual(snapshot.shas, {name: digest(name.encode()) for name in TABLES})
+        self.assertIsNone(master.verify())
+
+    def test_github_masterdata_checkout_is_a_verified_local_mirror(self):
+        origins = [self.tw, *(self.mirror(region, region) for region in ("en", "kr", "jp"))]
+        checkout = self.root / "masterdata-checkout"
+        checkout.mkdir()
+        version_regions = {}
+        for origin in origins:
+            region, slug = origin["region"], origin["metadata_region"]
+            source = self.root / region / "master"
+            target = checkout / slug
+            target.mkdir()
+            for name in self.regions[slug]["files"]:
+                shutil.copyfile(source / name, target / name)
+            version_regions[slug] = dict(self.regions[slug]["entry"], data_path=slug, snapshot_path=slug)
+        (checkout / "current_version.json").write_bytes(encode(dict(schema_version=1, regions=version_regions)))
+
+        master = MasterData(checkout)
+        for origin in origins:
+            with self.subTest(region=origin["region"]):
+                snapshot = master.load(origin)
+                self.assertEqual(snapshot.version, origin["master_version"])
+                self.assertEqual(set(snapshot.tables), set(TABLES))
         self.assertIsNone(master.verify())
 
     def test_https_requests_are_bounded_scoped_and_shared_between_locales(self):

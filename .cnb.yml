@@ -73,12 +73,14 @@ main:
                 CACHE="$PWD/.cnb-cache/moenotes-assets"
                 PYTHON="$MOENOTES_UPDATER_PYTHON"
                 STORE="$CACHE/store"
+                MASTER="$CACHE/masterdata-$CNB_BUILD_ID"
                 mkdir -p "$STORE"
+                "$PYTHON" -B -m deploy.prepare_masterdata --root "$MASTER"
                 attempt=1
                 while :; do
                   if "$PYTHON" -B -m updater --scope all --replay --verify \
                     --config config.runner.toml --store "$STORE" \
-                    --master-root https://metadata.bdon.moe; then
+                    --master-root "$MASTER"; then
                     break
                   else
                     code=$?
