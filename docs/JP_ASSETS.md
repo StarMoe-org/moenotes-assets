@@ -54,6 +54,20 @@ reobserved after five minutes, a new publication, restart, or one 401/403. 429 i
 not retried. Passwords/Authorization never enter snapshots, batches, releases,
 public manifests or configuration. All persisted context is public metadata.
 
+### Protected Version broker
+
+When the Runner's direct IP is rejected by the JP Version endpoint, configure
+`jp_version_broker_url` (for example `https://metadata.bdon.moe/jp/version-lease`)
+and inject `MOENOTES_JP_VERSION_BROKER_TOKEN` from the trusted CI secret store.
+The JP1 broker makes the fixed Version request and returns a version/hash-bound
+lease that expires after 60 seconds. It requires Bearer authentication and
+responds with `Cache-Control: no-store`; the token and returned CDN password must
+never be placed in TOML, workflow logs, build artifacts or source control. The
+Runner validates the lease against its pinned client/resource version, then
+connects directly to the approved CDN for catalog and bundle downloads. Broker
+failure is fail-closed; it does not fall back to a direct Version request. When
+broker mode is unset, the existing direct or `jp_proxy` behavior remains.
+
 Catalog responses may be gzip compressed; compressed and expanded sizes are
 bounded. `{Fwk.Resource.RemoteAssetDir}/` resolves under the pinned bundle root,
 with traversal and alternate-host paths rejected. Existing bundle AES-CTR and

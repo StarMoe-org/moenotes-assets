@@ -3,6 +3,8 @@ using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Text.Json.Nodes;
 using static MoenotesAssets.Config;
 namespace MoenotesAssets;
@@ -34,21 +36,38 @@ public sealed record JpAssetSource(string Provider, string Platform, string Vers
     }
 }
 
+internal sealed record JpVersionBrokerLease(
+    [property: JsonPropertyName("api_origin")] string ApiOrigin,
+    [property: JsonPropertyName("cdn_origin")] string CdnOrigin,
+    [property: JsonPropertyName("client_version")] string ClientVersion,
+    [property: JsonPropertyName("resource_version")] string ResourceVersion,
+    [property: JsonPropertyName("resource_hash")] string ResourceHash,
+    [property: JsonPropertyName("credential")] string Credential,
+    [property: JsonPropertyName("expires_at")] DateTimeOffset ExpiresAt)
+{
+    public override string ToString() => "[redacted JP version lease]";
+}
+
+
 public sealed partial class AssetService
 {
     private readonly SemaphoreSlim jpAuthGate = new(1);
     private readonly Dictionary<string, JpCredential> jpCredentials = new();
-    private sealed class JpCredential(string authorization, string userAgent, string version, string hash)
+    private sealed class JpCredential(string authorization, string userAgent, string version, string hash, DateTimeOffset? leaseExpiresAt = null)
     {
         public string Authorization { get; } = authorization;
         public string UserAgent { get; } = userAgent;
         public string Version { get; } = version;
         public string Hash { get; } = hash;
+        public DateTimeOffset? LeaseExpiresAt { get; } = leaseExpiresAt;
         public long Created { get; } = Now;
         public override string ToString() => "[JP CDN credential]";
     }
 
-    private sealed record JpVersionResponse(HttpStatusCode StatusCode, Dictionary<string, string> Headers, byte[] Body);
+    internal sealed record JpVersionResponse(HttpStatusCode StatusCode, Dictionary<string, string> Headers, byte[] Body, DateTimeOffset? LeaseExpiresAt = null)
+    {
+        public override string ToString() => "[JP version response redacted]";
+    }
 
     // Public only to make the selection contract independently testable. No live
     // fallback is allowed when the live array exists but has no applicable entry.
@@ -85,7 +104,8 @@ public sealed partial class AssetService
         await jpAuthGate.WaitAsync(token);
         try
         {
-            if (jpCredentials.TryGetValue(key, out var existing) && existing != rejected && Now - existing.Created < 300) return existing;
+            if (jpCredentials.TryGetValue(key, out var existing) && existing != rejected &&
+                (existing.LeaseExpiresAt is { } expires ? DateTimeOffset.UtcNow < expires.AddSeconds(-5) : Now - existing.Created < 300)) return existing;
             var version = await GetJpVersion(source, token);
             Require(version.StatusCode == HttpStatusCode.OK, $"JP Version HTTP {(int)version.StatusCode}");
             var body = version.Body;
@@ -101,7 +121,7 @@ public sealed partial class AssetService
             try { asset = SelectJpAsset(Header("x-asset-version") ?? "", source.ClientVersion); }
             catch (Exception e) when (e is System.Text.Json.JsonException or InvalidOperationException) { throw new InvalidDataException("Invalid JP asset payload"); }
             var credential = new JpCredential("Basic " + Convert.ToBase64String(Encoding.UTF8.GetBytes("sirius:" + password)),
-                "OurNotes/" + source.ClientVersion, asset.Version, asset.Hash);
+                "OurNotes/" + source.ClientVersion, asset.Version, asset.Hash, version.LeaseExpiresAt);
             if (jpCredentials.Count >= 16) jpCredentials.Clear();
             jpCredentials[key] = credential;
             return credential;
@@ -109,8 +129,60 @@ public sealed partial class AssetService
         finally { jpAuthGate.Release(); }
     }
 
+    internal static async Task<JpVersionResponse> FetchJpVersionBroker(HttpClient client, Config config, JpAssetSource source, CancellationToken token)
+    {
+        source.Validate(config);
+        var broker = config.JpVersionBrokerUri() ?? throw new InvalidDataException("JP version broker is not configured");
+        Require(config.JpVersionBrokerToken.Length >= 32, "JP version broker token is not configured");
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+        timeout.CancelAfter(TimeSpan.FromSeconds(20));
+        using var request = new HttpRequestMessage(HttpMethod.Post, broker);
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", config.JpVersionBrokerToken);
+        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        request.Content = new ByteArrayContent(JsonSerializer.SerializeToUtf8Bytes(new JsonObject
+        {
+            ["client_version"] = source.ClientVersion,
+            ["resource_version"] = source.Version,
+            ["resource_hash"] = source.Hash
+        }, Json.Options));
+        request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
+        using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+        Require(response.RequestMessage?.RequestUri == broker, "JP version broker redirected");
+        Require(response.StatusCode == HttpStatusCode.OK, $"JP version broker HTTP {(int)response.StatusCode}");
+        Require(response.Headers.CacheControl?.NoStore == true, "JP version broker response is cacheable");
+        Require(response.Content.Headers.ContentType?.MediaType == "application/json", "Invalid JP version broker content type");
+        var data = await ReadResponse(response, 16_384, timeout.Token);
+        JpVersionBrokerLease lease;
+        try
+        {
+            lease = JsonSerializer.Deserialize<JpVersionBrokerLease>(data, Json.Strict)
+                ?? throw new InvalidDataException("Invalid JP version broker lease");
+        }
+        catch (JsonException)
+        {
+            throw new InvalidDataException("Invalid JP version broker lease");
+        }
+        var now = DateTimeOffset.UtcNow;
+        Require(lease.ApiOrigin == source.ApiRoot && lease.CdnOrigin == config.JpCdnOrigin.TrimEnd('/') &&
+            lease.ClientVersion == source.ClientVersion && lease.ResourceVersion == source.Version &&
+            string.Equals(lease.ResourceHash, source.Hash, StringComparison.OrdinalIgnoreCase), "JP version broker lease does not match the pinned asset");
+        Require(lease.ExpiresAt > now.AddSeconds(5) && lease.ExpiresAt <= now.AddMinutes(2), "JP version broker lease expired or has an invalid TTL");
+        Require(lease.Credential.Length is > 0 and <= 4096 && !lease.Credential.Any(char.IsControl), "Invalid JP version broker credential");
+        var asset = new JsonObject { ["version"] = lease.ResourceVersion, ["Android"] = lease.ResourceHash };
+        return new JpVersionResponse(HttpStatusCode.OK, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["grpc-status"] = "0",
+            ["content-type"] = "application/grpc",
+            ["x-sirius-env"] = lease.CdnOrigin,
+            ["x-sirius-cred"] = lease.Credential,
+            ["x-asset-version"] = asset.ToJsonString(Json.Options)
+        }, new byte[5], lease.ExpiresAt);
+    }
+
     private async Task<JpVersionResponse> GetJpVersion(JpAssetSource source, CancellationToken token)
     {
+        if (Config.JpVersionBrokerUri() != null)
+            return await FetchJpVersionBroker(http, Config, source, token);
         var proxy = Config.JpProxyUri();
         if (proxy == null)
         {

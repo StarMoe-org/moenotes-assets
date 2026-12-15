@@ -7,6 +7,7 @@ public static class Processes
     public static async Task<string> Run(string executable, IEnumerable<string> arguments, CancellationToken token, long outputLimit = 1 << 20, WorkerJob? limits = null)
     {
         var info = new ProcessStartInfo(executable) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true, RedirectStandardInput = true };
+        info.Environment.Remove("MOENOTES_JP_VERSION_BROKER_TOKEN");
         foreach (var argument in arguments) info.ArgumentList.Add(argument);
         using var process = Process.Start(info) ?? throw new IOException("Could not start process");
         using var guard = limits == null ? null : new WorkerGuard(limits, process);

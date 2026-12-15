@@ -1,10 +1,12 @@
 using System.Net;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using Tomlyn;
 namespace MoenotesAssets;
 
 public sealed record Config
 {
+    public override string ToString() => $"Config {{ Listen = {Listen}, DataDir = {DataDir}, Region = {Region}, Locale = {Locale}, JpVersionBrokerToken = [redacted], JpProxyPassword = [redacted] }}";
     public string Listen { get; init; } = "127.0.0.1:8091";
     public string DataDir { get; init; } = "data";
     public string Region { get; init; } = "hk";
@@ -56,6 +58,8 @@ public sealed record Config
     public bool AllowInsecureVersionUrl { get; init; }
     public string JpApiOrigin { get; init; } = "https://api.bang-dream-on.jp";
     public string JpCdnOrigin { get; init; } = "https://static.bang-dream-on.jp";
+    public string JpVersionBrokerUrl { get; init; } = "";
+    [JsonIgnore] public string JpVersionBrokerToken { get; init; } = "";
     public string JpProxy { get; init; } = "";
     public string JpProxyUser { get; init; } = "";
     public string JpProxyPassword { get; init; } = "";
@@ -70,6 +74,10 @@ public sealed record Config
         if (proxyUser != null) config = config with { JpProxyUser = proxyUser };
         var proxyPassword = Environment.GetEnvironmentVariable("MOENOTES_JP_PROXY_PASSWORD");
         if (proxyPassword != null) config = config with { JpProxyPassword = proxyPassword };
+        var brokerUrl = Environment.GetEnvironmentVariable("MOENOTES_JP_VERSION_BROKER_URL");
+        if (brokerUrl != null) config = config with { JpVersionBrokerUrl = brokerUrl };
+        var brokerToken = Environment.GetEnvironmentVariable("MOENOTES_JP_VERSION_BROKER_TOKEN");
+        if (brokerToken != null) config = config with { JpVersionBrokerToken = brokerToken };
         config.Validate();
         var directory = Path.GetDirectoryName(Path.GetFullPath(path))!;
         return config with
@@ -112,6 +120,9 @@ public sealed record Config
             Require(uri.AbsolutePath == "/", "JP endpoints must be origins");
         }
         if (JpProxy.Length > 0) _ = JpProxyUri();
+        if (JpVersionBrokerUrl.Length > 0) _ = JpVersionBrokerUri();
+        Require((JpVersionBrokerUrl.Length == 0) == (JpVersionBrokerToken.Length == 0), "JP version broker URL and token must be configured together");
+        Require(JpVersionBrokerToken.Length == 0 || (JpVersionBrokerToken.Length is >= 32 and <= 256 && !JpVersionBrokerToken.Any(c => char.IsControl(c) || char.IsWhiteSpace(c))), "Invalid JP version broker token");
         Require((JpProxyUser.Length == 0) == (JpProxyPassword.Length == 0), "jp_proxy_user and jp_proxy_password must be provided together");
         Require(JpProxy.Length > 0 || (JpProxyUser.Length == 0 && JpProxyPassword.Length == 0), "JP proxy credentials require jp_proxy");
         Require(!JpProxyUser.Any(char.IsControl) && !JpProxyPassword.Any(char.IsControl), "Invalid JP proxy credentials");
@@ -134,6 +145,17 @@ public sealed record Config
         var loopback = AllowLoopbackHttp && uri!.Host is "127.0.0.1" or "[::1]";
         Require(uri!.UserInfo.Length == 0 && uri.Host.Length > 0 && (uri.Scheme == "https" || (uri.Scheme == "http" && (loopback || AllowInsecureVersionUrl))),
             "HTTPS version_url required (allow_insecure_version_url permits plain HTTP for a cluster-internal metadata service)");
+        return uri;
+    }
+    public Uri? JpVersionBrokerUri()
+    {
+        if (JpVersionBrokerUrl.Length == 0) return null;
+        Require(JpVersionBrokerUrl.Length <= 2048 && !JpVersionBrokerUrl.Any(char.IsControl) && !JpVersionBrokerUrl.Any(char.IsWhiteSpace), "Invalid JP version broker URL");
+        Require(Uri.TryCreate(JpVersionBrokerUrl, UriKind.Absolute, out var uri), "Invalid JP version broker URL");
+        var loopback = AllowLoopbackHttp && uri!.Host is "127.0.0.1" or "[::1]";
+        Require(uri!.UserInfo.Length == 0 && uri.Host.Length > 0 && (uri.Scheme == "https" || (uri.Scheme == "http" && loopback)) &&
+            uri.AbsolutePath == "/jp/version-lease" && uri.Query.Length == 0 && uri.Fragment.Length == 0,
+            "JP version broker must use the fixed HTTPS /jp/version-lease endpoint without credentials, query or fragment");
         return uri;
     }
     public Uri? JpProxyUri()

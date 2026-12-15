@@ -27,6 +27,21 @@ public sealed partial class AssetService : IAsyncDisposable
     private Task storageSweep = Task.CompletedTask;
     private sealed record Download(WorkerInput Input, string Hash, string PlainHash, string Directory);
     public static long Now => DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+    internal static SocketsHttpHandler CreateJpHttpHandler(Config config)
+    {
+        // Broker mode obtains only the Version credential; JP CDN traffic stays direct.
+        var proxy = config.JpVersionBrokerUri() == null ? config.JpProxyUri() : null;
+        var proxyHandler = proxy == null ? null : new WebProxy(proxy);
+        if (proxyHandler != null && config.JpProxyUser.Length > 0)
+            proxyHandler.Credentials = new NetworkCredential(config.JpProxyUser, config.JpProxyPassword);
+        return new SocketsHttpHandler
+        {
+            AllowAutoRedirect = false,
+            UseProxy = proxy != null,
+            Proxy = proxyHandler,
+            AutomaticDecompression = DecompressionMethods.None
+        };
+    }
     public AssetService(Config config)
     {
         config.Validate(); Config = config with { DataDir = Path.GetFullPath(config.DataDir) };
@@ -61,18 +76,7 @@ public sealed partial class AssetService : IAsyncDisposable
             Phase("tmp");
             Console.Error.WriteLine($"[startup] storage recovery {string.Join(' ', phases)}");
             http = new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false, UseProxy = false, AutomaticDecompression = DecompressionMethods.None }) { Timeout = Timeout.InfiniteTimeSpan };
-            var jpProxy = Config.JpProxyUri();
-            var jpProxyHandler = jpProxy == null ? null : new WebProxy(jpProxy);
-            if (jpProxyHandler != null && Config.JpProxyUser.Length > 0)
-                jpProxyHandler.Credentials = new NetworkCredential(Config.JpProxyUser, Config.JpProxyPassword);
-            jpHttp = new HttpClient(new SocketsHttpHandler
-            {
-                AllowAutoRedirect = false,
-                UseProxy = jpProxy != null,
-                Proxy = jpProxyHandler,
-                AutomaticDecompression = DecompressionMethods.None
-            })
-            { Timeout = Timeout.InfiniteTimeSpan };
+            jpHttp = new HttpClient(CreateJpHttpHandler(Config)) { Timeout = Timeout.InfiniteTimeSpan };
             downloads = new(config.Downloads); workers = new(config.Workers); videos = new(config.Videos); queue = new(config.QueueLimit);
             Budget = new(config.TempBytes);
             downloadWork = new(d => RemoveTree(d.Directory));

@@ -179,13 +179,20 @@ The application process runs as UID/GID 65532; bind mounts must be writable by
 UID/GID 65532.
 `/health` reports liveness; `/ready` checks SQLite and writable temporary storage.
 
-If the server's normal egress gets HTTP 403 from the JP service, run Mihomo or
-another HTTP proxy on the host and configure only JP traffic to use it. The
-application keeps ordinary metadata and other-region requests on the direct
-route. The proxy must listen on an address reachable from the container, not
-only on the host's `127.0.0.1`; Mihomo's `mixed-port` works with the HTTP URL
-below. `jp_proxy` accepts only an HTTP(S) proxy origin without credentials or a
-path; a `socks5://` URL is intentionally rejected.
+If a trusted JP1 Version broker is configured, the service uses it only to obtain
+a 60-second credential lease bound to the pinned client/resource version. Set
+`jp_version_broker_url` and inject the shared high-entropy
+`MOENOTES_JP_VERSION_BROKER_TOKEN` from the trusted build secret store; do not put
+the token in TOML, logs or artifacts. Broker mode fails closed and makes the JP
+CDN client direct, so catalog/bundle downloads do not traverse JP1 or Mihomo.
+
+Without broker mode, if the server's normal egress gets HTTP 403 from the JP
+service, run Mihomo or another HTTP proxy on the host and configure only JP
+traffic to use it. The application keeps ordinary metadata and other-region
+requests on the direct route. The proxy must listen on an address reachable from
+the container, not only on the host's `127.0.0.1`; Mihomo's `mixed-port` works
+with the HTTP URL below. `jp_proxy` accepts only an HTTP(S) proxy origin without
+credentials or a path; a `socks5://` URL is intentionally rejected.
 
 ```sh
 docker run --rm --add-host=host.docker.internal:host-gateway \
