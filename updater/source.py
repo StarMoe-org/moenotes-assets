@@ -1,7 +1,10 @@
 import json
 import os
 import subprocess
+import time
 from contextlib import contextmanager
+
+from .diagnostics import emit
 from pathlib import Path
 
 
@@ -14,14 +17,31 @@ class AssetSource:
         self.process = process
 
     def request(self, action, **args):
-        self.process.stdin.write(json.dumps(dict(action=action, **args)) + "\n")
-        self.process.stdin.flush()
-        line = self.process.stdout.readline()
-        if not line:
-            raise RuntimeError("C# source exited before replying")
-        reply = json.loads(line)
+        started = time.monotonic()
+        context = dict(action=action, scope=args.get("scope"), region=args.get("region"),
+                       locale=args.get("locale"), key=args.get("key"), converter=args.get("converter"))
+        if action == "plan":
+            emit("source.plan.start", **context, count=len(args.get("keys") or []))
+        try:
+            self.process.stdin.write(json.dumps(dict(action=action, **args)) + "\n")
+            self.process.stdin.flush()
+            line = self.process.stdout.readline()
+            if not line:
+                raise RuntimeError("C# source exited before replying")
+            reply = json.loads(line)
+        except Exception as error:
+            emit("source.request.failed", **context, error_type=type(error).__name__,
+                 elapsed_ms=int((time.monotonic() - started) * 1000))
+            raise
+        elapsed_ms = int((time.monotonic() - started) * 1000)
         if "error" in reply:
+            emit("source.request.failed", **context, error_type="SourceError", elapsed_ms=elapsed_ms)
             raise SourceError(reply["error"])
+        if action == "plan":
+            emit("source.plan.done", **context, count=len(reply.get("items", [])),
+                 status="unchanged" if reply.get("unchanged") else "planned", elapsed_ms=elapsed_ms)
+        elif action == "extract" and elapsed_ms >= 20000:
+            emit("source.request.slow", **context, elapsed_ms=elapsed_ms)
         return reply
 
     def plan(self, region, locale, known=None):

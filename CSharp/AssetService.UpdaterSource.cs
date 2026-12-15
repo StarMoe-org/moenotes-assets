@@ -4,6 +4,12 @@ namespace MoenotesAssets;
 
 public sealed partial class AssetService
 {
+    private static string LogField(string? value)
+    {
+        if (value is null) return "-";
+        return new string(value.Take(192).Select(c => char.IsAsciiLetterOrDigit(c) || c is '/' or '_' or '-' or '.' ? c : '_').ToArray());
+    }
+
     private sealed class UpdaterSession
     {
         public long Downloads, DownloadBytes, Extractions;
@@ -166,6 +172,8 @@ public sealed partial class AssetService
             catch (Exception error) when (error is not OperationCanceledException)
             {
                 // Persist only a category. A transport exception can contain a private URL.
+                var key = request.Key ?? (request.Keys is { Length: 1 } ? request.Keys[0] : null);
+                Console.Error.WriteLine($"[asset-source] request.failed action={LogField(request.Action)} scope={LogField(request.Scope)} region={LogField(request.Region)} locale={LogField(request.Locale)} converter={LogField(request.Converter)} key={LogField(key)} key_count={request.Keys?.Length ?? 0} error_type={error.GetType().Name}");
                 result = new { error = error.GetType().Name };
             }
             await output.WriteLineAsync(Json.Write(result));

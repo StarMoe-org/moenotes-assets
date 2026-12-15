@@ -1,11 +1,13 @@
 import gzip
 import io
 import json
+import time
 import zlib
 
 from nnnotes import deckdata
 
 from .bgm import CueSheets, validate_bgm
+from .diagnostics import emit
 from .master import MasterError
 from .music import bindings, check_document, decode_facts
 from .pipeline import SOURCES, Pipeline, check_file, check_inputs, publish_results
@@ -180,6 +182,7 @@ class ScoreUpdater(Pipeline):
         prior = previous.get("entries", {})
         retry_base = any(f["stage"] == "extract" for f in previous.get("failures", {}).values())
         known = previous.get("source", {}).get("probe") if not retry_base else None
+        emit("plan.start", pipeline="scores", language=language, region=region, locale=locale, stage="scores")
         plan = source.plan_scores(region, locale, known)
         entries, failures = {}, {}
         if plan.get("unchanged"):
@@ -188,6 +191,8 @@ class ScoreUpdater(Pipeline):
             origin = previous["source"].copy()
             entries = prior
             self.metrics["score_hits"] += len(entries)
+            emit("plan.unchanged", pipeline="scores", language=language, region=region, locale=locale,
+                 stage="scores", total=len(entries))
         else:
             origin = plan["source"].copy()
             if (origin["region"], origin["locale"]) != (region, locale):
@@ -196,7 +201,10 @@ class ScoreUpdater(Pipeline):
             keys = [i["key"] for i in plan["items"]]
             if not keys or len(keys) != len(set(keys)) or not all(k.startswith(PREFIX) for k in keys):
                 raise IntegrityError("Invalid score inventory")
-            for item in plan["items"]:
+            total = len(plan["items"])
+            emit("plan.ready", pipeline="scores", language=language, region=region, locale=locale,
+                 stage="scores", total=total)
+            for index, item in enumerate(plan["items"], 1):
                 key = item["key"]
                 try:
                     if item.get("error"):
@@ -204,9 +212,18 @@ class ScoreUpdater(Pipeline):
                     entries[key] = {"asset": self.extract(source, item)}
                 except SourceError as error:
                     failures[key] = dict(stage="extract", error=str(error))
+                    emit("item.failed", pipeline="scores", language=language, region=region, locale=locale,
+                         stage="score.extract", key=key, error_type=type(error).__name__)
                     if key in prior:
                         old = prior[key]
                         entries[key] = dict(asset=old["asset"], retained_from=old.get("retained_from", previous["source"]))
+                except Exception as error:
+                    emit("item.failed", pipeline="scores", language=language, region=region, locale=locale,
+                         stage="score.extract", key=key, error_type=type(error).__name__)
+                    raise
+                if index % 25 == 0 or index == total:
+                    emit("progress", pipeline="scores", language=language, region=region, locale=locale,
+                         stage="score.extract", current=index, total=total, failures=len(failures))
         self.planned.add(origin["metadata_region"])
         origin.update(master_version=plan.get("master_version"), client_version=plan.get("client_version"))
         return self.derive(language, previous, origin, entries, failures, source=source)
@@ -228,14 +245,24 @@ class ScoreUpdater(Pipeline):
 
     def runtime(self, scope, facts):
         records = []
-        for sid in sorted(facts):
+        total = len(facts)
+        for index, sid in enumerate(sorted(facts), 1):
             asset = facts[sid]["asset"]
             key = asset["key"]
             identity = sid, key, asset["sha256"]
             if identity not in self.records:
                 raw = self.pub.load(original(scope["entries"][key]["asset"]))
-                self.records[identity] = deckdata.chart_record(sid, key, raw)
+                try:
+                    self.records[identity] = deckdata.chart_record(sid, key, raw)
+                except Exception as error:
+                    emit("item.failed", pipeline="scores", region=scope["source"]["region"],
+                         locale=scope["source"]["locale"], stage="deck.chart_record", key=key,
+                         error_type=type(error).__name__)
+                    raise
             records.append(self.records[identity])
+            if index % 25 == 0 or index == total:
+                emit("progress", pipeline="scores", region=scope["source"]["region"],
+                     locale=scope["source"]["locale"], stage="deck.chart_record", current=index, total=total)
         return records
 
     def measure(self, task, scope, snapshot, facts):
@@ -245,18 +272,37 @@ class ScoreUpdater(Pipeline):
         identity = digest(encode(dict(recipe=recipe, master=task["master"], charts=task["charts"])))
         cached = self.cached("deck", identity, self.measurements)
         if cached:
+            emit("stage.cache-hit", pipeline="scores", region=scope["source"]["region"],
+                 locale=scope["source"]["locale"], stage="deck")
             data = self.pub.load(cached["file"])
             return json.loads(data, parse_float=deckdata._Num), None
+        started = time.monotonic()
+        emit("stage.start", pipeline="scores", region=scope["source"]["region"],
+             locale=scope["source"]["locale"], stage="deck")
         self.metrics["deck_runs"] += 1
-        records = self.runtime(scope, facts)
-        return self.encoder.measure(scope["source"], snapshot, records), identity
+        try:
+            records = self.runtime(scope, facts)
+            result = self.encoder.measure(scope["source"], snapshot, records)
+        except Exception as error:
+            emit("stage.failed", pipeline="scores", region=scope["source"]["region"],
+                 locale=scope["source"]["locale"], stage="deck", error_type=type(error).__name__,
+                 elapsed_ms=int((time.monotonic() - started) * 1000))
+            raise
+        emit("stage.done", pipeline="scores", region=scope["source"]["region"],
+             locale=scope["source"]["locale"], stage="deck", count=len(records),
+             elapsed_ms=int((time.monotonic() - started) * 1000))
+        return result, identity
 
     def document(self, scope, snapshot):
         task = document_task(scope)
         identity = digest(encode(task))
         cached = self.cached("document", identity, self.documents)
         if cached:
+            emit("stage.cache-hit", pipeline="scores", region=scope["source"]["region"],
+                 locale=scope["source"]["locale"], stage="document")
             return cached
+        emit("stage.start", pipeline="scores", region=scope["source"]["region"],
+             locale=scope["source"]["locale"], stage="document")
         facts = {}
         for sid, record in scope["facts"].items():
             key = record["identity"]
@@ -267,65 +313,120 @@ class ScoreUpdater(Pipeline):
         if self.encoder.deck:
             stats, pending = self.measure(task, scope, snapshot, facts)
         lengths = scope.get("bgm", {}).get("lengths")
+        started = time.monotonic()
+        emit("stage.start", pipeline="scores", region=scope["source"]["region"],
+             locale=scope["source"]["locale"], stage="music.document")
         data = self.encoder.build(scope["source"], snapshot, facts, stats, lengths)
         check_document(data, scope["source"], snapshot, facts, self.encoder.deck, lengths)
+        emit("stage.done", pipeline="scores", region=scope["source"]["region"],
+             locale=scope["source"]["locale"], stage="music.document", count=len(facts),
+             elapsed_ms=int((time.monotonic() - started) * 1000))
         if pending:
             ref = self.pub.blob(deckdata.encode(stats), JSON)
             self.measurements[pending] = self.pub.checkpoint("deck", pending, dict(identity=pending, file=ref))
         if self.encoder.replay:
+            started = time.monotonic()
+            emit("stage.start", pipeline="scores", region=scope["source"]["region"],
+                 locale=scope["source"]["locale"], stage="replay.bundle")
             records = self.runtime(scope, facts)
-            data, files = self.encoder.replay.build(self.pub, data, snapshot, records)
+            try:
+                data, files = self.encoder.replay.build(self.pub, data, snapshot, records)
+            except Exception as error:
+                emit("stage.failed", pipeline="scores", region=scope["source"]["region"],
+                     locale=scope["source"]["locale"], stage="replay.bundle", error_type=type(error).__name__,
+                     elapsed_ms=int((time.monotonic() - started) * 1000))
+                raise
+            emit("stage.done", pipeline="scores", region=scope["source"]["region"],
+                 locale=scope["source"]["locale"], stage="replay.bundle", count=len(files),
+                 elapsed_ms=int((time.monotonic() - started) * 1000))
         self.metrics["documents"] += 1
         record = dict(task, identity=identity, file=self.pub.blob(data, JSON))
         if self.encoder.replay:
             record["replay_files"] = files
         self.documents[identity] = self.pub.checkpoint("document", identity, record)
+        emit("stage.done", pipeline="scores", region=scope["source"]["region"],
+             locale=scope["source"]["locale"], stage="document")
         return record
 
     def derive(self, language, previous, origin, entries, failures, *, source=None, offline=False):
         scope = dict(source=origin, entries=entries, facts={}, failures=failures, recipe=self.encoder.document_recipe)
         try:
+            emit("stage.start", pipeline="scores", language=language, region=origin["region"],
+                 locale=origin["locale"], stage="master.verify")
             scope["master"] = self.master.describe(origin)
+            emit("stage.done", pipeline="scores", language=language, region=origin["region"],
+                 locale=origin["locale"], stage="master.verify")
             if offline and "document" in previous:
                 old = previous["master"]
                 current = scope["master"]
                 if old != dict(current, files=old["files"]) or not old["files"].items() <= current["files"].items():
                     raise MasterError("Offline mirror differs from the published music snapshot")
             if self.cues:
+                emit("stage.start", pipeline="scores", language=language, region=origin["region"],
+                     locale=origin["locale"], stage="bgm")
                 try:
                     scope["bgm"] = self.cues.prepare(source, origin, previous, scope["master"])
                 except SourceError as error:
+                    emit("stage.failed", pipeline="scores", language=language, region=origin["region"],
+                         locale=origin["locale"], stage="bgm", error_type=type(error).__name__)
                     raise IntegrityError("BGM source failed before publication") from error
+                except Exception as error:
+                    emit("stage.failed", pipeline="scores", language=language, region=origin["region"],
+                         locale=origin["locale"], stage="bgm", error_type=type(error).__name__)
+                    raise
+                emit("stage.done", pipeline="scores", language=language, region=origin["region"],
+                     locale=origin["locale"], stage="bgm", count=len(scope["bgm"]["sheets"]))
             if (not failures and not previous.get("failures") and "document" in previous
                     and all(scope.get(k) == previous.get(k) for k in ("source", "master", "recipe", "entries", "bgm"))):
                 self.metrics["facts_hits"] += len(previous["facts"])
                 self.metrics["document_hits"] += 1
                 return previous
+            emit("stage.start", pipeline="scores", language=language, region=origin["region"],
+                 locale=origin["locale"], stage="master.load")
             snapshot = self.master.load(origin)
             rows = bindings(snapshot.tables)
+            emit("stage.done", pipeline="scores", language=language, region=origin["region"],
+                 locale=origin["locale"], stage="master.load", count=len(rows))
         except (MasterError, KeyError, ValueError, TypeError) as error:
+            emit("stage.failed", pipeline="scores", language=language, region=origin["region"],
+                 locale=origin["locale"], stage="master", error_type=type(error).__name__)
             if offline or self.encoder.deck or self.cues:
                 raise
             failures["$master"] = dict(stage="master", error=type(error).__name__)
         else:
-            for sid, row in rows.items():
+            total = len(rows)
+            emit("stage.start", pipeline="scores", language=language, region=origin["region"], locale=origin["locale"],
+                 stage="facts", total=total)
+            for index, (sid, row) in enumerate(rows.items(), 1):
+                key = f"score:{sid}"
                 try:
                     key = deckdata.chart_key(row["_musicScoreTextFileName"])
                     if key not in entries or "retained_from" in entries[key]:
                         failures.setdefault(key, dict(stage="facts", error="MissingScore"))
-                        continue
-                    if score_file(key, entries[key]["asset"]["files"])["media_type"] != JSON:
+                    elif score_file(key, entries[key]["asset"]["files"])["media_type"] != JSON:
                         failures[key] = dict(stage="facts", error="UnsupportedScoreFormat")
-                        continue
-                    scope["facts"][str(sid)] = self.fact(row, key, entries[key]["asset"])
+                    else:
+                        scope["facts"][str(sid)] = self.fact(row, key, entries[key]["asset"])
                 except CONVERSION_ERRORS as error:
-                    failures[f"score:{sid}"] = dict(stage="facts", error=type(error).__name__)
+                    failures[key] = dict(stage="facts", error=type(error).__name__)
+                    emit("item.failed", pipeline="scores", language=language, region=origin["region"],
+                         locale=origin["locale"], stage="facts", key=key, error_type=type(error).__name__)
+                if index % 25 == 0 or index == total:
+                    emit("progress", pipeline="scores", language=language, region=origin["region"],
+                         locale=origin["locale"], stage="facts", current=index, total=total,
+                         failures=len(failures))
             if len(scope["facts"]) == len(rows):
                 try:
+                    emit("stage.start", pipeline="scores", language=language, region=origin["region"],
+                         locale=origin["locale"], stage="document")
                     scope["document"] = self.document(scope, snapshot)
+                    emit("stage.done", pipeline="scores", language=language, region=origin["region"],
+                         locale=origin["locale"], stage="document")
                 except CONVERSION_ERRORS as error:
+                    stage = "Deck" if self.encoder.deck else "Replay" if self.encoder.replay else "Music"
+                    emit("stage.failed", pipeline="scores", language=language, region=origin["region"],
+                         locale=origin["locale"], stage=stage.lower(), error_type=type(error).__name__)
                     if self.encoder.deck or self.cues:
-                        stage = "Deck" if self.encoder.deck else "BGM"
                         raise IntegrityError(f"{stage} conversion failed before publication") from error
                     failures["$document"] = dict(stage="document", error=type(error).__name__)
         if "document" not in scope:

@@ -1,5 +1,7 @@
+import time
 from collections import Counter
 
+from .diagnostics import emit
 from .publication import IntegrityError, Publication, checked_hash, digest, encode, music_input_id
 from .source import SourceError
 
@@ -48,10 +50,22 @@ class Pipeline:
     def prepare(self, source, languages):
         result = self.pub.languages.copy()
         for language in dict.fromkeys(languages):
+            region, locale = SOURCES[language]
+            started = time.monotonic()
+            emit("language.start", pipeline=self.pub.collection, language=language, region=region, locale=locale)
             try:
                 result[language] = self.language(source, language, result.get(language, {}))
             except SourceError as error:
+                emit("language.failed", pipeline=self.pub.collection, language=language, region=region, locale=locale,
+                     stage="source", error_type=type(error).__name__, elapsed_ms=int((time.monotonic() - started) * 1000))
                 self.failures.append(dict(language=language, stage="catalog", error=str(error)))
+            except Exception as error:
+                emit("language.failed", pipeline=self.pub.collection, language=language, region=region, locale=locale,
+                     stage="prepare", error_type=type(error).__name__, elapsed_ms=int((time.monotonic() - started) * 1000))
+                raise
+            else:
+                emit("language.done", pipeline=self.pub.collection, language=language, region=region, locale=locale,
+                     elapsed_ms=int((time.monotonic() - started) * 1000), failures=len(result[language].get("failures", {})))
         return result
 
     def verify_source(self):
@@ -68,23 +82,73 @@ class Pipeline:
 
 def publish_results(results):
     # Stage every immutable index before changing any of the independent pointers.
-    staged = [(p, p.pub.stage(result, verify=p.verify)) for p, result in results]
+    staged = []
+    for pipeline, result in results:
+        started = time.monotonic()
+        emit("publication.stage.start", pipeline=pipeline.pub.collection)
+        try:
+            revision = pipeline.pub.stage(result, verify=pipeline.verify)
+        except Exception as error:
+            emit("publication.stage.failed", pipeline=pipeline.pub.collection, stage="validate",
+                 error_type=type(error).__name__, elapsed_ms=int((time.monotonic() - started) * 1000))
+            raise
+        staged.append((pipeline, revision))
+        emit("publication.stage.done", pipeline=pipeline.pub.collection, revision=revision,
+             elapsed_ms=int((time.monotonic() - started) * 1000))
     for pipeline, _ in staged:
-        pipeline.verify_source()
-    return {p.pub.collection: p.activate(revision) for p, revision in staged}
+        emit("publication.source-verify.start", pipeline=pipeline.pub.collection)
+        try:
+            pipeline.verify_source()
+        except Exception as error:
+            emit("publication.source-verify.failed", pipeline=pipeline.pub.collection,
+                 error_type=type(error).__name__)
+            raise
+        emit("publication.source-verify.done", pipeline=pipeline.pub.collection)
+    reports = {}
+    for pipeline, revision in staged:
+        try:
+            report = pipeline.activate(revision)
+        except Exception as error:
+            emit("publication.activate.failed", pipeline=pipeline.pub.collection, error_type=type(error).__name__)
+            raise
+        reports[pipeline.pub.collection] = report
+        emit("publication.activate.done", pipeline=pipeline.pub.collection,
+             status="published" if report["published"] else "unchanged", revision=revision)
+    return reports
 
 
 def run_pipelines(source, languages, pipelines):
-    results = [(p, p.prepare(source, languages)) for p in pipelines]
-    summary = source.finish()
+    results = []
+    for pipeline in pipelines:
+        started = time.monotonic()
+        emit("pipeline.start", pipeline=pipeline.pub.collection)
+        try:
+            result = pipeline.prepare(source, languages)
+        except Exception as error:
+            emit("pipeline.failed", pipeline=pipeline.pub.collection, stage="prepare",
+                 error_type=type(error).__name__, elapsed_ms=int((time.monotonic() - started) * 1000))
+            raise
+        results.append((pipeline, result))
+        emit("pipeline.prepared", pipeline=pipeline.pub.collection,
+             elapsed_ms=int((time.monotonic() - started) * 1000))
+    started = time.monotonic()
+    emit("source.finish.start")
+    try:
+        summary = source.finish()
+    except Exception as error:
+        emit("source.finish.failed", error_type=type(error).__name__,
+             elapsed_ms=int((time.monotonic() - started) * 1000))
+        raise
     stable = set(summary.pop("stable"))
-    if any(not p.planned.issubset(stable) for p in pipelines):
+    emit("source.finish.done", count=len(stable), elapsed_ms=int((time.monotonic() - started) * 1000))
+    if any(not pipeline.planned.issubset(stable) for pipeline in pipelines):
+        emit("source.changed-during-build", stage="verify", status="retry")
         raise ConflictDuringBuild("Source changed during conversion; run again")
     reports = publish_results(results)
     if len(reports) == 1:
         return {**summary, **next(iter(reports.values()))}
-    return dict(summary, collections=reports, failures=[dict(collection=name, **f)
-                for name, report in reports.items() for f in report["failures"]])
+    return dict(summary, collections=reports, failures=[dict(collection=name, **failure)
+                for name, report in reports.items() for failure in report["failures"]])
 
 
 class Updater(Pipeline):
@@ -181,7 +245,8 @@ class Updater(Pipeline):
         if previous.get("decoder") != self.encoder.decoder:
             known = None
         plan = self.plan(source, region, locale, known)
-        if plan is None:
+        unchanged = plan is None
+        if unchanged:
             plan = {"source": previous["source"], "items": [
                 {"key": key, "identity": row["asset"]["identity"]} for key, row in prior.items()
             ]}
@@ -195,9 +260,15 @@ class Updater(Pipeline):
                 asset, png = self.extract(source, item)
             except SourceError as error:
                 failures[key] = {"stage": "extract", "error": str(error)}
+                emit("item.failed", pipeline="jackets", language=language, region=region, locale=locale,
+                     stage="extract", key=key, error_type=type(error).__name__)
                 if old and (not old["fallback"] or self.allow_tw_ja):
                     entries[key] = old
                 return
+            except Exception as error:
+                emit("item.failed", pipeline="jackets", language=language, region=region, locale=locale,
+                     stage="extract", key=key, error_type=type(error).__name__)
+                raise
             entry = dict(source=origin, fallback=fallback, asset=asset)
             if key.count("/") != 2:
                 entries[key] = entry
@@ -209,6 +280,8 @@ class Updater(Pipeline):
             except SourceError as error:
                 stage = "music_decode" if "music_decode_error" in asset else "music"
                 failures[key] = {"stage": stage, "error": str(error)}
+                emit("item.failed", pipeline="jackets", language=language, region=region, locale=locale,
+                     stage=stage, key=key, error_type=type(error).__name__)
                 # A retained thumbnail belongs to its original snapshot, not the new PNG.
                 if old:
                     held = old.get("previous_music")
@@ -216,10 +289,20 @@ class Updater(Pipeline):
                         held = {field: old[field] for field in ("source", "fallback", "music")}
                     if held and (not held["fallback"] or self.allow_tw_ja):
                         entry["previous_music"] = held
+            except Exception as error:
+                emit("item.failed", pipeline="jackets", language=language, region=region, locale=locale,
+                     stage="music", key=key, error_type=type(error).__name__)
+                raise
             entries[key] = entry
 
-        for item in plan["items"]:
+        total = len(plan["items"])
+        emit("plan.ready", pipeline="jackets", language=language, region=region, locale=locale,
+             stage="items", total=total, unchanged=unchanged)
+        for index, item in enumerate(plan["items"], 1):
             produce(item, plan["source"])
+            if index % 250 == 0 or index == total:
+                emit("progress", pipeline="jackets", language=language, region=region, locale=locale,
+                     stage="items", current=index, total=total, failures=len(failures))
         # Only a failed native key may receive a candidate. Never import the whole TW catalog as JP.
         if language == "ja-jp" and self.allow_tw_ja:
             missing = {k for k in failures if k not in entries or entries[k]["fallback"]}

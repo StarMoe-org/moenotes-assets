@@ -1,6 +1,8 @@
+import io
 import os
 import tempfile
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
 from unittest.mock import patch
 
@@ -50,6 +52,17 @@ class AssetTests(unittest.TestCase):
 
     def run_media(self, rows=ROWS, verify=False):
         return AssetUpdater(self.store, selection(rows), verify=verify).run(self.source, ["zh-tw", "zh-cn"])
+
+    def test_pipeline_logs_language_and_asset_progress(self):
+        diagnostics = io.StringIO()
+        with patch.dict("os.environ", {"MOENOTES_UPDATER_DEBUG": "1"}), redirect_stderr(diagnostics):
+            self.run_media()
+        output = diagnostics.getvalue()
+        self.assertIn("pipeline.start pipeline=assets", output)
+        self.assertIn("language.start pipeline=assets language=zh-tw region=tw locale=zh-Hant", output)
+        self.assertIn("progress pipeline=assets region=tw locale=zh-Hant stage=extract converter=audio current=1 total=1", output)
+        self.assertIn("pipeline.prepared pipeline=assets", output)
+        self.assertIn("publication.activate.done pipeline=assets", output)
 
     def test_partial_change_and_removed_key(self):
         first = self.run_media()

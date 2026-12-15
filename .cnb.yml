@@ -76,6 +76,7 @@ main:
                 MASTER="$CACHE/masterdata-$CNB_BUILD_ID"
                 mkdir -p "$STORE"
                 "$PYTHON" -B -m deploy.prepare_masterdata --root "$MASTER"
+                export MOENOTES_UPDATER_DEBUG=1
                 attempt=1
                 while :; do
                   if "$PYTHON" -B -m updater --scope all --replay --verify \

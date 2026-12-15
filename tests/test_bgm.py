@@ -1,6 +1,8 @@
+import io
 import json
 import os
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
 from unittest.mock import patch
 
@@ -131,8 +133,13 @@ class BgmTests(unittest.TestCase):
             with patch.object(self.source, "plan_bgm", return_value=plan), self.assertRaises(IntegrityError):
                 self.build()
             self.assertEqual(self.source.work, [])
-        with patch.object(self.source, "extract", side_effect=SourceError("failed")), self.assertRaises(IntegrityError):
-            self.build()
+        diagnostics = io.StringIO()
+        with patch.dict("os.environ", {"MOENOTES_UPDATER_DEBUG": "1"}), redirect_stderr(diagnostics):
+            with patch.object(self.source, "extract", side_effect=SourceError("failed")), self.assertRaises(IntegrityError):
+                self.build()
+        self.assertIn("stage=bgm.extract", diagnostics.getvalue())
+        self.assertIn("key=Cri/Sound/sheet", diagnostics.getvalue())
+        self.assertIn("error_type=SourceError", diagnostics.getvalue())
         self.assertEqual(self.store.read(ScorePublication.current), old)
 
 

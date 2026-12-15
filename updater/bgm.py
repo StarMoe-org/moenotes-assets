@@ -1,5 +1,8 @@
+import time
+
 from nnnotes import musicdata
 
+from .diagnostics import emit
 from .pipeline import check_file, check_inputs
 from .publication import IntegrityError, checked_hash
 
@@ -82,6 +85,8 @@ class CueSheets:
         return record
 
     def prepare(self, source, origin, previous, snapshot):
+        region, locale = origin["region"], origin["locale"]
+        emit("stage.start", pipeline="scores", region=region, locale=locale, stage="bgm.plan")
         prior = previous.get("bgm")
         if prior and previous["source"] == origin and previous.get("master") == snapshot:
             keys = sorted(PREFIX + name for name in prior["sheets"])
@@ -89,18 +94,26 @@ class CueSheets:
         else:
             known = None
             keys = sorted({PREFIX + name for name, _ in music_sounds(self.pipeline.master.load(origin).tables).values()})
+        emit("stage.plan", pipeline="scores", region=region, locale=locale, stage="bgm.plan", total=len(keys))
         if source is None:
             if not prior:
                 raise IntegrityError("Offline BGM requires a published cue sheet snapshot")
             sheets, probe = prior["sheets"], prior["probe"]
+            emit("stage.cache-hit", pipeline="scores", region=region, locale=locale, stage="bgm.plan", total=len(keys))
         else:
-            plan = source.plan_bgm(origin["region"], origin["locale"], keys, known)
+            try:
+                plan = source.plan_bgm(region, locale, keys, known)
+            except SourceError as error:
+                emit("stage.failed", pipeline="scores", region=region, locale=locale, stage="bgm.plan",
+                     error_type=type(error).__name__)
+                raise
             if (plan.get("master_version"), plan.get("client_version")) != (origin["master_version"], origin["client_version"]):
                 raise IntegrityError("BGM version differs from score plan")
             if plan.get("unchanged"):
                 if not known or plan["metadata_region"] != origin["metadata_region"]:
                     raise IntegrityError("Missing or mismatched prior BGM plan")
                 sheets, probe = prior["sheets"], known
+                emit("stage.cache-hit", pipeline="scores", region=region, locale=locale, stage="bgm.plan", total=len(keys))
             else:
                 actual = plan["source"]
                 for field in ("region", "locale", "metadata_region", "resource_version", "resource_hash", "catalog_sha256", "snapshot"):
@@ -109,21 +122,46 @@ class CueSheets:
                 if sorted(item["key"] for item in plan["items"]) != keys:
                     raise IntegrityError("BGM inventory differs from requested sheets")
                 sheets = {}
-                for item in plan["items"]:
+                total = len(plan["items"])
+                emit("plan.ready", pipeline="scores", region=region, locale=locale, stage="bgm.extract", total=total)
+                for index, item in enumerate(plan["items"], 1):
                     sheet = item["key"][len(PREFIX):]
-                    sheets[sheet] = self.extract(source, item, sheet)
+                    try:
+                        sheets[sheet] = self.extract(source, item, sheet)
+                    except Exception as error:
+                        emit("item.failed", pipeline="scores", region=region, locale=locale,
+                             stage="bgm.extract", key=item["key"], error_type=type(error).__name__)
+                        raise
+                    if index % 10 == 0 or index == total:
+                        emit("progress", pipeline="scores", region=region, locale=locale,
+                             stage="bgm.extract", current=index, total=total)
                 probe = actual.get("probe")
+        emit("stage.done", pipeline="scores", region=region, locale=locale, stage="bgm.plan", count=len(sheets))
         if (prior and prior["sheets"] == sheets and previous.get("master") == snapshot
                 and previous["recipe"]["facts"]["nnnotes"] == self.pipeline.encoder.recipe["nnnotes"]):
             return dict(prior, probe=probe)
         lengths = {}
-        for sheet, cue in set(music_sounds(self.pipeline.master.load(origin).tables).values()):
+        cues = sorted(set(music_sounds(self.pipeline.master.load(origin).tables).values()))
+        total = len(cues)
+        started = time.monotonic()
+        emit("stage.start", pipeline="scores", region=region, locale=locale, stage="bgm.lengths", total=total)
+        for index, (sheet, cue) in enumerate(cues, 1):
             ref = sheets[sheet]["file"]
             key = ref["sha256"], cue
-            if key not in self.lengths:
-                length = musicdata.cue_length(self.pipeline.pub.load(ref), cue, sheet)
-                check_length(length)
-                self.lengths[key] = length
-                self.pipeline.metrics["bgm_reads"] += 1
-            lengths.setdefault(sheet, {})[cue] = self.lengths[key]
+            try:
+                if key not in self.lengths:
+                    length = musicdata.cue_length(self.pipeline.pub.load(ref), cue, sheet)
+                    check_length(length)
+                    self.lengths[key] = length
+                    self.pipeline.metrics["bgm_reads"] += 1
+                lengths.setdefault(sheet, {})[cue] = self.lengths[key]
+            except Exception as error:
+                emit("item.failed", pipeline="scores", region=region, locale=locale,
+                     stage="bgm.lengths", key=PREFIX + sheet, error_type=type(error).__name__)
+                raise
+            if index % 25 == 0 or index == total:
+                emit("progress", pipeline="scores", region=region, locale=locale, stage="bgm.lengths",
+                     current=index, total=total)
+        emit("stage.done", pipeline="scores", region=region, locale=locale, stage="bgm.lengths",
+             count=len(lengths), elapsed_ms=int((time.monotonic() - started) * 1000))
         return dict(probe=probe, sheets=sheets, lengths=lengths)

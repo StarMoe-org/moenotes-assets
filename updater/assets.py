@@ -1,6 +1,7 @@
 from collections import defaultdict
 from pathlib import PurePosixPath
 
+from .diagnostics import emit
 from .pipeline import SOURCES, Pipeline, check_file, check_inputs
 from .publication import IntegrityError, Snapshot, checked_hash
 from .source import SourceError
@@ -101,6 +102,8 @@ class AssetUpdater(Pipeline):
         for group in self.groups:
             old = prior.get((group["converter"], group["prefix"]))
             known = old["probe"] if old and old["keys"] == group["keys"] else None
+            emit("plan.start", pipeline="assets", language=None, region=region, locale=locale,
+                 stage="assets", converter=group["converter"], prefix=group["prefix"], total=len(group["keys"]))
             try:
                 plan = source.plan_assets(region, locale, **group, known=known)
                 if plan.get("unchanged"):
@@ -109,6 +112,8 @@ class AssetUpdater(Pipeline):
                     current, probe = previous["source"], known
                     entries.update({key: previous["entries"][key] for key in group["keys"]})
                     self.metrics["asset_hits"] += len(group["keys"])
+                    emit("plan.unchanged", pipeline="assets", region=region, locale=locale,
+                         converter=group["converter"], prefix=group["prefix"], total=len(group["keys"]))
                 else:
                     current = plan["source"].copy()
                     probe = current.pop("probe", None)
@@ -117,9 +122,28 @@ class AssetUpdater(Pipeline):
                         raise IntegrityError("Unexpected asset catalog")
                     if sorted(item["key"] for item in plan["items"]) != group["keys"]:
                         raise IntegrityError("Unexpected asset selection")
-                    for item in plan["items"]:
-                        entries[item["key"]] = self.extract(source, item, group["converter"])
+                    total = len(plan["items"])
+                    emit("plan.ready", pipeline="assets", region=region, locale=locale, stage="assets",
+                         converter=group["converter"], prefix=group["prefix"], total=total)
+                    for index, item in enumerate(plan["items"], 1):
+                        try:
+                            entries[item["key"]] = self.extract(source, item, group["converter"])
+                        except SourceError as error:
+                            emit("item.failed", pipeline="assets", region=region, locale=locale,
+                                 stage="extract", converter=group["converter"], key=item["key"],
+                                 error_type=type(error).__name__)
+                            raise IntegrityError("Asset extraction failed before publication") from error
+                        except Exception as error:
+                            emit("item.failed", pipeline="assets", region=region, locale=locale,
+                                 stage="extract", converter=group["converter"], key=item["key"],
+                                 error_type=type(error).__name__)
+                            raise
+                        if index % 100 == 0 or index == total:
+                            emit("progress", pipeline="assets", region=region, locale=locale, stage="extract",
+                                 converter=group["converter"], current=index, total=total)
             except SourceError as error:
+                emit("plan.failed", pipeline="assets", region=region, locale=locale, stage="assets",
+                     converter=group["converter"], prefix=group["prefix"], error_type=type(error).__name__)
                 raise IntegrityError("Asset selection failed before publication") from error
             if origin is not None and current != origin:
                 raise IntegrityError("Asset groups came from different catalogs")
