@@ -1,0 +1,181 @@
+import argparse
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from deploy import client, remote
+from deploy.protocol import (CURRENT_NAME, MANIFEST_NAME, ManifestError, build_manifest, digest, encode,
+                             read_current, validate_release, write_manifest)
+
+
+def make_site(root: Path, value: bytes) -> None:
+    (root / "versions" / "site-hash").mkdir(parents=True, exist_ok=True)
+    (root / "build.json").write_bytes(encode({"format": "moenotes.site/1", "siteRoot": "versions/site-hash"}))
+    (root / "versions" / "site-hash" / "index.json").write_bytes(value)
+    (root / ".storage.lock").touch()
+
+
+def args(root: Path, revision: str, *, keep: int = 3, max_files: int = 10, max_bytes: int = 1024) -> argparse.Namespace:
+    return argparse.Namespace(command="publish", revision=revision, root=root, keep=keep, max_files=max_files,
+                               max_bytes=max_bytes, upload_owner=None, upload_group=None, serve_group=None)
+
+
+class ManifestTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name) / "site"
+        self.root.mkdir()
+        (self.root / "z.json").write_bytes(b"z")
+        (self.root / "build.json").write_bytes(b'{"siteRoot":"versions/abc"}')
+        (self.root / "a").mkdir()
+        (self.root / "a" / "one.bin").write_bytes(b"one")
+
+    def test_manifest_is_deterministic_and_covers_site_files(self):
+        first = build_manifest(self.root)
+        write_manifest(self.root)
+        second = json.loads((self.root / MANIFEST_NAME).read_bytes())
+        self.assertEqual(first, second)
+        summary = validate_release(self.root, expected_revision=first["revision"], max_files=3, max_bytes=100)
+        self.assertEqual(summary["file_count"], 3)
+        self.assertEqual(summary["total_bytes"], len(b"z") + len(b'{"siteRoot":"versions/abc"}') + len(b"one"))
+        self.assertEqual(summary["manifest_sha256"], digest((self.root / MANIFEST_NAME).read_bytes()))
+        self.assertEqual([item["path"] for item in first["files"]], ["a/one.bin", "build.json", "z.json"])
+
+    def test_detects_mutation_missing_extra_oversize_and_wrong_revision(self):
+        manifest = write_manifest(self.root)
+        (self.root / "z.json").write_bytes(b"changed")
+        with self.assertRaises(ManifestError):
+            validate_release(self.root)
+        (self.root / "z.json").write_bytes(b"z")
+        (self.root / "extra").write_bytes(b"x")
+        with self.assertRaisesRegex(ManifestError, "Unexpected"):
+            validate_release(self.root)
+        (self.root / "extra").unlink()
+        with self.assertRaises(ManifestError):
+            validate_release(self.root, expected_revision="0" * 64)
+        with self.assertRaises(ManifestError):
+            validate_release(self.root, max_bytes=1)
+        self.assertEqual(manifest["revision"], json.loads((self.root / MANIFEST_NAME).read_bytes())["revision"])
+
+    def test_rejects_symlinks_and_invalid_paths(self):
+        outside = self.root.parent / "outside"
+        outside.write_bytes(b"private")
+        try:
+            (self.root / "link").symlink_to(outside)
+        except OSError as error:
+            self.skipTest(f"Symlinks unavailable: {error}")
+        with self.assertRaises(ManifestError):
+            build_manifest(self.root)
+        (self.root / "link").unlink()
+        for path in ("../escape", "a//b", "a\\b", "/root/file", "CON.txt"):
+            with self.subTest(path=path), self.assertRaises(ManifestError):
+                from deploy.protocol import _safe_path
+                _safe_path(path)
+
+
+class RemotePublicationTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.base = Path(self.temp.name)
+        self.source = self.base / "site"
+        self.source.mkdir()
+        make_site(self.source, b"first")
+        self.summary = client.prepare(argparse.Namespace(input=self.source, source="test", entrypoint="build.json",
+                                                        max_files=10, max_bytes=1024))
+        self.root = self.base / "remote"
+        self.publish_local_args = argparse.Namespace(input=self.source, source="test", entrypoint="build.json",
+                                                     max_files=10, max_bytes=1024, keep=3, remote_root=self.root)
+
+    def test_publish_is_atomic_idempotent_and_rolls_back_to_retained_revision(self):
+        first = client.publish_local(self.publish_local_args)["remote"]
+        pointer = read_current(self.root)
+        self.assertEqual(pointer["revision"], first["revision"])
+        version = self.root / pointer["version_path"]
+        self.assertEqual((version / "versions/site-hash/index.json").read_bytes(), b"first")
+        self.assertFalse((version / ".storage.lock").exists())
+        self.assertFalse((version / MANIFEST_NAME).is_symlink())
+        self.assertEqual(remote.status(argparse.Namespace(root=self.root, max_files=10, max_bytes=1024))["valid"], True)
+
+        again = client.publish_local(self.publish_local_args)["remote"]
+        self.assertFalse(again["published"])
+        self.assertEqual(again["generation"], 1)
+
+        make_site(self.source, b"second")
+        second = client.publish_local(self.publish_local_args)["remote"]
+        self.assertTrue(second["published"])
+        self.assertEqual(read_current(self.root)["generation"], 2)
+        rollback = remote.publish(args(self.root, first["revision"]))
+        self.assertTrue(rollback["published"])
+        self.assertEqual(read_current(self.root)["revision"], first["revision"])
+        self.assertEqual(read_current(self.root)["generation"], 3)
+
+    def test_corrupt_stage_does_not_change_live_pointer_and_can_retry(self):
+        client.publish_local(self.publish_local_args)
+        before = (self.root / CURRENT_NAME).read_bytes()
+        make_site(self.source, b"next")
+        summary = client.prepare(self.publish_local_args)
+        staging = self.root / "incoming" / summary["revision"]
+        staging.mkdir(parents=True)
+        client_path = self.source / "versions" / "site-hash" / "index.json"
+        (staging / "versions" / "site-hash").mkdir(parents=True)
+        (staging / "versions" / "site-hash" / "index.json").write_bytes(b"broken")
+        (staging / "build.json").write_bytes((self.source / "build.json").read_bytes())
+        (staging / MANIFEST_NAME).write_bytes((self.source / MANIFEST_NAME).read_bytes())
+        with self.assertRaises(ManifestError):
+            remote.publish(args(self.root, summary["revision"]))
+        self.assertEqual((self.root / CURRENT_NAME).read_bytes(), before)
+        (staging / "versions" / "site-hash" / "index.json").write_bytes(client_path.read_bytes())
+        result = remote.publish(args(self.root, summary["revision"]))
+        self.assertTrue(result["published"])
+        self.assertEqual(read_current(self.root)["revision"], summary["revision"])
+
+    def test_pointer_write_failure_keeps_previous_release_and_retry_is_safe(self):
+        client.publish_local(self.publish_local_args)
+        previous = read_current(self.root)
+        make_site(self.source, b"second")
+        summary = client.prepare(self.publish_local_args)
+        staging = self.root / "incoming" / summary["revision"]
+        staging.parent.mkdir(parents=True, exist_ok=True)
+        import shutil
+        shutil.copytree(self.source, staging, dirs_exist_ok=True)
+        with patch.object(remote, "_atomic_write", side_effect=OSError("disk error")), self.assertRaises(OSError):
+            remote.publish(args(self.root, summary["revision"]))
+        self.assertEqual(read_current(self.root), previous)
+        self.assertTrue((self.root / "versions" / summary["revision"]).is_dir())
+        result = remote.publish(args(self.root, summary["revision"]))
+        self.assertTrue(result["published"])
+
+    def test_publish_strips_local_store_lock_before_freezing_release(self):
+        client.publish_local(self.publish_local_args)
+        current = read_current(self.root)
+        self.assertFalse((self.root / current["version_path"] / ".storage.lock").exists())
+
+    def test_runner_upload_uses_resume_and_pinned_ssh(self):
+        ssh_calls = []
+        with patch.object(client.shutil, "which", return_value="/usr/bin/tool"), \
+             patch.object(client, "_run", side_effect=lambda command, quiet=False: ssh_calls.append((command, quiet)) or
+                          type("Result", (), {"stdout": json.dumps({"revision": self.summary["revision"], "published": True})})()):
+            result = client.publish(argparse.Namespace(
+                input=self.source, source="test", entrypoint="build.json", max_files=10, max_bytes=1024, keep=3,
+                remote_root="/mnt/storage/moenotes-assets", host="asset.example", user="deploy", port=22,
+                identity=Path("deploy.key"), known_hosts=Path("known_hosts"), ssh_option=[]
+            ))
+        rsync_command, remote_command = [item[0] for item in ssh_calls]
+        self.assertIn("--partial", rsync_command)
+        self.assertIn("--append", rsync_command)
+        self.assertIn("-c", rsync_command)
+        self.assertNotIn("--append-verify", rsync_command)
+        self.assertNotIn("--archive", rsync_command)
+        self.assertNotIn("--delay-updates", rsync_command)
+        self.assertNotIn("--delete", rsync_command)
+        self.assertIn("UserKnownHostsFile=known_hosts", rsync_command[rsync_command.index("-e") + 1])
+        self.assertEqual(remote_command[-1], f"publish {self.summary['revision']}")
+        self.assertEqual(result["remote"]["revision"], self.summary["revision"])
+
+
+if __name__ == "__main__":
+    unittest.main()

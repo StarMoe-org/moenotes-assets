@@ -1,0 +1,54 @@
+# Runner-only source configuration. Inject the JP broker token from the trusted CNB secret import.
+listen = "127.0.0.1:8091"
+data_dir = ".runner-data"
+region = "tw"
+cdn_root = "https://cdn.example.invalid"
+locale = "zh-Hant"
+bili_version = "main"
+downloads = 16
+workers = 6
+videos = 2
+ffmpeg_threads = 8
+queue_limit = 256
+max_keys = 200000
+temp_bytes = 34359738368
+input_bytes = 4294967296
+output_bytes = 8589934592
+expanded_bytes = 8589934592
+memory_threshold = 33554432
+worker_memory_bytes = 4294967296
+worker_timeout_secs = 3600
+download_timeout_secs = 300
+ffmpeg = "ffmpeg"
+ffprobe = "ffprobe"
+version_url = "https://metadata.bdon.moe/current_version.json"
+version_poll_secs = 0
+jp_version_broker_url = "https://metadata.bdon.moe/jp/version-lease"
+
+[[regions]]
+id = "tw"
+cdn_root = "https://cdn.example.invalid"
+locale = "zh-Hant"
+locales = ["zh-Hans", "zh-Hant", "en", "ko", "ja"]
+metadata_region = "hk-tw-mo"
+
+[[regions]]
+id = "en"
+cdn_root = "https://cdn.example.invalid"
+locale = "en"
+locales = ["zh-Hans", "zh-Hant", "en", "ko", "ja"]
+metadata_region = "en"
+
+[[regions]]
+id = "kr"
+cdn_root = "https://cdn.example.invalid"
+locale = "ko"
+locales = ["zh-Hans", "zh-Hant", "en", "ko", "ja"]
+metadata_region = "kr"
+
+[[regions]]
+id = "jp"
+cdn_root = "https://static.bang-dream-on.jp"
+locale = "ja"
+locales = ["ja"]
+metadata_region = "jp"

@@ -1,0 +1,115 @@
+main:
+  web_trigger_assets_release: &assets_release
+    - name: Build and publish static assets
+      runner:
+        tags: cnb:arch:amd64
+        cpus: 16
+      docker:
+        image: mcr.microsoft.com/dotnet/sdk:10.0-noble
+        volumes:
+          - moenotes-assets:/root/.cache/moenotes-assets:read-write
+      lock:
+        key: moenotes-assets-production-release
+        expires: 72000
+        wait: true
+        timeout: 7200
+      imports:
+        - https://cnb.cool/StarMoe-org/ci-secrets/-/blob/main/.env-moenotes-version
+      env:
+        MOENOTES_JP_VERSION_BROKER_URL: https://metadata.bdon.moe/jp/version-lease
+        MOENOTES_ASSET_DEPLOY_HOST: "109.110.170.39"
+        MOENOTES_ASSET_DEPLOY_ROOT: /mnt/storage/moenotes-assets
+        MOENOTES_ASSET_MAX_BYTES: "161061273600"
+      stages:
+        - name: Preflight and install build tools
+          jobs:
+            - name: preflight
+              timeout: 5m
+              script: |
+                set -eu
+                : "${MOENOTES_JP_VERSION_BROKER_TOKEN:?trusted JP broker token is required}"
+                : "${MOENOTES_ASSET_DEPLOY_KEY_B64:?restricted deploy private key is required}"
+                : "${MOENOTES_ASSET_DEPLOY_KNOWN_HOSTS:?pinned SSH known_hosts entry is required}"
+                test "${#MOENOTES_JP_VERSION_BROKER_TOKEN}" -ge 32
+                test "${#MOENOTES_ASSET_DEPLOY_KNOWN_HOSTS}" -gt 20
+                test -f config.runner.toml
+            - name: install-toolchain
+              timeout: 20m
+              script: |
+                set -eu
+                apt-get update
+                DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+                  ca-certificates curl ffmpeg openssh-client python3 python3-pip rsync
+                python3 -m pip install --break-system-packages --no-cache-dir uv
+                uv python install 3.13
+                CACHE=/root/.cache/moenotes-assets
+                VENV="$CACHE/venv"
+                mkdir -p "$CACHE"
+                if [ ! -x "$VENV/bin/python" ]; then uv venv --python 3.13 "$VENV"; fi
+                uv pip install --python "$VENV/bin/python" -r updater/requirements.txt
+                dotnet restore MoenotesAssets.slnx --locked-mode
+                dotnet build MoenotesAssets.slnx -c Release --no-restore -warnaserror
+        - name: Test and validate deployment protocol
+          jobs:
+            - name: test
+              timeout: 15m
+              script: |
+                set -eu
+                CACHE=/root/.cache/moenotes-assets
+                export MOENOTES_UPDATER_PYTHON="$CACHE/venv/bin/python"
+                python -B -m unittest discover -s tests -t . -v
+                dotnet test MoenotesAssets.slnx -c Release --no-build --logger 'console;verbosity=minimal'
+        - name: Build five-language release
+          jobs:
+            - name: build
+              timeout: 150m
+              script: |
+                set -eu
+                CACHE=/root/.cache/moenotes-assets
+                PYTHON="$CACHE/venv/bin/python"
+                STORE="$CACHE/store"
+                mkdir -p "$STORE"
+                "$PYTHON" -B -m updater --scope all --replay --verify \
+                  --config config.runner.toml --store "$STORE" \
+                  --master-root https://metadata.bdon.moe
+        - name: Verify root and export combined site
+          jobs:
+            - name: package
+              timeout: 10m
+              script: |
+                set -eu
+                CACHE=/root/.cache/moenotes-assets
+                PYTHON="$CACHE/venv/bin/python"
+                STORE="$CACHE/store"
+                COMBINED="$CACHE/combined"
+                "$PYTHON" -B -m updater.release --store "$STORE"
+                "$PYTHON" -B -m updater.site --store "$STORE" --output "$COMBINED"
+                "$PYTHON" -B -m deploy.client prepare --input "$COMBINED" \
+                  --source "cnb:$CNB_COMMIT" --max-files 100000 \
+                  --max-bytes "$MOENOTES_ASSET_MAX_BYTES"
+        - name: Resumable upload and atomic publication
+          jobs:
+            - name: publish
+              timeout: 35m
+              script: |
+                set -eu
+                CACHE=/root/.cache/moenotes-assets
+                KEY="$CACHE/deploy_ed25519"
+                KNOWN_HOSTS="$CACHE/known_hosts"
+                install -d -m 0700 "$CACHE/ssh"
+                printf '%s' "$MOENOTES_ASSET_DEPLOY_KEY_B64" | base64 -d > "$KEY"
+                printf '%s\n' "$MOENOTES_ASSET_DEPLOY_KNOWN_HOSTS" > "$KNOWN_HOSTS"
+                chmod 0600 "$KEY" "$KNOWN_HOSTS"
+                "$CACHE/venv/bin/python" -B -m deploy.client publish \
+                  --input "$CACHE/combined" \
+                  --source "cnb:$CNB_COMMIT" \
+                  --host "$MOENOTES_ASSET_DEPLOY_HOST" \
+                  --user moenotes-assets-deploy \
+                  --identity "$KEY" \
+                  --known-hosts "$KNOWN_HOSTS" \
+                  --remote-root "$MOENOTES_ASSET_DEPLOY_ROOT" \
+                  --keep 3 --max-files 100000 \
+                  --max-bytes "$MOENOTES_ASSET_MAX_BYTES"
+                rm -f "$KEY" "$KNOWN_HOSTS"
+
+  api_trigger_assets_release: *assets_release

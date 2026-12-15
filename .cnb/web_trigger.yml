@@ -1,0 +1,10 @@
+branch:
+  - reg: ^main$
+    buttons:
+      - name: Publish static assets
+        description: Build a verified five-language release and atomically publish it
+        event: web_trigger_assets_release
+        permissions:
+          roles:
+            - owner
+            - master

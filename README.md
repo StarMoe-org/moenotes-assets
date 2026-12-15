@@ -293,6 +293,16 @@ within the same region and download root. JP's version/hash bundle root is
 part of that check. Output reuse and blob deduplication verify cached SHA256 values;
 missing or damaged outputs fail explicitly and existing data is retained for repair.
 
+## Static release deployment
+
+The CNB `web_trigger_assets_release` and `api_trigger_assets_release` pipelines build the five-language `combined` site on a 16-core / 32-GiB runner, verify it locally, and then upload only static files to the asset host. The web trigger is the protected manual button; the API trigger is reserved for a separately provisioned CNB `repo-cnb-trigger:rw` token. Do not place that trigger token in the JP broker secret or in this repository. The build container runs the C# source and Python converters; the asset host never runs APK downloads, extraction, conversion, or player-site builds. The local updater store is checkpointed in the runner's read-write cache volume, and rsync uses checksum-verified partial transfers into a revision-specific staging directory.
+
+Before enabling the production button, provision the server once as root with `deploy/install-server.sh /path/to/deploy-ed25519.pub`. Put only the matching private key (base64 encoded) and the independently verified host-key line into the trusted CNB `ci-secrets/.env-moenotes-version` import as `MOENOTES_ASSET_DEPLOY_KEY_B64` and `MOENOTES_ASSET_DEPLOY_KNOWN_HOSTS`. Keep the existing broker token in that file too. The pipeline checks these values before installing tools or starting a build; it does not print them. Do not generate `known_hosts` with `ssh-keyscan` during a build.
+
+Install `deploy/moenotes-assets.nginx.conf` inside the existing HTTPS server block and reload Nginx after checking the configuration. Preserve the existing Cloudflare source-IP allowlist. Clients fetch `/moenotes-assets/current.json` without caching, then load files under its `version_path`; immutable version directories are retained for rollback. The publisher validates the manifest, file count, total bytes and every SHA-256 before atomically replacing `current.json`. A failed or interrupted upload leaves the active pointer untouched. Roll back by invoking the restricted `publish <revision>` SSH command for a retained revision.
+
+For a local protocol check, run `python -B -m unittest discover -s tests -p test_deploy.py -v` and `python -B -m deploy.client publish-local --input /path/to/combined --remote-root /tmp/moenotes-assets-test`. The source configuration [config.runner.toml](config.runner.toml) contains no credentials; its non-JP CDN roots are fail-closed placeholders and version data supplies the actual release origins.
+
 ## Version tracking
 
 Set `version_url` to the metadata service's `current_version.json` (for example
