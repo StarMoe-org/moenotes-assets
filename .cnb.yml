@@ -5,9 +5,22 @@ main:
         tags: cnb:arch:amd64
         cpus: 16
       docker:
-        image: mcr.microsoft.com/dotnet/sdk:10.0-noble
-        volumes:
-          - moenotes-assets:/workspace/.cnb-cache:read-write
+        build:
+          dockerfile: deploy/CNB.Dockerfile
+          by:
+            - deploy/CNB.Dockerfile
+            - global.json
+            - MoenotesAssets.slnx
+            - CSharp
+            - CSharp.Tests
+            - updater/requirements.txt
+          versionBy:
+            - deploy/CNB.Dockerfile
+            - global.json
+            - MoenotesAssets.slnx
+            - CSharp
+            - CSharp.Tests
+            - updater/requirements.txt
       lock:
         key: moenotes-assets-production-release
         expires: 72000
@@ -20,8 +33,9 @@ main:
         MOENOTES_ASSET_DEPLOY_HOST: "109.110.170.39"
         MOENOTES_ASSET_DEPLOY_ROOT: /mnt/storage/moenotes-assets
         MOENOTES_ASSET_MAX_BYTES: "161061273600"
+        MOENOTES_UPDATER_PYTHON: /opt/moenotes-assets/venv/bin/python
       stages:
-        - name: Preflight and install build tools
+        - name: Verify preinstalled toolchain
           jobs:
             - name: preflight
               timeout: 5m
@@ -33,23 +47,11 @@ main:
                 test "${#MOENOTES_JP_VERSION_BROKER_TOKEN}" -ge 32
                 test "${#MOENOTES_ASSET_DEPLOY_KNOWN_HOSTS}" -gt 20
                 test -f config.runner.toml
-            - name: install-toolchain
-              timeout: 20m
-              script: |
-                set -eu
-                apt-get update
-                DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-                  ca-certificates curl ffmpeg openssh-client python3 python3-pip rsync
-                python3 -m pip install --break-system-packages --no-cache-dir uv
-                CACHE="$PWD/.cnb-cache/moenotes-assets"
-                export UV_CACHE_DIR="$PWD/.cnb-cache/uv-cache"
-                export UV_PYTHON_INSTALL_DIR="$PWD/.cnb-cache/python"
-                mkdir -p "$CACHE" "$UV_CACHE_DIR" "$UV_PYTHON_INSTALL_DIR"
-                chmod -R u+rwX "$PWD/.cnb-cache"
-                uv python install 3.13
-                VENV="$CACHE/venv"
-                if [ ! -x "$VENV/bin/python" ]; then uv venv --python 3.13 "$VENV"; fi
-                uv pip install --python "$VENV/bin/python" -r updater/requirements.txt 'moto[s3]==5.2.7'
+                command -v ffmpeg >/dev/null
+                command -v rsync >/dev/null
+                command -v ssh >/dev/null
+                "$MOENOTES_UPDATER_PYTHON" --version
+                mkdir -p "$PWD/.cnb-cache/moenotes-assets"
                 dotnet restore MoenotesAssets.slnx --locked-mode
                 dotnet build MoenotesAssets.slnx -c Release --no-restore -warnaserror
         - name: Test and validate deployment protocol
@@ -59,9 +61,8 @@ main:
               script: |
                 set -eu
                 CACHE="$PWD/.cnb-cache/moenotes-assets"
-                export MOENOTES_UPDATER_PYTHON="$CACHE/venv/bin/python"
                 unset MOENOTES_JP_VERSION_BROKER_URL MOENOTES_JP_VERSION_BROKER_TOKEN
-                "$CACHE/venv/bin/python" -B -m unittest discover -s tests -t . -v
+                "$MOENOTES_UPDATER_PYTHON" -B -m unittest discover -s tests -t . -v
                 dotnet test MoenotesAssets.slnx -c Release --no-build --logger 'console;verbosity=minimal'
         - name: Build five-language release
           jobs:
@@ -70,7 +71,7 @@ main:
               script: |
                 set -eu
                 CACHE="$PWD/.cnb-cache/moenotes-assets"
-                PYTHON="$CACHE/venv/bin/python"
+                PYTHON="$MOENOTES_UPDATER_PYTHON"
                 STORE="$CACHE/store"
                 mkdir -p "$STORE"
                 attempt=1
@@ -89,7 +90,7 @@ main:
               script: |
                 set -eu
                 CACHE="$PWD/.cnb-cache/moenotes-assets"
-                PYTHON="$CACHE/venv/bin/python"
+                PYTHON="$MOENOTES_UPDATER_PYTHON"
                 STORE="$CACHE/store"
                 COMBINED="$CACHE/combined"
                 "$PYTHON" -B -m updater.release --store "$STORE"
@@ -110,7 +111,7 @@ main:
                 printf '%s' "$MOENOTES_ASSET_DEPLOY_KEY_B64" | base64 -d > "$KEY"
                 printf '%s\n' "$MOENOTES_ASSET_DEPLOY_KNOWN_HOSTS" > "$KNOWN_HOSTS"
                 chmod 0600 "$KEY" "$KNOWN_HOSTS"
-                "$CACHE/venv/bin/python" -B -m deploy.client publish \
+                "$MOENOTES_UPDATER_PYTHON" -B -m deploy.client publish \
                   --input "$CACHE/combined" \
                   --source "cnb:$CNB_COMMIT" \
                   --host "$MOENOTES_ASSET_DEPLOY_HOST" \
