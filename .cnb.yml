@@ -6,8 +6,6 @@ main:
         cpus: 16
       docker:
         image: mcr.microsoft.com/dotnet/sdk:10.0-noble
-        volumes:
-          - moenotes-assets:/root/.cache/moenotes-assets:read-write
       lock:
         key: moenotes-assets-production-release
         expires: 72000
@@ -41,10 +39,12 @@ main:
                 DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
                   ca-certificates curl ffmpeg openssh-client python3 python3-pip rsync
                 python3 -m pip install --break-system-packages --no-cache-dir uv
+                CACHE="$PWD/.cnb-cache/moenotes-assets"
+                export UV_CACHE_DIR="$PWD/.cnb-cache/uv-cache"
+                export UV_PYTHON_INSTALL_DIR="$PWD/.cnb-cache/python"
+                mkdir -p "$CACHE" "$UV_CACHE_DIR" "$UV_PYTHON_INSTALL_DIR"
                 uv python install 3.13
-                CACHE=/root/.cache/moenotes-assets
                 VENV="$CACHE/venv"
-                mkdir -p "$CACHE"
                 if [ ! -x "$VENV/bin/python" ]; then uv venv --python 3.13 "$VENV"; fi
                 uv pip install --python "$VENV/bin/python" -r updater/requirements.txt
                 dotnet restore MoenotesAssets.slnx --locked-mode
@@ -55,7 +55,7 @@ main:
               timeout: 15m
               script: |
                 set -eu
-                CACHE=/root/.cache/moenotes-assets
+                CACHE="$PWD/.cnb-cache/moenotes-assets"
                 export MOENOTES_UPDATER_PYTHON="$CACHE/venv/bin/python"
                 python -B -m unittest discover -s tests -t . -v
                 dotnet test MoenotesAssets.slnx -c Release --no-build --logger 'console;verbosity=minimal'
@@ -65,7 +65,7 @@ main:
               timeout: 150m
               script: |
                 set -eu
-                CACHE=/root/.cache/moenotes-assets
+                CACHE="$PWD/.cnb-cache/moenotes-assets"
                 PYTHON="$CACHE/venv/bin/python"
                 STORE="$CACHE/store"
                 mkdir -p "$STORE"
@@ -78,7 +78,7 @@ main:
               timeout: 10m
               script: |
                 set -eu
-                CACHE=/root/.cache/moenotes-assets
+                CACHE="$PWD/.cnb-cache/moenotes-assets"
                 PYTHON="$CACHE/venv/bin/python"
                 STORE="$CACHE/store"
                 COMBINED="$CACHE/combined"
@@ -93,7 +93,7 @@ main:
               timeout: 35m
               script: |
                 set -eu
-                CACHE=/root/.cache/moenotes-assets
+                CACHE="$PWD/.cnb-cache/moenotes-assets"
                 KEY="$CACHE/deploy_ed25519"
                 KNOWN_HOSTS="$CACHE/known_hosts"
                 install -d -m 0700 "$CACHE/ssh"
