@@ -106,7 +106,7 @@ public sealed partial class AssetService
         {
             if (jpCredentials.TryGetValue(key, out var existing) && existing != rejected &&
                 (existing.LeaseExpiresAt is { } expires ? DateTimeOffset.UtcNow < expires.AddSeconds(-5) : Now - existing.Created < 300)) return existing;
-            var version = await GetJpVersion(source, token);
+            var version = await GetJpVersion(source, token, refresh: rejected != null);
             Require(version.StatusCode == HttpStatusCode.OK, $"JP Version HTTP {(int)version.StatusCode}");
             var body = version.Body;
             string? Header(string name) => version.Headers.TryGetValue(name, out var value) ? value : null;
@@ -129,7 +129,7 @@ public sealed partial class AssetService
         finally { jpAuthGate.Release(); }
     }
 
-    internal static async Task<JpVersionResponse> FetchJpVersionBroker(HttpClient client, Config config, JpAssetSource source, CancellationToken token)
+    internal static async Task<JpVersionResponse> FetchJpVersionBroker(HttpClient client, Config config, JpAssetSource source, CancellationToken token, bool refresh = false)
     {
         source.Validate(config);
         var broker = config.JpVersionBrokerUri() ?? throw new InvalidDataException("JP version broker is not configured");
@@ -143,7 +143,8 @@ public sealed partial class AssetService
         {
             ["client_version"] = source.ClientVersion,
             ["resource_version"] = source.Version,
-            ["resource_hash"] = source.Hash
+            ["resource_hash"] = source.Hash,
+            ["refresh"] = refresh
         }, Json.Options));
         request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
         using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
@@ -179,10 +180,10 @@ public sealed partial class AssetService
         }, new byte[5], lease.ExpiresAt);
     }
 
-    private async Task<JpVersionResponse> GetJpVersion(JpAssetSource source, CancellationToken token)
+    private async Task<JpVersionResponse> GetJpVersion(JpAssetSource source, CancellationToken token, bool refresh = false)
     {
         if (Config.JpVersionBrokerUri() != null)
-            return await FetchJpVersionBroker(http, Config, source, token);
+            return await FetchJpVersionBroker(http, Config, source, token, refresh);
         var proxy = Config.JpProxyUri();
         if (proxy == null)
         {

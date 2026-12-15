@@ -120,6 +120,7 @@ public class JpAssetsTests
             Assert.Equal(source.ClientVersion, payload["client_version"]!.GetValue<string>());
             Assert.Equal(source.Version, payload["resource_version"]!.GetValue<string>());
             Assert.Equal(source.Hash, payload["resource_hash"]!.GetValue<string>());
+            Assert.False(payload["refresh"]!.GetValue<bool>());
             var response = new HttpResponseMessage(HttpStatusCode.OK)
             {
                 Content = new StringContent(Json.Write(lease), Encoding.UTF8, "application/json")
@@ -135,6 +136,18 @@ public class JpAssetsTests
         Assert.Equal(lease.ExpiresAt, result.LeaseExpiresAt);
         Assert.Equal((lease.ResourceVersion, lease.ResourceHash), AssetService.SelectJpAsset(result.Headers["x-asset-version"], source.ClientVersion));
         Assert.Equal(new byte[5], result.Body);
+        using var refreshClient = new HttpClient(new StubHandler(request =>
+        {
+            var payload = JsonNode.Parse(request.Content!.ReadAsStringAsync().GetAwaiter().GetResult())!;
+            Assert.True(payload["refresh"]!.GetValue<bool>());
+            var response = new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(Json.Write(lease), Encoding.UTF8, "application/json")
+            };
+            response.Headers.CacheControl = new CacheControlHeaderValue { NoStore = true };
+            return response;
+        }));
+        await AssetService.FetchJpVersionBroker(refreshClient, config, source, CancellationToken.None, refresh: true);
         Assert.DoesNotContain(credential, result.ToString());
 
         foreach (var invalidLease in new[]
