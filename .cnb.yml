@@ -57,6 +57,7 @@ main:
                 set -eu
                 CACHE="$PWD/.cnb-cache/moenotes-assets"
                 export MOENOTES_UPDATER_PYTHON="$CACHE/venv/bin/python"
+                unset MOENOTES_JP_VERSION_BROKER_URL MOENOTES_JP_VERSION_BROKER_TOKEN
                 "$CACHE/venv/bin/python" -B -m unittest discover -s tests -t . -v
                 dotnet test MoenotesAssets.slnx -c Release --no-build --logger 'console;verbosity=minimal'
         - name: Build five-language release
