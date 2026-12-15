@@ -46,7 +46,7 @@ main:
                 uv python install 3.13
                 VENV="$CACHE/venv"
                 if [ ! -x "$VENV/bin/python" ]; then uv venv --python 3.13 "$VENV"; fi
-                uv pip install --python "$VENV/bin/python" -r updater/requirements.txt
+                uv pip install --python "$VENV/bin/python" -r updater/requirements.txt 'moto[s3]==5.2.7'
                 dotnet restore MoenotesAssets.slnx --locked-mode
                 dotnet build MoenotesAssets.slnx -c Release --no-restore -warnaserror
         - name: Test and validate deployment protocol
