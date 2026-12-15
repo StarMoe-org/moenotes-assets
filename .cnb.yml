@@ -75,12 +75,16 @@ main:
                 STORE="$CACHE/store"
                 mkdir -p "$STORE"
                 attempt=1
-                until "$PYTHON" -B -m updater --scope all --replay --verify \
-                  --config config.runner.toml --store "$STORE" \
-                  --master-root https://metadata.bdon.moe; do
-                  code=$?
-                  if [ "$code" -ne 2 ] || [ "$attempt" -ge 3 ]; then exit "$code"; fi
-                  echo "Updater failed with environment/upstream validation error; retrying attempt $((attempt + 1))/3"
+                while :; do
+                  if "$PYTHON" -B -m updater --scope all --replay --verify \
+                    --config config.runner.toml --store "$STORE" \
+                    --master-root https://metadata.bdon.moe; then
+                    break
+                  else
+                    code=$?
+                  fi
+                  if [ "$code" -ne 75 ] || [ "$attempt" -ge 2 ]; then exit "$code"; fi
+                  echo "Updater detected a transient MasterData/source change; retrying once. Integrity failures are not retried."
                   attempt=$((attempt + 1))
                 done
         - name: Verify root and export combined site

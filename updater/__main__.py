@@ -8,9 +8,10 @@ from nnnotes import musicdata
 
 from .assets import AssetUpdater, selection
 from .jackets import JacketEncoder
-from .master import MasterData
+from .master import MasterData, MasterError
 from .music import MusicEncoder
-from .pipeline import SOURCES, Updater, run_pipelines
+from .pipeline import ConflictDuringBuild, SOURCES, Updater, run_pipelines
+from .publication import IntegrityError
 from .replay import Replay
 from .scores import ScoreUpdater
 from .source import open_source
@@ -97,9 +98,20 @@ def main():
     return 1 if report["failures"] else 0
 
 
+def failure_exit_code(error):
+    return 75 if isinstance(error, (MasterError, ConflictDuringBuild)) else 2
+
+
+def failure_message(error):
+    if isinstance(error, (IntegrityError, MasterError, ConflictDuringBuild)):
+        detail = " ".join(str(error).split())[:512]
+        return f"Updater aborted ({type(error).__name__}): {detail}"
+    return f"Updater aborted ({type(error).__name__}); verify the current revision before retrying."
+
+
 if __name__ == "__main__":
     try:
         sys.exit(main())
     except Exception as error:
-        print(f"Updater aborted ({type(error).__name__}); verify the current revision before retrying.", file=sys.stderr)
-        sys.exit(2)
+        print(failure_message(error), file=sys.stderr)
+        sys.exit(failure_exit_code(error))
