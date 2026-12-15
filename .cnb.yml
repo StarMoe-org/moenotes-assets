@@ -112,4 +112,5 @@ main:
                   --max-bytes "$MOENOTES_ASSET_MAX_BYTES"
                 rm -f "$KEY" "$KNOWN_HOSTS"
 
+$:
   api_trigger_assets_release: *assets_release
