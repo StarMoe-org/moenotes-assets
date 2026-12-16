@@ -3,7 +3,7 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
 
-from updater.diagnostics import emit
+from updater.diagnostics import emit, summarize_suppression
 
 
 class DiagnosticsTests(unittest.TestCase):
@@ -34,6 +34,38 @@ class DiagnosticsTests(unittest.TestCase):
         with patch.dict("os.environ", {"MOENOTES_UPDATER_DEBUG": ""}), redirect_stderr(stderr):
             emit("pipeline.start", pipeline="scores")
         self.assertEqual(stderr.getvalue(), "")
+
+    def test_repeated_resource_failures_are_sampled_and_summarized(self):
+        with patch.dict("os.environ", {"MOENOTES_UPDATER_DEBUG": "1"}), redirect_stderr(io.StringIO()):
+            summarize_suppression()
+        stderr = io.StringIO()
+        with patch.dict("os.environ", {"MOENOTES_UPDATER_DEBUG": "1"}), redirect_stderr(stderr):
+            for index in range(10):
+                emit("item.failed", pipeline="jackets", stage="extract", language="en-us",
+                     region="en", locale="en", converter="image", key=f"Image/Jacket/{index}",
+                     error_type="InvalidDataException")
+                emit("progress", pipeline="jackets", stage="items", current=index + 1, total=10,
+                     failures=index + 1)
+            summarize_suppression()
+        output = stderr.getvalue()
+        self.assertEqual(sum(line.startswith("[updater] item.failed ") for line in output.splitlines()), 5)
+        self.assertIn("item.failed.summary", output)
+        self.assertIn("suppressed=5", output)
+        self.assertEqual(sum(line.startswith("[updater] progress ") for line in output.splitlines()), 10)
+
+    def test_source_failure_flood_is_sampled_by_scope(self):
+        with patch.dict("os.environ", {"MOENOTES_UPDATER_DEBUG": "1"}), redirect_stderr(io.StringIO()):
+            summarize_suppression()
+        stderr = io.StringIO()
+        with patch.dict("os.environ", {"MOENOTES_UPDATER_DEBUG": "1"}), redirect_stderr(stderr):
+            for _ in range(25):
+                emit("source.request.failed", action="extract", scope="jackets", region="en",
+                     locale="en", key="Image/Jacket/small/a", error_type="SourceError")
+            summarize_suppression()
+        lines = stderr.getvalue().splitlines()
+        self.assertEqual(sum(line.startswith("[updater] source.request.failed ") for line in lines), 5)
+        self.assertIn("source.request.failed.summary", stderr.getvalue())
+        self.assertIn("suppressed=20", stderr.getvalue())
 
 
 if __name__ == "__main__":

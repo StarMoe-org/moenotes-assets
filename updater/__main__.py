@@ -7,6 +7,7 @@ from pathlib import Path
 from nnnotes import musicdata
 
 from .assets import AssetUpdater, selection
+from .diagnostics import summarize_suppression
 from .jackets import JacketEncoder
 from .master import MasterData, MasterError
 from .music import MusicEncoder
@@ -111,7 +112,10 @@ def failure_message(error):
 
 if __name__ == "__main__":
     try:
-        sys.exit(main())
+        exit_code = main()
     except Exception as error:
         print(failure_message(error), file=sys.stderr)
-        sys.exit(failure_exit_code(error))
+        exit_code = failure_exit_code(error)
+    finally:
+        summarize_suppression()
+    sys.exit(exit_code)

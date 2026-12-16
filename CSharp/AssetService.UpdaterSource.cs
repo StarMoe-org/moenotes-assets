@@ -1,4 +1,5 @@
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using static MoenotesAssets.Config;
 namespace MoenotesAssets;
 
@@ -12,7 +13,61 @@ public sealed partial class AssetService
 
     private sealed class UpdaterSession
     {
-        public long Downloads, DownloadBytes, Extractions;
+        public long Downloads, DownloadBytes, Extractions, ExtractRequests, FailedRequests;
+        public bool FailureSummaryLogged;
+        public string? Region, Locale, Scope, Converter;
+        public Dictionary<string, long> Failures { get; } = new(StringComparer.Ordinal);
+    }
+
+    private static string SafeReason(Exception error)
+    {
+        if (error is HttpRequestException http && http.StatusCode is { } status) return $"http_status_{(int)status}";
+        if (error is TaskCanceledException) return "timeout_or_cancelled";
+        if (error is FileNotFoundException) return "file_not_found";
+        if (error is UnauthorizedAccessException) return "access_denied";
+        if (error is OutOfMemoryException) return "out_of_memory";
+        if (error is not InvalidDataException and not UnsupportedInputException) return "-";
+        var reason = Regex.Replace(error.Message, @"https?://[^\s]+", "[url]", RegexOptions.IgnoreCase);
+        reason = Regex.Replace(reason, @"(?i)\b(token|password|secret|authorization|api[_-]?key)\b\s*[:=]\s*[^\s,;]+", "$1=[redacted]");
+        reason = Regex.Replace(reason, @"(?:/workspace|/tmp|/home)/[^\s,;]+|[A-Za-z]:\\[^\s,;]+", "[path]");
+        reason = Regex.Replace(reason, @"(?i)(?:api[_-]?key|token|password)[^\s,;]*", "[redacted]");
+        reason = new string(reason.Take(160).Select(c => char.IsControl(c) ? '_' : c).ToArray());
+        return reason.Length == 0 ? error.GetType().Name : reason;
+    }
+
+    private void LogSourceFailure(SourceRequest request, string stage, Exception error)
+    {
+        var session = updaterSession;
+        if (request.Action == "extract" && session != null)
+        {
+            session.ExtractRequests++;
+            session.FailedRequests++;
+        }
+        var region = request.Region ?? session?.Region;
+        var locale = request.Locale ?? session?.Locale;
+        var scope = request.Action == "extract" ? session?.Scope ?? request.Scope : request.Scope;
+        var converter = request.Action == "extract" ? session?.Converter ?? request.Converter : request.Converter;
+        var signature = string.Join("|", new[] { request.Action, scope, region, locale, converter, stage, error.GetType().Name });
+        var count = 1L;
+        if (session != null)
+        {
+            count = session.Failures.GetValueOrDefault(signature) + 1;
+            session.Failures[signature] = count;
+        }
+        if (count <= 3)
+        {
+            var key = request.Key ?? (request.Keys is { Length: 1 } ? request.Keys[0] : null);
+            Console.Error.WriteLine($"[asset-source] request.failed action={LogField(request.Action)} stage={LogField(stage)} scope={LogField(scope)} region={LogField(region)} locale={LogField(locale)} converter={LogField(converter)} key={LogField(key)} key_count={request.Keys?.Length ?? 0} error_type={error.GetType().Name} reason={LogField(SafeReason(error))}");
+        }
+    }
+
+    private void LogSourceFailureSummary()
+    {
+        if (updaterSession == null || updaterSession.FailureSummaryLogged) return;
+        updaterSession.FailureSummaryLogged = true;
+        foreach (var (signature, count) in updaterSession.Failures.Where(pair => pair.Value > 3))
+            Console.Error.WriteLine($"[asset-source] request.failed.summary group={LogField(signature)} suppressed={count - 3}");
+        Console.Error.WriteLine($"[asset-source] extract.summary requests={updaterSession.ExtractRequests} failed={updaterSession.FailedRequests} succeeded={updaterSession.ExtractRequests - updaterSession.FailedRequests}");
     }
     private UpdaterSession? updaterSession;
     private const string AcbProfile = "csharp-acb-v1";
@@ -53,6 +108,8 @@ public sealed partial class AssetService
         {
             var request = Json.Read<SourceRequest>(line);
             object result;
+            var stage = request.Action switch { "plan" => "plan.validate", "extract" => "extract.lookup", "finish" => "source.verify", _ => "request" };
+            var requestFailed = false;
             try
             {
                 switch (request.Action)
@@ -61,6 +118,11 @@ public sealed partial class AssetService
                         allowed.Clear();
                         snapshot = null;
                         catalog = null;
+                        updaterSession!.Region = request.Region;
+                        updaterSession.Locale = request.Locale;
+                        updaterSession.Scope = request.Scope;
+                        updaterSession.Converter = request.Converter;
+                        stage = "plan.metadata";
                         Require(request.Scope == "jackets" || (!jacketsOnly && request.Scope is "scores" or "bgm" or "assets"), "Unknown scope");
                         scores = request.Scope == "scores";
                         converter = request.Scope == "assets" ? request.Converter : null;
@@ -105,6 +167,7 @@ public sealed partial class AssetService
                         }
                         if (saved == null)
                         {
+                            stage = "plan.catalog_refresh";
                             var refreshTask = StartRefresh(region, locale, cdnRoots: entry.CdnRoot, assets: entry.Assets,
                                 catalogVersion: entry.Assets == null ? entry.ResourceVersion : null);
                             var completed = await Wait(refreshTask.Id);
@@ -117,7 +180,9 @@ public sealed partial class AssetService
                             changed.Add(name);
                             throw new InvalidDataException("Catalog changed after reusing a plan");
                         }
+                        stage = "plan.catalog_lookup";
                         (snapshot, catalog) = GetSnapshot(saved.Id, region, locale);
+                        stage = "plan.describe_assets";
                         var prefix = scores ? "Live/MusicScore/" : "Image/Jacket/";
                         var keys = selected ?? catalog.Keys.Keys.Where(k => k.StartsWith(prefix, StringComparison.Ordinal)).ToArray();
                         Require(keys.Length > 0 && keys.Length <= Config.MaxKeys, "Empty or excessive catalog");
@@ -142,16 +207,22 @@ public sealed partial class AssetService
                         };
                         break;
                     case "extract":
+                        stage = "extract.pinned_plan_check";
                         var key = request.Key ?? "";
                         if (snapshot == null || catalog == null || !allowed.TryGetValue(key, out var asset))
                             throw new InvalidDataException("Asset outside the pinned plan");
                         if (asset.Profile == AcbProfile)
                         {
+                            stage = "extract.acb_worker";
                             if (!cueSheets.TryGetValue(asset.Identity, out var sheet))
                                 cueSheets[asset.Identity] = sheet = await CueSheetOutput(snapshot, catalog, asset);
                             result = sheet;
                         }
-                        else result = SourceOutput(await ExportKey(snapshot, catalog, key, CancellationToken.None), scores, converter);
+                        else
+                        {
+                            stage = "extract.bundle_download_worker";
+                            result = SourceOutput(await ExportKey(snapshot, catalog, key, CancellationToken.None), scores, converter);
+                        }
                         break;
                     case "finish":
                         var current = await ReadSourceVersions();
@@ -171,15 +242,23 @@ public sealed partial class AssetService
             }
             catch (Exception error) when (error is not OperationCanceledException)
             {
-                // Persist only a category. A transport exception can contain a private URL.
-                var key = request.Key ?? (request.Keys is { Length: 1 } ? request.Keys[0] : null);
-                Console.Error.WriteLine($"[asset-source] request.failed action={LogField(request.Action)} scope={LogField(request.Scope)} region={LogField(request.Region)} locale={LogField(request.Locale)} converter={LogField(request.Converter)} key={LogField(key)} key_count={request.Keys?.Length ?? 0} error_type={error.GetType().Name}");
+                // Do not persist exception text: it can contain private URLs or upstream response bodies.
+                requestFailed = true;
+                LogSourceFailure(request, stage, error);
                 result = new { error = error.GetType().Name };
             }
+            if (request.Action == "extract" && !requestFailed)
+            {
+                updaterSession!.ExtractRequests++;
+                if (updaterSession.ExtractRequests % 100 == 0)
+                    Console.Error.WriteLine($"[asset-source] extract.progress scope={LogField(updaterSession.Scope)} region={LogField(updaterSession.Region)} locale={LogField(updaterSession.Locale)} completed={updaterSession.ExtractRequests} failed={updaterSession.FailedRequests}");
+            }
+            if (request.Action == "finish") LogSourceFailureSummary();
             await output.WriteLineAsync(Json.Write(result));
             await output.FlushAsync();
             if (request.Action == "finish") return;
         }
+        LogSourceFailureSummary();
     }
 
     private async Task<string?> SourceCatalogHash(Config scope, VersionEntry entry)
