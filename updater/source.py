@@ -1,11 +1,17 @@
 import json
 import os
+import queue
 import subprocess
+import threading
 import time
 from contextlib import contextmanager
+from pathlib import Path
 
 from .diagnostics import emit
-from pathlib import Path
+
+
+REQUEST_HEARTBEAT_SECS = 30
+SLOW_REQUEST_MS = 20000
 
 
 class SourceError(RuntimeError):
@@ -15,6 +21,18 @@ class SourceError(RuntimeError):
 class AssetSource:
     def __init__(self, process):
         self.process = process
+        self.responses = queue.Queue()
+        self.reader = threading.Thread(target=self._read_responses, daemon=True)
+        self.reader.start()
+
+    def _read_responses(self):
+        try:
+            for line in self.process.stdout:
+                self.responses.put(line)
+        except Exception as error:
+            self.responses.put(error)
+        finally:
+            self.responses.put(None)
 
     def request(self, action, **args):
         started = time.monotonic()
@@ -25,10 +43,19 @@ class AssetSource:
         try:
             self.process.stdin.write(json.dumps(dict(action=action, **args)) + "\n")
             self.process.stdin.flush()
-            line = self.process.stdout.readline()
-            if not line:
-                raise RuntimeError("C# source exited before replying")
-            reply = json.loads(line)
+            while True:
+                try:
+                    response = self.responses.get(timeout=REQUEST_HEARTBEAT_SECS)
+                except queue.Empty:
+                    emit("source.request.wait", **context,
+                         elapsed_ms=int((time.monotonic() - started) * 1000))
+                    continue
+                if response is None:
+                    raise RuntimeError("C# source exited before replying")
+                if isinstance(response, Exception):
+                    raise response
+                reply = json.loads(response)
+                break
         except Exception as error:
             emit("source.request.failed", **context, error_type=type(error).__name__,
                  elapsed_ms=int((time.monotonic() - started) * 1000))
@@ -40,7 +67,7 @@ class AssetSource:
         if action == "plan":
             emit("source.plan.done", **context, count=len(reply.get("items", [])),
                  status="unchanged" if reply.get("unchanged") else "planned", elapsed_ms=elapsed_ms)
-        elif action == "extract" and elapsed_ms >= 20000:
+        elif action == "extract" and elapsed_ms >= SLOW_REQUEST_MS:
             emit("source.request.slow", **context, elapsed_ms=elapsed_ms)
         return reply
 

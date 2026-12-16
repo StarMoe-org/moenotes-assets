@@ -3,7 +3,7 @@ main:
     - name: Build and publish static assets
       runner:
         tags: cnb:arch:amd64
-        cpus: 16
+        cpus: 8
       docker:
         build:
           dockerfile: deploy/CNB.Dockerfile
@@ -50,6 +50,8 @@ main:
                 command -v ffmpeg >/dev/null
                 command -v rsync >/dev/null
                 command -v ssh >/dev/null
+                nproc
+                free -h
                 "$MOENOTES_UPDATER_PYTHON" --version
                 mkdir -p "$PWD/.cnb-cache/moenotes-assets"
                 dotnet restore MoenotesAssets.slnx --locked-mode
