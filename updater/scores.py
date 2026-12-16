@@ -7,7 +7,7 @@ import zlib
 from nnnotes import deckdata
 
 from .bgm import CueSheets, validate_bgm
-from .diagnostics import emit
+from .diagnostics import debug_fail_fast_limit, emit
 from .master import MasterError
 from .music import bindings, check_document, decode_facts
 from .pipeline import SOURCES, Pipeline, check_file, check_inputs, publish_results
@@ -217,6 +217,12 @@ class ScoreUpdater(Pipeline):
                     if key in prior:
                         old = prior[key]
                         entries[key] = dict(asset=old["asset"], retained_from=old.get("retained_from", previous["source"]))
+                    failure_limit = debug_fail_fast_limit()
+                    if failure_limit is not None and sum(failure.get("stage") == "extract" for failure in failures.values()) >= failure_limit:
+                        emit("diagnostic.fail-fast", pipeline="scores", language=language, region=region,
+                             locale=locale, stage="score.extract", count=failure_limit, total=total,
+                             reason="sample limit reached; publication skipped")
+                        raise IntegrityError(f"Diagnostic fail-fast after {failure_limit} score source failures") from error
                 except Exception as error:
                     emit("item.failed", pipeline="scores", language=language, region=region, locale=locale,
                          stage="score.extract", key=key, error_type=type(error).__name__)

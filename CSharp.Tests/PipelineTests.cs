@@ -33,7 +33,7 @@ public class PipelineTests
     public async Task UnityTextThroughWorkerAndCrc()
     {
         using var dir = new TempDirectory(); var (bytes, encrypted) = Fixture.Create(); var catalog = Catalog.Parse(bytes); var location = catalog.Closure(Fixture.Key)[0]; Crypto.Decrypt(encrypted, "fixture.bundle", 0);
-        var path = Path.Combine(dir.Path, "fixture.bundle"); File.WriteAllBytes(path, encrypted); var job = new WorkerJob(new Config { CdnRoot = "https://cdn.invalid" }, catalog.Target(Fixture.Key), [new(location, path)], Path.Combine(dir.Path, "out"));
+        var path = Path.Combine(dir.Path, "fixture.bundle"); File.WriteAllBytes(path, encrypted); var job = new WorkerJob(new Config { CdnRoot = "https://cdn.invalid", JpVersionBrokerUrl = "https://metadata.invalid/jp/version-lease", JpVersionBrokerToken = new string('x', 32) }, catalog.Target(Fixture.Key), [new(location, path)], Path.Combine(dir.Path, "out"));
         var artifacts = await Processes.Worker(job, dir.Path, CancellationToken.None); Assert.Single(artifacts); Assert.Equal("application/json", artifacts[0].MediaType); Assert.Equal(Fixture.Body, File.ReadAllBytes(Path.Combine(job.Output, artifacts[0].Name)));
         var bad = location with { Options = location.Options! with { Crc = location.Options!.Crc ^ 1 } }; var error = await Assert.ThrowsAsync<InvalidDataException>(() => Processes.Worker(job with { Inputs = [new(bad, path)], Output = Path.Combine(dir.Path, "bad") }, dir.Path, CancellationToken.None)); Assert.Contains("CRC", error.Message);
     }

@@ -131,6 +131,14 @@ class UpdaterTests(unittest.TestCase):
         with Image.open(io.BytesIO(self.store.read(object_key(entry["music"]["file"]))[0])) as image:
             self.assertEqual(image.size, (320, 260))
 
+    def test_debug_fail_fast_stops_after_configured_source_failure_sample(self):
+        self.source.reject.update({("tw", KEY), ("tw", SMALL)})
+        with patch.dict("os.environ", {"MOENOTES_UPDATER_DEBUG": "1", "MOENOTES_UPDATER_DEBUG_FAIL_FAST": "2"}):
+            with self.assertRaisesRegex(IntegrityError, "Diagnostic fail-fast after 2 jacket source failures"):
+                self.build()
+        self.assertEqual(self.source.work, [("tw", KEY), ("tw", SMALL)])
+        self.assertIsNone(self.store.read(CURRENT))
+
     def test_failed_derived_stage_only_retries_music(self):
         with patch.object(self.encoder, "convert", side_effect=ValueError("fixture")):
             first = self.build()

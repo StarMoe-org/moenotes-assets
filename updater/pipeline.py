@@ -1,7 +1,7 @@
 import time
 from collections import Counter
 
-from .diagnostics import emit
+from .diagnostics import debug_fail_fast_limit, emit
 from .publication import IntegrityError, Publication, checked_hash, digest, encode, music_input_id
 from .source import SourceError
 
@@ -264,6 +264,12 @@ class Updater(Pipeline):
                      stage="extract", key=key, error_type=type(error).__name__)
                 if old and (not old["fallback"] or self.allow_tw_ja):
                     entries[key] = old
+                failure_limit = debug_fail_fast_limit()
+                if failure_limit is not None and sum(failure.get("stage") == "extract" for failure in failures.values()) >= failure_limit:
+                    emit("diagnostic.fail-fast", pipeline="jackets", language=language, region=region,
+                         locale=locale, stage="extract", count=failure_limit, total=total,
+                         reason="sample limit reached; publication skipped")
+                    raise IntegrityError(f"Diagnostic fail-fast after {failure_limit} jacket source failures") from error
                 return
             except Exception as error:
                 emit("item.failed", pipeline="jackets", language=language, region=region, locale=locale,

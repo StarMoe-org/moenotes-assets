@@ -79,9 +79,10 @@ main:
                 mkdir -p "$STORE"
                 "$PYTHON" -B -m deploy.prepare_masterdata --root "$MASTER"
                 export MOENOTES_UPDATER_DEBUG=1
+                export MOENOTES_UPDATER_DEBUG_FAIL_FAST=5
                 attempt=1
                 while :; do
-                  if "$PYTHON" -B -m updater --scope all --replay --verify \
+                  if "$PYTHON" -B -m updater --scope all --replay --verify --language zh-cn \
                     --config config.runner.toml --store "$STORE" \
                     --master-root "$MASTER"; then
                     break
@@ -92,6 +93,8 @@ main:
                   echo "Updater detected a transient MasterData/source change; retrying once. Integrity failures are not retried."
                   attempt=$((attempt + 1))
                 done
+                echo "Diagnostic-only zh-cn run complete; stop before site packaging and deployment."
+                exit 78
         - name: Verify root and export combined site
           jobs:
             - name: package

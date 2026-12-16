@@ -30,13 +30,17 @@ public sealed partial class AssetService
         var reason = Regex.Replace(error.Message, @"https?://[^\s]+", "[url]", RegexOptions.IgnoreCase);
         reason = Regex.Replace(reason, @"(?i)\b(token|password|secret|authorization|api[_-]?key)\b\s*[:=]\s*[^\s,;]+", "$1=[redacted]");
         reason = Regex.Replace(reason, @"(?:/workspace|/tmp|/home)/[^\s,;]+|[A-Za-z]:\\[^\s,;]+", "[path]");
-        reason = Regex.Replace(reason, @"(?i)(?:api[_-]?key|token|password)[^\s,;]*", "[redacted]");
         reason = new string(reason.Take(160).Select(c => char.IsControl(c) ? '_' : c).ToArray());
         return reason.Length == 0 ? error.GetType().Name : reason;
     }
 
     private void LogSourceFailure(SourceRequest request, string stage, Exception error)
     {
+        if (error is SourceStageException staged && staged.InnerException is { } inner)
+        {
+            stage = staged.Stage;
+            error = inner;
+        }
         var session = updaterSession;
         if (request.Action == "extract" && session != null)
         {
@@ -75,6 +79,10 @@ public sealed partial class AssetService
     private sealed record SourceRequest(string Action, string? Region = null, string? Locale = null, string? Key = null, string? Known = null,
         string Scope = "jackets", string[]? Keys = null, string? Prefix = null, string? Converter = null);
     private sealed record SourceAsset(string Key, string Identity, string[] Dependencies, string Profile);
+    private sealed class SourceStageException(string stage, Exception inner) : Exception(stage, inner)
+    {
+        public string Stage { get; } = stage;
+    }
 
     // The updater owns publication. Never open the server's data directory or start its polling loop.
     public static async Task SupplyAssets(Config config, TextReader input, TextWriter output, bool jacketsOnly = false)
@@ -244,8 +252,9 @@ public sealed partial class AssetService
             {
                 // Do not persist exception text: it can contain private URLs or upstream response bodies.
                 requestFailed = true;
+                var reported = error is SourceStageException { InnerException: { } inner } ? inner : error;
                 LogSourceFailure(request, stage, error);
-                result = new { error = error.GetType().Name };
+                result = new { error = reported.GetType().Name };
             }
             if (request.Action == "extract" && !requestFailed)
             {

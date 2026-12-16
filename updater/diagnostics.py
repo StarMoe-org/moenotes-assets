@@ -11,8 +11,19 @@ _FIELDS = frozenset({
 })
 _EVENT = re.compile(r"[a-z][a-z0-9_.-]{0,63}\Z")
 _LIMITED = {"item.failed": 5, "source.request.failed": 5}
+DEBUG_FAIL_FAST_LIMIT = 5
 _COUNTS = {}
 _LOCK = threading.Lock()
+
+
+def debug_fail_fast_limit():
+    if os.environ.get("MOENOTES_UPDATER_DEBUG") != "1":
+        return None
+    try:
+        limit = int(os.environ.get("MOENOTES_UPDATER_DEBUG_FAIL_FAST", "0"))
+    except ValueError:
+        return None
+    return limit if 1 <= limit <= 100 else None
 
 
 def summarize_suppression():
@@ -53,6 +64,10 @@ def emit(event, **fields):
             continue
         text = "".join("_" if char.isspace() or ord(char) < 32 or ord(char) == 127 else char
                        for char in str(value))
+        if name == "reason":
+            text = re.sub(r"https?://[^\s]+", "[url]", text, flags=re.IGNORECASE)
+            text = re.sub(r"(?i)\b(token|password|secret|authorization|api[_-]?key)\b\s*[:=]\s*[^\s,;]+", r"\1=[redacted]", text)
+            text = re.sub(r"(?:/workspace|/tmp|/home)/[^\s,;]+|[A-Za-z]:\\[^\s,;]+", "[path]", text)
         if name in {"key", "prefix"} and any(char in text for char in ":?#@=\\\\"):
             text = "[redacted]"
         if len(text) > 160:

@@ -403,6 +403,7 @@ public sealed partial class AssetService : IAsyncDisposable
         SemaphoreSlim? conversionGate = null; var conversionHeld = false;
         var leases = new List<SharedWork<Download>.Lease>(); string? stage = null;
         IDisposable? reservation = null;
+        var exportStage = "export.lookup";
         try
         {
             var existing = Store.Get<Manifest>("export", id);
@@ -429,7 +430,9 @@ public sealed partial class AssetService : IAsyncDisposable
             }
             // Admit the complete dependency set and workspace atomically. Waiting
             // while holding partial downloads could otherwise deadlock the budget.
+            exportStage = "download.reserve";
             reservation = await Budget.ReserveAsync(locations.Sum(l => l.Options!.Size) + Config.OutputBytes + Config.ExpandedBytes * 2, token);
+            exportStage = "download.fetch";
             foreach (var location in locations)
                 leases.Add(await downloadWork.Join(snapshot.Id + ":" + location.Id, ct => DownloadOne(snapshot, location, ct), token));
             // Index new bundles while they are on disk; the automatic scan waits for the release and then skips them.
@@ -452,6 +455,7 @@ public sealed partial class AssetService : IAsyncDisposable
                 return Reuse(previous, leases.Select(l => new Source(l.Value.Input.Location, l.Value.Hash, l.Value.PlainHash)).ToArray());
             stage = Path.Combine(Config.DataDir, "tmp", "job-" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(stage);
             var output = Path.Combine(stage, "out");
+            exportStage = "worker.queue";
             await workers.WaitAsync(token);
             Artifact[] files;
             try
@@ -465,10 +469,12 @@ public sealed partial class AssetService : IAsyncDisposable
                 if (video) await videos.WaitAsync(token);
                 if (updaterSession != null) Interlocked.Increment(ref updaterSession.Extractions);
                 var mode = updaterSession == null ? null : key.StartsWith("Live/MusicScore/", StringComparison.Ordinal) ? "score" : "jacket";
+                exportStage = "worker.convert";
                 try { files = await Processes.Worker(new(Config.ForSnapshot(snapshot), target, leases.Select(l => l.Value.Input).ToArray(), output, Mode: mode), stage, token); }
                 finally { if (video) videos.Release(); }
             }
             finally { workers.Release(); }
+            exportStage = "output.validate";
             long total = 0;
             foreach (var file in files)
             {
@@ -483,6 +489,7 @@ public sealed partial class AssetService : IAsyncDisposable
             var published = files.Select(f => new PublishedFile(Crypto.Identity(id, f.Name), f.Name, f.Label, f.MediaType, f.Bytes, f.Sha256, f.Metadata)).ToArray();
             var manifest = new Manifest(id, snapshot.Id, key, profile, leases.Select(l => new Source(l.Value.Input.Location, l.Value.Hash, l.Value.PlainHash)).ToArray(), published, snapshot.Region);
             token.ThrowIfCancellationRequested();
+            exportStage = "output.publish";
             lock (storageGate)
             {
                 Blobs.PublishBatch(files.Select(f => (Path.Combine(output, f.Name), f.Sha256, f.Bytes)));
@@ -490,6 +497,10 @@ public sealed partial class AssetService : IAsyncDisposable
             }
             if (updaterSession == null) MaterializePaths(manifest);
             Store.Put("conversion", conversionId, manifest.Id); return manifest;
+        }
+        catch (Exception error) when (updaterSession != null && error is not OperationCanceledException)
+        {
+            throw new SourceStageException(exportStage, error);
         }
         finally
         {
