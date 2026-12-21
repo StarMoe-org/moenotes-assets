@@ -88,6 +88,66 @@ public sealed class ProductionPlayerTests
         return new ChartSource(region, snapshot, catalog, master);
     }
 
+    private static PyObject RuntimeNode(string path, params string[] componentTypes) => new()
+    {
+        ["path"] = path,
+        ["name"] = path[(path.LastIndexOf('/') + 1)..],
+        ["components"] = componentTypes.Select(type => (object?)new PyObject { ["type"] = type }).ToList()
+    };
+
+    private static PyObject RuntimeFonts(string locale, string text = "Text") => new()
+    {
+        ["format"] = "ournotes.story-fonts/1", ["language"] = locale, ["source"] = "open",
+        ["fonts"] = new PyObject { ["open"] = new PyObject() }, ["textures"] = new PyObject(),
+        ["materials"] = new PyObject { ["open"] = new PyObject() }, ["materialKeywords"] = new PyObject(),
+        ["texts"] = new PyObject
+        {
+            ["UIAdvWidget/FrontCanvas/Text"] = new PyObject
+            {
+                ["class"] = "TextMeshProUGUI", ["enabled"] = true, ["fontAsset"] = "open", ["material"] = "open",
+                ["localized"] = new PyObject { ["fontAsset"] = "open", ["material"] = "open", ["lineSpacing"] = 0L },
+                ["m_fontSize"] = 32L, ["m_text"] = text,
+            }
+        },
+        ["coverage"] = new PyObject { ["characters"] = (long)text.Distinct().Count(), ["missing"] = new List<object?>() },
+    };
+
+    private static PlayerStoryRuntime RuntimeDocuments(AdvStory.Episode episode)
+    {
+        var camera = new PyObject
+        {
+            ["nodes"] = new List<object?> { RuntimeNode("CameraManager"), RuntimeNode("CameraManager/MainCamera", "Camera") }
+        };
+        var widget = new PyObject
+        {
+            ["nodes"] = new List<object?>
+            {
+                RuntimeNode("UIAdvWidget"), RuntimeNode("UIAdvWidget/FrontCanvas"),
+                RuntimeNode("UIAdvWidget/AdvLetterBoxCanvas")
+            }
+        };
+        var talk = new PyObject { ["nodes"] = new List<object?> { RuntimeNode("UIDefaultTalkWindow") } };
+        var scene = StoryRuntime.BuildScene(camera, new PyObject(), new PyObject(), new PyObject(),
+            new PyObject(), new PyObject(), new Dictionary<string, PyObject>(), "shaders/index.json", ["Renderer"]);
+        var ui = StoryRuntime.BuildUi(widget, talk, new Dictionary<string, PyObject>(), null, "shaders/ui.json", []);
+        var fonts = new Dictionary<string, PyObject>(StringComparer.Ordinal);
+        var languages = new Dictionary<string, PyObject>(StringComparer.Ordinal);
+        foreach (var locale in new[] { "ja", "en", "zh-Hant", "zh-Hans", "ko" })
+        {
+            var field = locale switch
+            {
+                "ja" => "japanese", "en" => "english", "zh-Hant" => "traditionalChinese",
+                "zh-Hans" => "simplifiedChinese", "ko" => "korean", _ => throw new InvalidDataException()
+            };
+            var texts = new PyObject();
+            foreach (var (id, value) in episode.Text)
+                texts[id] = ((PyObject)value!).Get(field);
+            fonts[locale] = RuntimeFonts(locale, string.Join("", texts.Select(pair => pair.Value).OfType<string>()));
+            languages[locale] = StoryRuntime.BuildLanguage(locale, field);
+        }
+        return new(scene, ui, fonts, languages, []);
+    }
+
     private static PlayerStoryDocument StoryDocument(PlayerStoryPlan plan)
     {
         var commands = new[] { new PyObject { ["i"] = 0L, ["cmd"] = "Talk", ["raw"] = 2L, ["AdvTextID"] = 9L } };
@@ -98,7 +158,7 @@ public sealed class ProductionPlayerTests
         var episode = new AdvStory.Episode(plan.AdvId, plan.Asset, commands, text, new PyObject(), new PyObject(), new PyObject(), [],
             new PyObject { ["_id"] = plan.AdvId, ["_advEpisodeAsset"] = plan.Asset, ["_titleTextID"] = "title" },
             new PyObject { ["_japanese"] = "Story", ["_english"] = "Story" });
-        return new(plan, episode);
+        return new(plan, episode, null, RuntimeDocuments(episode));
     }
 
     [Fact]
@@ -192,6 +252,16 @@ public sealed class ProductionPlayerTests
     }
 
     [Fact]
+    public void ProductionStoryRejectsMissingRuntimeProducerOutput()
+    {
+        using var dir = new TempDirectory();
+        var plan = Assert.Single(ProductionStories([StorySource("tw", "zh-Hant")]));
+        var document = StoryDocument(plan) with { Runtime = null };
+        var error = Assert.Throws<InvalidDataException>(() => WriteProductionStories(dir.Path, [document], []));
+        Assert.Contains("no C# runtime producer output", error.Message);
+    }
+
+    [Fact]
     public void ProductionStoriesWriteContentAddressedEpisodesAndDeterministicIndex()
     {
         using var dir = new TempDirectory();
@@ -208,6 +278,20 @@ public sealed class ProductionPlayerTests
         var asset = (string)episode["asset"]!;
         Assert.StartsWith("assets/", asset);
         Assert.True(File.Exists(Path.Combine(dir.Path, asset.Replace('/', Path.DirectorySeparatorChar))));
+        Assert.True(manifest["files"]!["episode.json"] != null);
+        Assert.True(manifest["files"]!["scene.json"] != null);
+        Assert.True(manifest["files"]!["ui/ui.json"] != null);
+        foreach (var locale in new[] { "ja", "en", "zh-Hant", "zh-Hans", "ko" })
+        {
+            Assert.True(manifest["languages"]![locale]!["files"]!["ui/fonts.json"] != null);
+            Assert.True(manifest["languages"]![locale]!["files"]!["ui/languages.json"] != null);
+        }
+        var storyEntry = manifest["files"]!["story.json"]!;
+        var storyPath = (string)storyEntry["asset"]!;
+        var runtimeStory = JsonNode.Parse(File.ReadAllBytes(Path.Combine(dir.Path, storyPath.Replace('/', Path.DirectorySeparatorChar))))!;
+        Assert.Equal("episode.json", (string?)runtimeStory["episode"]);
+        Assert.Equal("scene.json", (string?)runtimeStory["scene"]);
+        Assert.Equal("ui/ui.json", (string?)runtimeStory["ui"]);
         var englishAsset = (string)manifest["languages"]!["en"]!["files"]!["text.json"]!["asset"]!;
         var english = JsonNode.Parse(File.ReadAllBytes(Path.Combine(dir.Path, englishAsset.Replace('/', Path.DirectorySeparatorChar))))!;
         Assert.Equal("en", (string?)english["language"]);
@@ -226,7 +310,12 @@ public sealed class ProductionPlayerTests
         var bytes = Encoding.UTF8.GetBytes("synthetic stage artifact");
         var artifact = new Artifact("scene.json", "main-stage", "application/json", bytes.LongLength,
             Convert.ToHexStringLower(SHA256.HashData(bytes)), new { source = "synthetic" });
-        var exported = new PlayerStoryResourceExport(resource, [new PlayerStoryArtifact(artifact, bytes)]);
+        var pngBytes = new byte[] { 1, 2, 3, 4 };
+        var pngName = $"assets/{Convert.ToHexStringLower(SHA256.HashData(pngBytes))}.png";
+        var pngArtifact = new Artifact(pngName, "main-stage-png", "image/png", pngBytes.LongLength,
+            Convert.ToHexStringLower(SHA256.HashData(pngBytes)), null);
+        var exported = new PlayerStoryResourceExport(resource,
+            [new PlayerStoryArtifact(artifact, bytes), new PlayerStoryArtifact(pngArtifact, pngBytes)]);
         var result = WriteProductionStories(dir.Path, [document with { Episode = episode, ResourceExports = [exported] }], []);
 
         Assert.Equal(new PlayerStorySiteResult(1, 0), result);
@@ -245,6 +334,9 @@ public sealed class ProductionPlayerTests
         var content = (string)artifactRow["asset"]!;
         Assert.StartsWith("assets/", content);
         Assert.True(File.Exists(Path.Combine(dir.Path, content.Replace('/', Path.DirectorySeparatorChar))));
+        var pngRow = descriptor["artifacts"]![1]!;
+        Assert.Equal(pngName, (string?)pngRow["name"]);
+        Assert.Equal(pngName, (string?)pngRow["asset"]);
         Assert.DoesNotContain("https://", descriptor.ToJsonString(), StringComparison.OrdinalIgnoreCase);
         VerifyNoRawPlayerApk(dir.Path);
     }

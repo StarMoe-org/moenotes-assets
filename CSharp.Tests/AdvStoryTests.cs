@@ -240,4 +240,27 @@ public sealed class AdvStoryTests
         writer.WriteManifest(123, story, files, options: options);
         Assert.True(File.Exists(Path.Combine(temp.Path, "stories", "jp", "123.json")));
     }
+
+    [Fact]
+    public void StoryIndexUsesThePlayerLogicalFilesAndRejectsUnsafeReferences()
+    {
+        var episode = AdvStory.Parse(123, "story/123.json", Array.Empty<object?>(), Shards(), _ => true);
+        var index = AdvStory.BuildStoryIndex(episode,
+            new PyObject { ["Character/Live2D/tw/aya/model/aya"] = "aya_1" },
+            new PyObject { ["sheet"] = "audio/sheet" });
+
+        Assert.Equal(123L, index["advId"]);
+        Assert.Equal("episode.json", index["episode"]);
+        Assert.Equal("scene.json", index["scene"]);
+        Assert.Equal("ui/ui.json", index["ui"]);
+        Assert.Equal("aya_1", UnityTree.Obj(index["models"])["Character/Live2D/tw/aya/model/aya"]);
+        Assert.Equal("audio/sheet", UnityTree.Obj(index["audio"])["sheet"]);
+        foreach (var name in new[] { "frames", "effects", "postEffects", "stills", "talkWindows", "chat", "videos" })
+            Assert.Null(index[name]);
+        Assert.Throws<InvalidDataException>(() => AdvStory.BuildStoryIndex(episode, new PyObject(), new PyObject(),
+            new PyObject { ["frames"] = "../escape.json" }));
+        var frameEpisode = episode with { Commands = [new PyObject { ["cmd"] = "Frame" }] };
+        Assert.Contains("frames.json", Assert.Throws<InvalidDataException>(() => AdvStory.BuildStoryIndex(
+            frameEpisode, new PyObject(), new PyObject())).Message);
+    }
 }

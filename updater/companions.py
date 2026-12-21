@@ -41,10 +41,13 @@ _SITE_ASSET = re.compile(r"assets/([0-9a-f]{64})\.([a-z0-9]+)(?:\.(gz|br))?\Z")
 _UI = re.compile(r"game-ui/(tw|jp)/([0-9a-f]{64})/manifest\.json\Z")
 _UI_FILE = re.compile(r"game-ui/(tw|jp)/[0-9a-f]{64}/[A-Za-z0-9_./-]+\.(json|png|webp|jpg|jpeg)\Z")
 _STORY_MANIFEST = re.compile(r"stories/(?:[A-Za-z0-9][A-Za-z0-9_-]{0,31}/)?[0-9]+\.json\Z")
+_STORY_COMMON_FILES = ("story.json", "episode.json", "scene.json", "ui/ui.json")
+_STORY_REQUIRED_LOCALES = ("ja", "en", "zh-Hant", "zh-Hans", "ko")
+_STORY_LANGUAGE_FILES = ("ui/fonts.json", "ui/languages.json")
 _MODEL_MANIFEST = re.compile(r"models/[A-Za-z0-9][A-Za-z0-9_.-]*\.json\Z")
 _PAGE_SUFFIXES = {"css", "html", "ico", "js", "json", "map", "mjs", "png", "jpg", "jpeg", "svg", "txt", "webp",
                   "ttf", "woff", "woff2"}
-_SITE_ASSET_SUFFIXES = {"css", "exp3", "html", "jpg", "jpeg", "js", "json", "jsonl", "moc3", "mjs", "motion3",
+_SITE_ASSET_SUFFIXES = {"css", "exp3", "html", "jpg", "jpeg", "js", "json", "jsonl", "m4a", "moc3", "mjs", "motion3",
                         "physics3", "png", "pose3", "prefab", "svg", "txt", "webp"}
 _SONG_FILES = {"songs/index.html", "songs/catalog.js", "songs/expectation.js", "songs/ranking.js", "songs/pareto.js",
                "songs/songs.js", "songs/text.js", "songs/replay-panel.js", "songs/replay-worker.js", "songs/replay-preset.js"}
@@ -55,7 +58,7 @@ _MIME = {"json": "application/json", "onnx": "application/octet-stream", "bin": 
 _SITE_MIME = {"css": {"text/css"}, "exp3": {"application/octet-stream"}, "html": {"text/html"},
               "ico": {"image/x-icon", "image/vnd.microsoft.icon"}, "jpg": {"image/jpeg"}, "jpeg": {"image/jpeg"},
               "js": {"text/javascript", "application/javascript"}, "json": {"application/json"}, "jsonl": {"application/json"},
-              "map": {"application/json"}, "moc3": {"application/octet-stream"},
+              "m4a": {"audio/mp4", "audio/aac"}, "map": {"application/json"}, "moc3": {"application/octet-stream"},
               "mjs": {"text/javascript", "application/javascript"}, "motion3": {"application/octet-stream"},
               "physics3": {"application/json"}, "png": {"image/png"}, "pose3": {"application/json"},
               "prefab": {"application/json"}, "svg": {"image/svg+xml"}, "txt": {"text/plain"},
@@ -708,6 +711,65 @@ class _Closure:
             output[logical] = self._site_file_entry(record, used_assets, f"{label} file entry", prefix)
         return output
 
+    @staticmethod
+    def _story_runtime_contract(common, languages):
+        story = _object(parse_json(common["story.json"], "story.json"), "story.json")
+        _object(story, "story.json", ("advId", "episode", "scene", "ui", "models", "audio", "frames",
+                                      "effects", "postEffects", "stills", "talkWindows", "chat", "videos"))
+        adv_id = story.get("advId")
+        if type(adv_id) is not int or adv_id < 1:
+            raise CompanionError("story.json has an invalid advId")
+        for key in ("episode", "scene", "ui"):
+            logical = story[key]
+            if not isinstance(logical, str) or logical not in common:
+                raise CompanionError(f"story.json references a missing {key} logical file")
+
+        episode = _object(parse_json(common["episode.json"], "episode.json"), "episode.json")
+        _object(episode, "episode.json", ("advId", "asset", "commandCount", "commands", "text", "sounds",
+                                           "cuesheets", "videos", "resources", "master", "title"))
+        if episode.get("advId") != adv_id:
+            raise CompanionError("episode.json identity differs from story.json")
+        scene = _object(parse_json(common["scene.json"], "scene.json"), "scene.json")
+        settings = _object(scene.get("settings"), "scene.settings")
+        _object(settings, "scene.settings", ("playerSettings", "masterIdSettings"))
+        camera = _object(scene.get("cameraManager"), "scene.cameraManager")
+        nodes = camera.get("nodes")
+        if not isinstance(nodes, list):
+            raise CompanionError("scene.cameraManager.nodes must be an array")
+        main = next((node for node in nodes if isinstance(node, dict) and node.get("path") == "CameraManager/MainCamera"), None)
+        if main is None or not isinstance(main.get("components"), list) or not any(
+                isinstance(component, dict) and component.get("type") == "Camera" for component in main["components"]):
+            raise CompanionError("scene.cameraManager.nodes lacks a CameraManager/MainCamera Camera")
+        shaders = _object(scene.get("shaders"), "scene.shaders")
+        renderers = shaders.get("cameraRenderers")
+        if not isinstance(renderers, list) or not renderers or not all(isinstance(renderer, str) and renderer for renderer in renderers):
+            raise CompanionError("scene.shaders.cameraRenderers is empty or invalid")
+        post = _object(scene.get("postTextures"), "scene.postTextures")
+        if renderers[0] not in post:
+            raise CompanionError("scene.postTextures lacks its first camera renderer")
+
+        ui = _object(parse_json(common["ui/ui.json"], "ui/ui.json"), "ui/ui.json")
+        ui_nodes = ui.get("nodes")
+        if not isinstance(ui_nodes, list):
+            raise CompanionError("ui.json nodes must be an array")
+        paths = {node.get("path") for node in ui_nodes if isinstance(node, dict)}
+        if "UIAdvWidget/FrontCanvas" not in paths or "UIAdvWidget/AdvLetterBoxCanvas" not in paths:
+            raise CompanionError("ui.json lacks the required ADV canvases")
+
+        for locale, files in languages.items():
+            fonts = _object(parse_json(files["ui/fonts.json"], f"{locale} ui/fonts.json"), f"{locale} ui/fonts.json")
+            _object(fonts, f"{locale} ui/fonts.json", ("format", "language", "source", "fonts", "textures",
+                                                          "materials", "materialKeywords", "texts", "coverage"))
+            if fonts.get("language") != locale or fonts.get("format") != "ournotes.story-fonts/1":
+                raise CompanionError(f"{locale} ui/fonts.json identity is invalid")
+            language = _object(parse_json(files["ui/languages.json"], f"{locale} ui/languages.json"),
+                               f"{locale} ui/languages.json")
+            _object(language, f"{locale} ui/languages.json", ("format", "language", "mode", "field", "lineSpacing", "fonts", "roles"))
+            if language.get("language") != locale or language.get("format") != "ournotes.story-language/1":
+                raise CompanionError(f"{locale} ui/languages.json identity is invalid")
+            if type(language.get("mode")) is not int or language["mode"] not in range(5):
+                raise CompanionError(f"{locale} ui/languages.json mode is invalid")
+
     def story_site(self, names, prefix=""):
         if prefix not in {"", "jp/"}:
             raise CompanionError("Unsupported story-site root")
@@ -785,8 +847,8 @@ class _Closure:
             if row["id"] != adv_text or type(row["advId"]) is not int or str(row["advId"]) != adv_text:
                 raise CompanionError("Story index identity differs from manifest path")
             manifest = self.document(prefix + rel)
-            _object(manifest, "story manifest", ("format", "advId", "root", "files", "languages"))
-            if set(manifest) - {"format", "advId", "root", "story", "files", "languages", "models"}:
+            _object(manifest, "story manifest", ("format", "advId", "root", "story", "files", "languages"))
+            if set(manifest) - {"format", "advId", "root", "story", "files", "languages", "models", "regions", "audio", "audioFormat", "fonts", "requires", "host"}:
                 raise CompanionError("Unknown story manifest fields")
             if (manifest.get("format") != "ournotes.story-manifest/2" or type(manifest.get("advId")) is not int
                     or str(manifest["advId"]) != adv_text):
@@ -794,15 +856,25 @@ class _Closure:
             depth = 1 if len(parts) == 2 else 2
             if manifest.get("root") != "../" * depth:
                 raise CompanionError("Story manifest root does not match its indexed path")
-            self._site_manifest_files(manifest, used_assets, "story", prefix)
+            story_files = self._site_manifest_files(manifest, used_assets, "story", prefix)
+            if set(_STORY_COMMON_FILES) - set(story_files):
+                raise CompanionError("Story manifest is missing required runtime logical files")
             languages = _object(manifest.get("languages"), "story language groups")
             if not languages:
                 raise CompanionError("Story manifest has no language groups")
+            if set(_STORY_REQUIRED_LOCALES) - set(languages):
+                raise CompanionError("Story manifest is missing a required language group")
+            runtime_languages = {}
             for locale, group in languages.items():
-                if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}", locale):
+                if not isinstance(locale, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}", locale):
                     raise CompanionError("Invalid story locale")
                 _object(group, "story language group", ("files",))
-                self._site_manifest_files({"files": group["files"]}, used_assets, "story language", prefix)
+                language_files = self._site_manifest_files({"files": group["files"]}, used_assets, "story language", prefix)
+                if locale in _STORY_REQUIRED_LOCALES and set(_STORY_LANGUAGE_FILES) - set(language_files):
+                    raise CompanionError("Story language is missing required UI logical files")
+                if locale in _STORY_REQUIRED_LOCALES:
+                    runtime_languages[locale] = language_files
+            self._story_runtime_contract(story_files, runtime_languages)
             models = _object(manifest.get("models", {}), "story model references")
             for model_id, model_path in models.items():
                 if not isinstance(model_id, str) or model_ids.get(model_id) != model_path:

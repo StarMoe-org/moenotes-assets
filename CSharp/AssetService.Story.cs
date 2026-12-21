@@ -25,7 +25,7 @@ public sealed partial class AssetService
     internal sealed record PlayerStoryArtifact(Artifact Artifact, byte[] Bytes);
     internal sealed record PlayerStoryResourceExport(AdvStory.Resource Resource, PlayerStoryArtifact[] Artifacts);
     internal sealed record PlayerStoryDocument(PlayerStoryPlan Plan, AdvStory.Episode Episode,
-        PlayerStoryResourceExport[]? ResourceExports = null);
+        PlayerStoryResourceExport[]? ResourceExports = null, PlayerStoryRuntime? Runtime = null);
     internal sealed record PlayerStorySiteResult(int StoryCount, int StoryModels);
 
     /// <summary>Plans every MasterAdv episode against its own pinned region/locale catalog.</summary>
@@ -74,10 +74,11 @@ public sealed partial class AssetService
     private static void AddStoryBundles(Catalog catalog, string key, Dictionary<uint, Location> locations)
     {
         var closure = catalog.Closure(key);
-        var local = closure.Where(location => !Catalog.IsRemote(location.Internal)).ToArray();
+        static bool Downloadable(Location location) => Catalog.IsRemote(location.Internal) || Catalog.IsAddressablesRuntime(location.Internal);
+        var local = closure.Where(location => !Downloadable(location)).ToArray();
         Require(local.All(location => location.Internal.EndsWith("/shared_monoscripts.bundle", StringComparison.Ordinal)),
             $"Unsupported local story dependency for {key}");
-        foreach (var location in closure.Where(location => Catalog.IsRemote(location.Internal))) locations.TryAdd(location.Id, location);
+        foreach (var location in closure.Where(Downloadable)) locations.TryAdd(location.Id, location);
     }
 
     private static JsonObject? StoryTitle(Dictionary<string, JsonArray> master, JsonObject row)
@@ -164,10 +165,11 @@ public sealed partial class AssetService
     {
         _ = source.Catalog.Target(resource.Address);
         var closure = source.Catalog.Closure(resource.Address);
-        var local = closure.Where(location => !Catalog.IsRemote(location.Internal)).ToArray();
+        static bool Downloadable(Location location) => Catalog.IsRemote(location.Internal) || Catalog.IsAddressablesRuntime(location.Internal);
+        var local = closure.Where(location => !Downloadable(location)).ToArray();
         Require(local.All(location => location.Internal.EndsWith("/shared_monoscripts.bundle", StringComparison.Ordinal)),
             $"Unsupported local story resource dependency {resource.Kind}/{resource.Address}");
-        var locations = closure.Where(location => Catalog.IsRemote(location.Internal)).ToArray();
+        var locations = closure.Where(Downloadable).ToArray();
         Require(locations.Length > 0, $"No downloadable story resource bundles {resource.Kind}/{resource.Address}");
         return locations;
     }
@@ -205,16 +207,24 @@ public sealed partial class AssetService
             var artifacts = new List<PlayerStoryArtifact>(files.Length);
             foreach (var file in files)
             {
-                Require(file.Bytes > 0 && file.Name.Length > 0 && file.Name == Path.GetFileName(file.Name) &&
-                    !file.Name.Contains('/') && !file.Name.Contains('\\') && file.Name is not "." and not "..",
+                var nestedPng = IsRuntimePngArtifact(file.Name);
+                Require(file.Bytes > 0 && file.Name.Length > 0 &&
+                    (nestedPng || file.Name == Path.GetFileName(file.Name) && !file.Name.Contains('/') && !file.Name.Contains('\\')) &&
+                    file.Name is not "." and not "..",
                     $"Invalid story resource artifact {resource.Kind}/{resource.Address}");
-                var path = Path.Combine(output, file.Name);
-                Require(File.Exists(path) && !File.GetAttributes(path).HasFlag(FileAttributes.ReparsePoint),
+                if (nestedPng) Require(file.MediaType == "image/png",
+                    $"Invalid story resource PNG MIME {resource.Kind}/{resource.Address}/{file.Name}");
+                var path = Path.GetFullPath(Path.Combine(output, file.Name.Replace('/', Path.DirectorySeparatorChar)));
+                var outputRoot = Path.GetFullPath(output) + Path.DirectorySeparatorChar;
+                Require(path.StartsWith(outputRoot, StringComparison.OrdinalIgnoreCase) && File.Exists(path) &&
+                    !File.GetAttributes(path).HasFlag(FileAttributes.ReparsePoint),
                     $"Missing story resource artifact {resource.Kind}/{resource.Address}/{file.Name}");
                 var bytes = await File.ReadAllBytesAsync(path, token);
                 var digest = Convert.ToHexStringLower(SHA256.HashData(bytes));
                 Require(bytes.LongLength == file.Bytes && digest == file.Sha256,
                     $"Story resource artifact digest mismatch {resource.Kind}/{resource.Address}/{file.Name}");
+                if (nestedPng) Require(file.Name == $"assets/{digest}.png",
+                    $"Story resource PNG is not content-addressed {resource.Kind}/{resource.Address}/{file.Name}");
                 artifacts.Add(new(file, bytes));
             }
             return new(resource, [.. artifacts]);
@@ -428,9 +438,11 @@ public sealed partial class AssetService
             Require(names.Add(name) && item.Bytes.LongLength == artifact.Bytes && artifact.Bytes > 0 &&
                 artifact.Sha256 == Convert.ToHexStringLower(SHA256.HashData(item.Bytes)),
                 $"Invalid story resource artifact descriptor {resource.Kind}/{resource.Address}/{name}");
-            var stored = writer.Put($"resource-blobs/{kind}/{id}/{name}", item.Bytes);
+            var stored = writer.Put(name.StartsWith("assets/", StringComparison.Ordinal)
+                ? name : $"resource-blobs/{kind}/{id}/{name}", item.Bytes);
             Require((string?)stored["asset"] is { Length: > 0 } asset &&
-                asset.StartsWith("assets/", StringComparison.Ordinal) && asset[7..].StartsWith(artifact.Sha256, StringComparison.Ordinal),
+                asset.StartsWith("assets/", StringComparison.Ordinal) && asset[7..].StartsWith(artifact.Sha256, StringComparison.Ordinal) &&
+                (!name.StartsWith("assets/", StringComparison.Ordinal) || asset == name),
                 $"Story resource artifact content address mismatch {resource.Kind}/{resource.Address}/{name}");
             artifacts.Add(new PyObject
             {
@@ -511,10 +523,17 @@ public sealed partial class AssetService
                 var primary = available.FirstOrDefault(document => document.Plan.Source.Snapshot.Locale == preferredLocale) ?? available[0];
                 var advId = group.Key;
                 foreach (var document in available) ValidatePlayerStoryDocument(document.Episode, document.ResourceExports ?? []);
+                var runtime = primary.Runtime ?? throw new InvalidDataException(
+                    $"Story {advId} has no C# runtime producer output for {primary.Plan.Source.Region}/{primary.Plan.Source.Snapshot.Locale}");
                 var common = new PyObject
                 {
-                    [$"story/{advId}.json"] = writer.PutJson($"story/{advId}.json", primary.Episode.Document())
+                    ["episode.json"] = writer.PutJson($"story/{advId}-episode.json", primary.Episode.Document()),
+                    [$"story/{advId}.json"] = writer.PutJson($"story/{advId}.json", primary.Episode.Document()),
+                    ["scene.json"] = writer.PutJson($"story/{advId}-scene.json", runtime.Scene),
+                    ["ui/ui.json"] = writer.PutJson($"story/{advId}-ui.json", runtime.Ui)
                 };
+                foreach (var (logicalPath, descriptor) in PutProductionStoryRuntimeArtifacts(writer, runtime))
+                    common[logicalPath] = descriptor;
                 var resourceDocuments = new Dictionary<string, byte[]>(StringComparer.Ordinal);
                 foreach (var document in available)
                 {
@@ -538,15 +557,21 @@ public sealed partial class AssetService
                 foreach (var language in ProductionStoryLanguages)
                 {
                     var localized = available.FirstOrDefault(document => document.Plan.Source.Snapshot.Locale == language) ?? primary;
+                    if (!runtime.Fonts.TryGetValue(language, out var fonts) ||
+                        !runtime.Languages.TryGetValue(language, out var languageDocument))
+                        throw new InvalidDataException($"Story {advId} runtime language producer output is incomplete for {language}");
                     var own = new PyObject
                     {
                         ["text.json"] = writer.PutJson($"story/{advId}-{language}-text.json",
-                            ProductionStoryLanguage(localized.Episode, language, localized.Plan.Source.Snapshot.Locale))
+                            ProductionStoryLanguage(localized.Episode, language, localized.Plan.Source.Snapshot.Locale)),
+                        ["ui/fonts.json"] = writer.PutJson($"story/{advId}-{language}-fonts.json", fonts),
+                        ["ui/languages.json"] = writer.PutJson($"story/{advId}-{language}-languages.json", languageDocument)
                     };
                     languageGroups[language] = new PyObject { ["files"] = own };
                 }
 
                 var modelRefs = new PyObject();
+                var runtimeModelRefs = new PyObject();
                 foreach (var document in available)
                 foreach (var resource in document.Episode.Resources)
                 {
@@ -558,15 +583,43 @@ public sealed partial class AssetService
                     Require((string?)modelManifest["id"] == model.Id && (string?)modelManifest["key"] == resource.Address && modelManifest["files"]?[Live2DModel.Index] != null,
                         $"Story {advId} references a mismatched Live2D model {resource.Address}");
                     modelRefs[model.Id] = $"models/{model.Id}.json";
+                    if (runtimeModelRefs.TryGetValue(resource.Address, out var existingModel))
+                        Require((string?)existingModel == model.Id, $"Story {advId} maps a model address inconsistently {resource.Address}");
+                    else runtimeModelRefs[resource.Address] = model.Id;
                     regionStoryModels.Add(model.Id);
                     storyModels.Add(region + ":" + model.Id);
+                }
+                var audioProjection = BuildStoryAudioProjection(primary.Episode, primary.ResourceExports ?? [], writer);
+                foreach (var (logicalPath, descriptor) in audioProjection.Files)
+                {
+                    if (common.TryGetValue(logicalPath, out var existing))
+                        Require(AdvStory.CanonicalJson(existing).AsSpan().SequenceEqual(AdvStory.CanonicalJson(descriptor)),
+                            $"Story {advId} has a conflicting logical audio file {logicalPath}");
+                    else common[logicalPath] = descriptor;
+                }
+                var runtimeIndex = AdvStory.BuildStoryIndex(primary.Episode, runtimeModelRefs, audioProjection.Audio);
+                common["story.json"] = writer.PutJson($"story/{advId}-index.json", runtimeIndex);
+                var primaryLocale = primary.Plan.Source.Snapshot.Locale;
+                if (!runtime.Fonts.TryGetValue(primaryLocale, out var primaryFonts) ||
+                    !runtime.Languages.TryGetValue(primaryLocale, out var primaryLanguage))
+                    throw new InvalidDataException($"Story {advId} has no primary runtime locale documents {primaryLocale}");
+                StoryRuntime.ValidateStoryRuntime(runtimeIndex, runtime.Scene, runtime.Ui, primaryFonts, primaryLanguage);
+                Require(new[] { "story.json", "episode.json", "scene.json", "ui/ui.json" }.All(common.ContainsKey),
+                    $"Story {advId} common runtime file map is incomplete");
+                foreach (var language in ProductionStoryLanguages)
+                {
+                    var groupFiles = UnityTree.Obj(languageGroups[language])["files"] as PyObject
+                        ?? throw new InvalidDataException($"Story {advId} language files missing for {language}");
+                    Require(new[] { "ui/fonts.json", "ui/languages.json" }.All(groupFiles.ContainsKey),
+                        $"Story {advId} runtime language file map is incomplete for {language}");
                 }
                 var languages = ProductionStoryLanguages;
                 var facts = AdvStory.StoryFacts(primary.Episode, primary.Plan.Source.Snapshot.Locale, languages,
                     StoryGroupFacts(available));
                 var manifestPath = $"stories/{advId}.json";
                 _ = writer.WriteManifest(advId, facts, common, languageGroups, modelRefs,
-                    new AdvStory.ManifestOptions(primary.Plan.Source.Snapshot.Locale));
+                    new AdvStory.ManifestOptions(primary.Plan.Source.Snapshot.Locale, Audio: audioProjection.Audio.Count > 0,
+                        AudioFormat: audioProjection.Audio.Count > 0 ? "aac" : null), motionSync: AdvStory.NeedsMotionSync(primary.Episode));
                 var titles = UnityTree.Obj(facts["titles"]);
                 var commonBytes = common.Sum(pair => UnityTree.Long(UnityTree.Obj(pair.Value)["size"]));
                 var languageSizes = new PyObject();
@@ -754,12 +807,20 @@ public sealed partial class AssetService
                 && (string?)manifest["root"] == expectedRoot,
                 $"Invalid production story manifest {path}");
             var commonFiles = manifest["files"]!.AsObject();
+            Require(new[] { "story.json", "episode.json", "scene.json", "ui/ui.json" }.All(commonFiles.ContainsKey),
+                $"Story common runtime files are incomplete {path}");
             VerifyStoryFileMap(writer, commonFiles);
             VerifyStoryResourceDescriptors(writer, commonFiles, expectedId);
             var languageNodes = manifest["languages"]?.AsObject() ?? throw new InvalidDataException($"Missing story language groups {path}");
             Require(ProductionStoryLanguages.All(languageNodes.ContainsKey), $"Story language group incomplete {path}");
-            foreach (var group in languageNodes.Select(pair => pair.Value?.AsObject() ?? throw new InvalidDataException("Invalid story language group")))
-                VerifyStoryFileMap(writer, group["files"]?.AsObject() ?? throw new InvalidDataException("Missing story language files"));
+            foreach (var language in ProductionStoryLanguages)
+            {
+                var group = languageNodes[language]?.AsObject() ?? throw new InvalidDataException("Invalid story language group");
+                var languageFiles = group["files"]?.AsObject() ?? throw new InvalidDataException("Missing story language files");
+                Require(new[] { "ui/fonts.json", "ui/languages.json" }.All(languageFiles.ContainsKey),
+                    $"Story runtime language files are incomplete {path}/{language}");
+                VerifyStoryFileMap(writer, languageFiles);
+            }
             foreach (var (modelId, modelPath) in manifest["models"]?.AsObject() ?? new JsonObject())
             {
                 var relative = modelPath?.GetValue<string>() ?? "";
@@ -809,9 +870,10 @@ public sealed partial class AssetService
                     var bytes = UnityTree.Long(artifact["bytes"]);
                     var sha256 = UnityTree.Str(artifact["sha256"]);
                     var asset = UnityTree.Str(artifact["asset"]);
-                    Require(Path.GetFileName(name) == name && artifactNames.Add(name) && label.Length > 0 && mime.Length > 0 &&
-                        bytes > 0 && sha256.Length == 64 && sha256.All(c => char.IsAsciiHexDigit(c) && !char.IsAsciiLetterUpper(c)),
-                        $"Invalid story resource artifact descriptor {descriptorPath}");
+                    var rootPng = IsRuntimePngArtifact(name);
+                    Require((rootPng || Path.GetFileName(name) == name) && artifactNames.Add(name) && label.Length > 0 && mime.Length > 0 &&
+                        bytes > 0 && sha256.Length == 64 && sha256.All(c => char.IsAsciiHexDigit(c) && !char.IsAsciiLetterUpper(c)) &&
+                        (!rootPng || asset == name && mime == "image/png"), $"Invalid story resource artifact descriptor {descriptorPath}");
                     var content = writer.Read(new PyObject { ["asset"] = asset, ["size"] = bytes });
                     Require(Convert.ToHexStringLower(SHA256.HashData(content)) == sha256,
                         $"Story resource artifact hash mismatch {descriptorPath}");

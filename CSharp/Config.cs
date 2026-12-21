@@ -242,6 +242,13 @@ public sealed record Config
     public Uri AssetUri(string id)
     {
         Require(!id.Any(c => "\\%?#".Contains(c)) && !id.Split('/').Any(p => p is "." or ".."), "Unsafe asset URL");
+        if (id.StartsWith(Catalog.AddressablesRuntimePath, StringComparison.Ordinal))
+        {
+            var relative = id[Catalog.AddressablesRuntimePath.Length..];
+            Require(relative.Length > 0 && relative.StartsWith("Android/", StringComparison.Ordinal) &&
+                relative.Split('/').All(p => p.Length > 0 && p is not ("." or "..")), "Unsafe Addressables runtime asset path");
+            return new Uri(Root().AbsoluteUri.TrimEnd('/') + "/asset/" + relative);
+        }
         Require(Uri.TryCreate(id, UriKind.Absolute, out var uri) && uri.Scheme is "http" or "https", "Unsupported local dependency");
         var at = uri!.AbsolutePath.IndexOf("/asset/Android/", StringComparison.Ordinal);
         Require(at >= 0, "Asset path missing");

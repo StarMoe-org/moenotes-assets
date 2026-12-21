@@ -174,12 +174,52 @@ def story_site_tree(root, prefix=""):
     model_bytes = sum(record["size"] for record in model_files.values())
     write(root, prefix + "models.json", encode(dict(format=2, models=[dict(id="m", manifest="models/m.json", key=model_key,
                                                                              files=len(model_files), bytes=model_bytes)])))
-    episode_part = site_asset(root, b"1", prefix=prefix)
-    story_files = {"episode.json": {"parts": [["episode", episode_part["asset"], 1]], "size": len(b'{"episode":1}')}}
-    language_files = {"ui/ui.json": site_asset(root, b'{"title":"Fixture"}', "json", "gz", prefix=prefix)}
+    story_json = {
+        "advId": 1, "episode": "episode.json", "scene": "scene.json", "ui": "ui/ui.json",
+        "models": {}, "audio": {}, "frames": None, "effects": None, "postEffects": None,
+        "stills": None, "talkWindows": None, "chat": None, "videos": None,
+    }
+    episode_json = {
+        "advId": 1, "asset": "fixture", "commandCount": 0, "commands": [], "text": {},
+        "sounds": {}, "cuesheets": {}, "videos": {}, "resources": [],
+        "master": {"_id": 1, "_advEpisodeAsset": "fixture", "_titleTextId": "", "_playbackMode": 0},
+        "title": None,
+    }
+    scene_json = {
+        "cameraManager": {"nodes": [{"path": "CameraManager/MainCamera", "components": [{"type": "Camera"}]}]},
+        "characterField": {}, "backgroundField": {}, "globalVolume": {},
+        "settings": {"playerSettings": {}, "masterIdSettings": {}}, "stages": {},
+        "resources": {}, "postTextures": {"Renderer": {"filmGrainTex": []}},
+        "shaders": {"index": "shaders/index.json", "cameraRenderers": ["Renderer"]},
+    }
+    ui_json = {"nodes": [{"path": "UIAdvWidget/FrontCanvas"}, {"path": "UIAdvWidget/AdvLetterBoxCanvas"}],
+               "sprites": {}, "textures": {}, "materials": {}, "materialKeywords": {}, "clips": {},
+               "controllers": {}, "transitions": {}, "shaders": {"index": "shaders/ui.json"},
+               "letterBoxSprite": None, "dotween": {}, "widget": {}, "videoAndStillCamera": None,
+               "uiCamera": None, "videoAndStillScreenImage": None, "chatWidget": None, "dialogs": {},
+               "frontCanvasOrder": []}
+    story_files = {
+        "story.json": site_asset(root, encode(story_json), prefix=prefix),
+        "episode.json": site_asset(root, encode(episode_json), prefix=prefix),
+        "scene.json": site_asset(root, encode(scene_json), prefix=prefix),
+        "ui/ui.json": site_asset(root, encode(ui_json), prefix=prefix),
+    }
+    languages = {}
+    fields = {"ja": "japanese", "en": "english", "zh-Hant": "traditionalChinese", "zh-Hans": "simplifiedChinese", "ko": "korean"}
+    for locale in ("ja", "en", "zh-Hant", "zh-Hans", "ko"):
+        fonts = {"format": "ournotes.story-fonts/1", "language": locale, "source": "open", "fonts": {},
+                 "textures": {}, "materials": {}, "materialKeywords": {}, "texts": {},
+                 "coverage": {"characters": 0, "missing": []}}
+        language = {"format": "ournotes.story-language/1", "language": locale,
+                    "mode": ("ja", "en", "zh-Hant", "zh-Hans", "ko").index(locale),
+                    "field": fields[locale], "lineSpacing": 0, "fonts": "open", "roles": {}}
+        languages[locale] = {"files": {
+            "ui/fonts.json": site_asset(root, encode(fonts), "json", "gz", prefix=prefix),
+            "ui/languages.json": site_asset(root, encode(language), "json", prefix=prefix),
+        }}
     story_manifest = dict(format="ournotes.story-manifest/2", root="../", advId=1,
                           story={"advId": 1, "titles": {"en": "Fixture"}}, models={"m": "models/m.json"},
-                          files=story_files, languages={"en": {"files": language_files}})
+                          files=story_files, languages=languages)
     write(root, prefix + "stories/1.json", encode(story_manifest))
     write(root, prefix + "stories.json", encode(dict(format="ournotes.stories/1", stories=[
         dict(id="1", advId=1, manifest="stories/1.json")])))
@@ -244,6 +284,45 @@ class CompanionTests(unittest.TestCase):
         self.assertEqual(metadata["roots"], ["stories.json"])
         self.assertTrue(any(name.endswith(".json.gz") for name in hashes))
 
+    def test_story_site_rejects_each_missing_required_runtime_logical_file(self):
+        required = [(None, logical) for logical in ("story.json", "episode.json", "scene.json")]
+        required.extend((locale, logical)
+                        for locale in ("ja", "en", "zh-Hant", "zh-Hans", "ko")
+                        for logical in ("ui/fonts.json", "ui/languages.json"))
+        for locale, logical in required:
+            label = f"{locale}/{logical}" if locale else logical
+            with self.subTest(missing=label), tempfile.TemporaryDirectory(dir=self.base) as tmp:
+                root = Path(tmp)
+                story_site_tree(root)
+                manifest_path = root / "stories/1.json"
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                file_map = manifest["files"] if locale is None else manifest["languages"][locale]["files"]
+                entry = file_map.pop(logical)
+                asset_paths = ([entry["asset"]] if "asset" in entry
+                               else [part[1] for part in entry["parts"]])
+                for asset_path in asset_paths:
+                    (root / asset_path).unlink()
+                write(root, "stories/1.json", encode(manifest))
+                with self.assertRaisesRegex(CompanionError, "missing required"):
+                    companions.verify(root)
+
+    def test_story_site_requires_each_committed_language_group(self):
+        for locale in ("ja", "en", "zh-Hant", "zh-Hans", "ko"):
+            with self.subTest(missing=locale), tempfile.TemporaryDirectory(dir=self.base) as tmp:
+                root = Path(tmp)
+                story_site_tree(root)
+                manifest_path = root / "stories/1.json"
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                dropped = manifest["languages"].pop(locale)
+                for entry in dropped["files"].values():
+                    asset_paths = ([entry["asset"]] if "asset" in entry
+                                   else [part[1] for part in entry["parts"]])
+                    for asset_path in asset_paths:
+                        (root / asset_path).unlink()
+                write(root, "stories/1.json", encode(manifest))
+                with self.assertRaisesRegex(CompanionError, "missing a required language group"):
+                    companions.verify(root)
+
     def test_tw_and_jp_story_roots_are_independent_and_allow_same_model_ids(self):
         story_site_tree(self.source)
         story_site_tree(self.source, "jp/")
@@ -253,8 +332,8 @@ class CompanionTests(unittest.TestCase):
         self.assertEqual(metadata["roots"], ["jp/stories.json", "stories.json"])
         self.assertEqual(metadata["counts"]["stories"], 2)
         self.assertEqual(metadata["counts"]["models"], 2)
-        self.assertEqual(sum(name.startswith("assets/") for name in hashes), 7)
-        self.assertEqual(sum(name.startswith("jp/assets/") for name in hashes), 7)
+        self.assertEqual(sum(name.startswith("assets/") for name in hashes), 19)
+        self.assertEqual(sum(name.startswith("jp/assets/") for name in hashes), 19)
 
     def test_story_roots_reject_cross_root_asset_refs_and_jp_orphans(self):
         with tempfile.TemporaryDirectory(dir=self.base) as tmp:

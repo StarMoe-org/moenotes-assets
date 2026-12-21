@@ -247,6 +247,7 @@ public sealed partial class AssetService
                 }
                 catch (Exception error) when (!ct.IsCancellationRequested) { throw PlayerFailure(plan.Source, $"story/{plan.AdvId}", error); }
             });
+            storyDocuments = [.. await BuildProductionStoryRuntimes(storyDocuments, token)];
             var japanStoryModels = await BuildProductionJpStoryModels(storyDocuments, japan, token);
             var stories = WriteProductionStories(ChartSiteRoot, storyDocuments, models, japanStoryModels);
             VerifyNoRawPlayerApk(ChartSiteRoot, international.Sha256, japan.Sha256);

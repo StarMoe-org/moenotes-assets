@@ -18,7 +18,8 @@ public class PipelineTests
     public void UrlAndTomlBoundaries()
     {
         var c = new Config { CdnRoot = "https://cdn.invalid/prod" }; c.Validate(); Assert.Equal("https://cdn.invalid/prod/asset/Android/a", c.AssetUri("https://dummy.net/asset/Android/a").AbsoluteUri);
-        foreach (var id in new[] { "file:///a", "https://dummy.net/asset/Android/../x", "https://dummy.net/asset/Android/%2e%2e/x", "https://dummy.net/asset/Android/a?x=1" }) Assert.Throws<InvalidDataException>(() => c.AssetUri(id));
+        Assert.Equal("https://cdn.invalid/prod/asset/Android/emb.bundle", c.AssetUri("{UnityEngine.AddressableAssets.Addressables.RuntimePath}/Android/emb.bundle").AbsoluteUri);
+        foreach (var id in new[] { "file:///a", "https://dummy.net/asset/Android/../x", "https://dummy.net/asset/Android/%2e%2e/x", "https://dummy.net/asset/Android/a?x=1", "{UnityEngine.AddressableAssets.Addressables.RuntimePath}/Windows/emb.bundle", "{UnityEngine.AddressableAssets.Addressables.RuntimePath}/Android/../x" }) Assert.Throws<InvalidDataException>(() => c.AssetUri(id));
         using var dir = new TempDirectory(); var path = Path.Combine(dir.Path, "config.toml"); File.WriteAllText(path, "cdn_root = \"https://cdn.invalid/prod\" # comment\nworkers = 3\ncri_key = 8594927479\n"); Assert.Equal(3, Config.Load(path).Workers);
         File.AppendAllText(path, "typo = 2\n"); Assert.Throws<System.Text.Json.JsonException>(() => Config.Load(path));
     }

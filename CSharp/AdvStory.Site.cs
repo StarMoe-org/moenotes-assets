@@ -33,6 +33,68 @@ public static partial class AdvStory
         };
     }
 
+    /// <summary>Builds the StorySession file index; media document paths are supplied only when their exporters ran.</summary>
+    public static PyObject BuildStoryIndex(Episode episode, PyObject models, PyObject audio, PyObject? mediaPaths = null)
+    {
+        Require(episode.AdvId > 0, "Invalid runtime story id");
+        var modelRefs = new PyObject();
+        foreach (var (address, value) in models.OrderBy(pair => pair.Key, StringComparer.Ordinal))
+        {
+            _ = RequirePath(address);
+            Require(address.StartsWith("Character/Live2D/", StringComparison.Ordinal) && value is string id &&
+                id.Length > 0 && id.All(c => char.IsAsciiLetterLower(c) || char.IsAsciiDigit(c) || c == '_'),
+                "Invalid runtime story model reference");
+            modelRefs[address] = value;
+        }
+        var audioRefs = new PyObject();
+        foreach (var (sheet, value) in audio.OrderBy(pair => pair.Key, StringComparer.Ordinal))
+        {
+            Require(sheet.Length > 0 && !sheet.Contains('/') && value is string, "Invalid runtime story audio reference");
+            var path = RequirePath(UnityTree.Str(value));
+            audioRefs[sheet] = path;
+        }
+        var media = new PyObject();
+        foreach (var field in new[] { "frames", "effects", "postEffects", "stills", "talkWindows", "chat", "videos" })
+        {
+            var value = mediaPaths?.Get(field);
+            if (value is string path) media[field] = RequirePath(path);
+            else
+            {
+                Require(value == null, $"Invalid runtime story media reference {field}");
+                media[field] = null;
+            }
+        }
+        var requiredMedia = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var command in episode.Commands)
+        {
+            if (Truthy(command.Get("IgnoreData"))) continue;
+            switch (command.Get("cmd") as string)
+            {
+                case "Frame": requiredMedia.Add("frames"); break;
+                case "Effect": requiredMedia.Add("effects"); break;
+                case "PostEffect": requiredMedia.Add("postEffects"); break;
+                case "Still": requiredMedia.Add("stills"); break;
+                case "ChatWindow":
+                case "ChatTalk":
+                case "ChatStamp":
+                case "ChatRead":
+                case "ChatTyping": requiredMedia.Add("chat"); break;
+                case "Movie":
+                case "Clip": requiredMedia.Add("videos"); break;
+            }
+        }
+        foreach (var field in requiredMedia)
+            Require(media[field] is string, $"Story command requires an exported {field}.json logical file");
+        return new PyObject
+        {
+            ["advId"] = episode.AdvId, ["episode"] = "episode.json", ["scene"] = "scene.json", ["ui"] = "ui/ui.json",
+            ["models"] = modelRefs, ["audio"] = audioRefs,
+            ["frames"] = media["frames"], ["effects"] = media["effects"], ["postEffects"] = media["postEffects"],
+            ["stills"] = media["stills"], ["talkWindows"] = media["talkWindows"], ["chat"] = media["chat"],
+            ["videos"] = media["videos"], ["crilips"] = null,
+        };
+    }
+
     /// <summary>
     /// A story-site manifest from already-exported common/per-language files. This is deliberately not an exporter for
     /// scene/UI/CRI media: the caller must provide every playable document and must not label an episode-only worker

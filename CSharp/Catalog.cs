@@ -7,6 +7,8 @@ public sealed record BundleOptions(string Hash, string BundleName, uint Crc, lon
 public sealed record Location(uint Id, string Key, string Internal, string Provider, string ResourceType, List<uint> Dependencies, BundleOptions? Options);
 public sealed class Catalog
 {
+    public const string AddressablesRuntimePath = "{UnityEngine.AddressableAssets.Addressables.RuntimePath}/";
+    public static bool IsAddressablesRuntime(string id) => id.StartsWith(AddressablesRuntimePath, StringComparison.Ordinal);
     public static bool IsRemote(string id) => id.StartsWith(JpAssetSource.Placeholder, StringComparison.Ordinal) ||
         Uri.TryCreate(id, UriKind.Absolute, out var uri) && uri.Scheme is "http" or "https";
     public const string Crypt = "Fwk.Crypt.AssetBundleCryptProvider";

@@ -355,7 +355,15 @@ public sealed partial class AssetService : IAsyncDisposable
             Require(options.Size > 0 && options.Size <= Config.InputBytes, "Input size budget");
             directory = Path.Combine(Config.DataDir, "tmp", "download-" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(directory);
             var path = Path.Combine(directory, "payload");
-            var uri = snapshot.Assets?.AssetUri(location.Internal) ?? (Config with { CdnRoot = snapshot.CdnRoot }).AssetUri(location.Internal);
+            Uri uri;
+            if (snapshot.Assets != null && Catalog.IsAddressablesRuntime(location.Internal))
+            {
+                var relative = location.Internal[Catalog.AddressablesRuntimePath.Length..];
+                Require(relative.StartsWith("Android/", StringComparison.Ordinal) && relative.Length > "Android/".Length,
+                    "Invalid JP Addressables runtime asset path");
+                uri = snapshot.Assets.AssetUri(JpAssetSource.Placeholder + relative["Android/".Length..]);
+            }
+            else uri = snapshot.Assets?.AssetUri(location.Internal) ?? (Config with { CdnRoot = snapshot.CdnRoot }).AssetUri(location.Internal);
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token); timeout.CancelAfter(TimeSpan.FromSeconds(Config.DownloadTimeoutSecs));
             if (updaterSession != null) Interlocked.Increment(ref updaterSession.Downloads);
             using var response = await SendAsset(uri, snapshot.Assets, false, timeout.Token);
