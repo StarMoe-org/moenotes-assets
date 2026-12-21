@@ -17,6 +17,9 @@ REPOSITORY = "https://github.com/StarMoe-org/moenotes-masterdata.git"
 REGIONS = {"tw": "hk-tw-mo", "en": "en", "kr": "kr", "jp": "jp"}
 VERSION_URL = "https://metadata.bdon.moe/current_version.json"
 DOCUMENT_LIMIT = 8 << 20
+STORY_TABLES = ("MasterAdv", "MasterAdvChat", "MasterCharacter", "MasterCharacterFriendship", "MasterHomeSpot",
+                "MasterStoryChapter", "MasterStoryEpisode", "MasterStoryFriendshipEpisode",
+                "MasterStoryHomeSpotTapTalkEpisode", "MasterStoryLiveResultEpisode", "MasterText")
 
 
 class PrepareError(RuntimeError):
@@ -52,8 +55,9 @@ def data_path_for(entry: dict, slug: str) -> str:
     return value
 
 
-def sparse_paths(document: dict, tables=None) -> list[str]:
-    tables = tuple(tables if tables is not None else musicdata.tables_of(True, False))
+def sparse_paths(document: dict, tables=None, *, include_stories: bool = False) -> list[str]:
+    selected = tuple(tables if tables is not None else (*musicdata.tables_of(True, False), "MasterCharacterCostume"))
+    tables = tuple(dict.fromkeys((*selected, *(STORY_TABLES if include_stories else ()))))
     if type(document.get("schema_version")) is not int or document["schema_version"] != 1:
         raise PrepareError("Unsupported MasterData current_version schema")
     regions = document.get("regions")
@@ -73,8 +77,11 @@ def sparse_paths(document: dict, tables=None) -> list[str]:
     return sorted(paths)
 
 
-def checkout_sparse(root: Path, document: dict) -> list[str]:
-    paths = sparse_paths(document)
+def checkout_sparse(root: Path, document: dict, *, include_stories: bool = False) -> list[str]:
+    paths = sparse_paths(document, include_stories=include_stories)
+    # Masterdata files are content-addressed; Git's Windows autocrlf must not rewrite their bytes.
+    run_git("-C", str(root), "config", "core.autocrlf", "false")
+    run_git("-C", str(root), "config", "core.eol", "lf")
     run_git("-C", str(root), "sparse-checkout", "init", "--no-cone")
     run_git("-C", str(root), "sparse-checkout", "set", "--no-cone", "--stdin",
             input_text="\n".join(paths) + "\n")
@@ -123,7 +130,7 @@ def run_git(*args: str, cwd: Path | None = None, input_text: str | None = None) 
     return result.stdout.strip()
 
 
-def prepare(root: Path, version_url: str = VERSION_URL) -> dict:
+def prepare(root: Path, version_url: str = VERSION_URL, *, include_stories: bool = False) -> dict:
     root = root.absolute()
     if root.exists():
         if root.is_symlink() or not (root / ".git").is_dir():
@@ -138,7 +145,7 @@ def prepare(root: Path, version_url: str = VERSION_URL) -> dict:
 
     current = run_git("-C", str(root), "show", "HEAD:current_version.json")
     local = parse_document(current.encode("utf-8"), "cloned current_version.json")
-    paths = checkout_sparse(root, local)
+    paths = checkout_sparse(root, local, include_stories=include_stories)
     current_path = root / "current_version.json"
     if current_path.is_symlink() or not current_path.is_file():
         raise PrepareError("Sparse checkout is missing current_version.json")
@@ -152,9 +159,10 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--version-url", default=VERSION_URL)
+    parser.add_argument("--include-stories", action="store_true", help="include the nnnotes story and Live2D input tables")
     args = parser.parse_args(argv)
     try:
-        print(json.dumps(prepare(args.root, args.version_url), sort_keys=True))
+        print(json.dumps(prepare(args.root, args.version_url, include_stories=args.include_stories), sort_keys=True))
     except (PrepareError, OSError, ValueError) as error:
         print(f"MasterData prepare aborted ({type(error).__name__}): {error}", file=sys.stderr)
         return 2

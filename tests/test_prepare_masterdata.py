@@ -26,7 +26,17 @@ class PrepareMasterDataTests(unittest.TestCase):
         self.assertIn("/jp/MasterLiveMusic.json", paths)
         self.assertIn("/jp/MasterText.json", paths)
         self.assertNotIn("/hk-tw-mo/MasterAdv.json", paths)
-        self.assertEqual(len(paths), 1 + len(REGIONS) * (len(musicdata.tables_of(True, False)) + 1))
+        self.assertIn("/jp/MasterCharacterCostume.json", paths)
+        required = set(musicdata.tables_of(True, False)) | {"MasterCharacterCostume"}
+        self.assertEqual(len(paths), 1 + len(REGIONS) * (len(required) + 1))
+
+    def test_story_tables_are_added_only_when_requested(self):
+        paths = sparse_paths(self.document, include_stories=True)
+        self.assertIn("/hk-tw-mo/MasterAdv.json", paths)
+        self.assertIn("/hk-tw-mo/MasterAdvChat.json", paths)
+        self.assertIn("/jp/MasterStoryEpisode.json", paths)
+        self.assertIn("/jp/MasterStoryLiveResultEpisode.json", paths)
+        self.assertIn("/jp/MasterText.json", paths)
 
     def test_sparse_checkout_materializes_only_selected_masterdata_files(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -49,7 +59,13 @@ class PrepareMasterDataTests(unittest.TestCase):
                             "user.email=fixture@example.invalid", "commit", "-qm", "fixture"], check=True)
             clone = base / "clone"
             subprocess.run(["git", "clone", "-q", "--no-checkout", str(source), str(clone)], check=True)
+            subprocess.run(["git", "-C", str(clone), "config", "core.autocrlf", "true"], check=True)
             checkout_sparse(clone, {"schema_version": 1, "regions": regions})
+            self.assertEqual(subprocess.run(["git", "-C", str(clone), "config", "--get", "core.autocrlf"],
+                                            check=True, capture_output=True, text=True).stdout.strip(), "false")
+            git_manifest = subprocess.run(["git", "-C", str(clone), "show", "HEAD:hk-tw-mo/MasterManifest.json"],
+                                          check=True, capture_output=True).stdout
+            self.assertEqual((clone / "hk-tw-mo/MasterManifest.json").read_bytes(), git_manifest)
             self.assertTrue((clone / "current_version.json").is_file())
             self.assertTrue((clone / "hk-tw-mo/MasterManifest.json").is_file())
             self.assertTrue((clone / "hk-tw-mo/MasterLiveSettings.json").is_file())

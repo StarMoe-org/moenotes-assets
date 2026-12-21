@@ -4,7 +4,7 @@ import json
 import sys
 from pathlib import Path
 
-from . import player_site
+from . import companions, player_site
 from .assets import AssetPublication
 from .music_site import CATALOG, verified_music
 from .publication import (ROOT, ROOT_FORMAT, IntegrityError, Publication, checked_hash, digest, encode,
@@ -13,16 +13,32 @@ from .scores import ScorePublication
 from .storage import Conflict, LocalStore
 
 
-COLLECTIONS = (Publication, ScorePublication, AssetPublication)
+class CompanionPublication:
+    """Pinned-only adapter for snapshots staged by updater.companions."""
+
+    collection = "companions"
+
+    def __init__(self, store, *, revision=None):
+        self.store = store
+        self.revision = checked_hash(revision) if revision is not None else None
+        self.files = {}
+        self.metadata = {}
+        if self.revision is not None:
+            self.files, self.metadata = companions.restore(store, self.revision)
 
 
-def validate(jackets, scores, assets=None):
+COLLECTIONS = (Publication, ScorePublication, AssetPublication, CompanionPublication)
+
+
+def validate(jackets, scores, assets=None, companions=None):
     languages = scores.languages.keys()
     if not languages or languages != jackets.languages.keys():
         raise IntegrityError("Expected matching, nonempty jacket and score languages")
     for language in languages:
         verified_music(scores, jackets, language)
     validate_assets(scores, assets)
+    if companions is not None and companions.revision is None:
+        raise IntegrityError("Missing pinned companion revision")
 
 
 def validate_assets(scores, assets):
@@ -37,9 +53,20 @@ def validate_assets(scores, assets):
         assets.validate(assets.languages, verify=True, changed=False)
 
 
-def publish(store, rollback=None, *, player=None):
-    if rollback is not None and player is not None:
-        raise ValueError("Rollback always uses the player stored in the root")
+def validate_companion_transition(previous, current):
+    old_ui = set(previous.metadata.get("game_ui", {}))
+    new_ui = set(current.metadata.get("game_ui", {}))
+    old_counts = previous.metadata.get("counts", {})
+    new_counts = current.metadata.get("counts", {})
+    if not old_ui <= new_ui or (old_counts.get("recognition") and not new_counts.get("recognition")):
+        raise IntegrityError("Missing previously published companion family or region")
+
+
+def publish(store, rollback=None, *, player=None, player_revision=None, companions_revision=None):
+    if player is not None and player_revision is not None:
+        raise ValueError("Specify either a player directory or a staged player revision")
+    if rollback is not None and (player is not None or player_revision is not None or companions_revision is not None):
+        raise ValueError("Rollback always uses collections stored in the root")
     before = store.read(ROOT)
     previous, generation = root_pointer(before)
     if rollback is None:
@@ -51,6 +78,25 @@ def publish(store, rollback=None, *, player=None):
         refs = {name: pub.revision for name, pub in pubs.items()}
         if player is not None:
             refs["player"] = player_site.stage(store, player, prior.get("player"))
+        elif player_revision is not None:
+            player_revision = checked_hash(player_revision)
+            _, counts = player_site.restore(store, player_revision)
+            if prior.get("player"):
+                old_counts = player_site.restore(store, prior["player"])[1]
+                for kind in ("charts", "models", "apk_data"):
+                    if old_counts.get(kind) and not counts.get(kind):
+                        raise IntegrityError(f"Missing previously published player {kind}")
+            refs["player"] = player_revision
+        if companions_revision is not None:
+            companion = CompanionPublication(store, revision=companions_revision)
+            if prior.get("companions"):
+                validate_companion_transition(CompanionPublication(store, revision=prior["companions"]), companion)
+            refs["companions"] = companion.revision
+            pubs["companions"] = companion
+        elif prior.get("companions"):
+            companion = CompanionPublication(store, revision=prior["companions"])
+            refs["companions"] = companion.revision
+            pubs["companions"] = companion
         if not prior.keys() <= refs.keys():
             raise IntegrityError("Missing previously published collection")
         data = encode(dict(format=ROOT_FORMAT, collections=refs))
@@ -76,7 +122,10 @@ def publish(store, rollback=None, *, player=None):
             if root_collections(store, revision) != refs:
                 raise IntegrityError("Staged root differs from candidates")
         for pub in candidates:
-            pointer = store.read(pub.current)
+            current = getattr(pub, "current", None)
+            if current is None:
+                continue
+            pointer = store.read(current)
             if (pointer[1] if pointer else None) != pub.etag:
                 raise Conflict(f"{pub.collection} changed during verification")
     if revision != previous:
@@ -95,11 +144,15 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--rollback", metavar="SHA256", help="Revalidate and activate an immutable root revision")
     mode.add_argument("--player", type=Path, help="Pin a local format 2 player site in the root")
+    mode.add_argument("--player-revision", help="Pin a previously staged immutable player revision")
+    parser.add_argument("--companions-revision", help="Pin a previously staged companion snapshot")
     args = parser.parse_args()
     if not args.store.is_dir():
         parser.error("Expected an existing publication store")
     try:
-        print(json.dumps(publish(LocalStore(args.store), args.rollback, player=args.player), sort_keys=True))
+        print(json.dumps(publish(LocalStore(args.store), args.rollback, player=args.player,
+                                 player_revision=args.player_revision,
+                                 companions_revision=args.companions_revision), sort_keys=True))
     except Exception as error:
         print(f"Release aborted ({type(error).__name__}): {error}", file=sys.stderr)
         return 2

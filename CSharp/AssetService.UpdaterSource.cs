@@ -13,7 +13,7 @@ public sealed partial class AssetService
 
     private sealed class UpdaterSession
     {
-        public long Downloads, DownloadBytes, Extractions, ExtractRequests, FailedRequests;
+        public long Downloads, DownloadBytes, Extractions, ExtractRequests, FailedRequests, SkippedRequests;
         public bool FailureSummaryLogged;
         public string? Region, Locale, Scope, Converter;
         public Dictionary<string, long> Failures { get; } = new(StringComparer.Ordinal);
@@ -71,14 +71,23 @@ public sealed partial class AssetService
         updaterSession.FailureSummaryLogged = true;
         foreach (var (signature, count) in updaterSession.Failures.Where(pair => pair.Value > 3))
             Console.Error.WriteLine($"[asset-source] request.failed.summary group={LogField(signature)} suppressed={count - 3}");
-        Console.Error.WriteLine($"[asset-source] extract.summary requests={updaterSession.ExtractRequests} failed={updaterSession.FailedRequests} succeeded={updaterSession.ExtractRequests - updaterSession.FailedRequests}");
+        Console.Error.WriteLine($"[asset-source] extract.summary requests={updaterSession.ExtractRequests} failed={updaterSession.FailedRequests} succeeded={updaterSession.ExtractRequests - updaterSession.FailedRequests - updaterSession.SkippedRequests} skipped={updaterSession.SkippedRequests}");
     }
     private UpdaterSession? updaterSession;
     private const string AcbProfile = "csharp-acb-v1";
     private const string CuePrefix = "Cri/Sound/";
     private sealed record SourceRequest(string Action, string? Region = null, string? Locale = null, string? Key = null, string? Known = null,
         string Scope = "jackets", string[]? Keys = null, string? Prefix = null, string? Converter = null);
-    private sealed record SourceAsset(string Key, string Identity, string[] Dependencies, string Profile);
+    internal sealed record SourceAsset(string Key, string Identity, string[] Dependencies, string Profile, string? Converter = null);
+    internal sealed record CatalogAssetGroup(string Converter, SourceAsset[] Items);
+    internal sealed record CatalogInventory(Dictionary<string, int> Converters, Dictionary<string, List<string>> DelegatedKeys,
+        Dictionary<string, List<string>> SkippedKeys, Dictionary<string, string> Types)
+    {
+        public int CatalogKeys => Types.Count;
+        public int Assets => Converters.Values.Sum();
+        public Dictionary<string, int> Delegated => DelegatedKeys.ToDictionary(pair => pair.Key, pair => pair.Value.Count);
+        public Dictionary<string, int> Skipped => SkippedKeys.ToDictionary(pair => pair.Key, pair => pair.Value.Count);
+    }
     private sealed class SourceStageException(string stage, Exception inner) : Exception(stage, inner)
     {
         public string Stage { get; } = stage;
@@ -110,7 +119,6 @@ public sealed partial class AssetService
         var cueSheets = new Dictionary<string, object>(StringComparer.Ordinal);
         Snapshot? snapshot = null;
         Catalog? catalog = null;
-        string? converter = null;
         var scores = false;
         while (await input.ReadLineAsync() is { } line)
         {
@@ -131,9 +139,9 @@ public sealed partial class AssetService
                         updaterSession.Scope = request.Scope;
                         updaterSession.Converter = request.Converter;
                         stage = "plan.metadata";
-                        Require(request.Scope == "jackets" || (!jacketsOnly && request.Scope is "scores" or "bgm" or "assets"), "Unknown scope");
+                        Require(request.Scope == "jackets" || (!jacketsOnly && request.Scope is "scores" or "bgm" or "assets" or "catalog"), "Unknown scope");
                         scores = request.Scope == "scores";
-                        converter = request.Scope == "assets" ? request.Converter : null;
+                        var converter = request.Scope == "assets" ? request.Converter : null;
                         var selected = request.Scope switch
                         {
                             "assets" => AssetKeys(request),
@@ -148,11 +156,13 @@ public sealed partial class AssetService
                         planned[name] = entry;
                         var scope = Config.ForRegion(region, locale);
                         var profile = request.Scope == "bgm" ? AcbProfile : converter == "video" ? Worker.MovieProfile : Worker.Profile;
-                        var conversion = converter == null ? null : Crypto.Identity("assets/1", converter,
-                            converter is "audio" or "video" ? Json.Write(scope.CriKey) : "");
+                        var conversion = converter == null ? null : AssetConversion(scope, converter);
+                        // A full plan covers both worker profiles and every media conversion.
                         var planVersion = request.Scope switch
                         {
+                            "assets" when converter == "cri" => Crypto.Identity("assets-plan/1", conversion!, request.Prefix!, Json.Write(selected), Worker.MovieProfile),
                             "assets" => Crypto.Identity("assets-plan/1", conversion!, request.Prefix!, Json.Write(selected)),
+                            "catalog" => Crypto.Identity("assets-catalog-plan/2", Worker.MovieProfile, AssetConversion(scope, "cri")),
                             "bgm" => Crypto.Identity("bgm-plan/1", AcbProfile, Json.Write(selected)),
                             "scores" => "score-plan/1",
                             _ => "jacket-plan/2"
@@ -191,34 +201,33 @@ public sealed partial class AssetService
                         stage = "plan.catalog_lookup";
                         (snapshot, catalog) = GetSnapshot(saved.Id, region, locale);
                         stage = "plan.describe_assets";
-                        var prefix = scores ? "Live/MusicScore/" : "Image/Jacket/";
-                        var keys = selected ?? catalog.Keys.Keys.Where(k => k.StartsWith(prefix, StringComparison.Ordinal)).ToArray();
-                        Require(keys.Length > 0 && keys.Length <= Config.MaxKeys, "Empty or excessive catalog");
-                        var items = keys.Select(k => DescribeAsset(snapshot, catalog, k, request, conversion)).ToArray();
-                        foreach (var item in items.OfType<SourceAsset>()) allowed.Add(item.Key, item);
-                        result = new
+                        var source = new
                         {
-                            source = new
-                            {
-                                region,
-                                locale,
-                                metadata_region = name,
-                                entry.ResourceVersion,
-                                resource_hash = entry.Assets?.Hash,
-                                snapshot = snapshot.Id,
-                                catalog_sha256 = snapshot.ContentSha256,
-                                probe = Probe(snapshot.RemoteHash)
-                            },
-                            entry.MasterVersion,
-                            entry.ClientVersion,
-                            items
+                            region, locale, metadata_region = name, entry.ResourceVersion,
+                            resource_hash = entry.Assets?.Hash, snapshot = snapshot.Id,
+                            catalog_sha256 = snapshot.ContentSha256, probe = Probe(snapshot.RemoteHash)
                         };
+                        if (request.Scope == "catalog")
+                        {
+                            var (inventory, groups) = DescribeCatalogAssets(snapshot, catalog);
+                            foreach (var item in groups.SelectMany(g => g.Items)) allowed.Add(item.Key, item);
+                            Console.Error.WriteLine($"[asset-source] catalog.inventory region={LogField(region)} locale={LogField(locale)} keys={inventory.CatalogKeys} assets={inventory.Assets} jackets={inventory.DelegatedKeys["jackets"].Count} scores={inventory.DelegatedKeys["scores"].Count} skipped={inventory.Skipped.Values.Sum()}");
+                            result = new { source, entry.MasterVersion, entry.ClientVersion, catalog_keys = inventory.CatalogKeys, inventory, groups };
+                            break;
+                        }
+                        var keys = selected ?? SpecializedKeys(catalog, request.Scope);
+                        Require(keys.Length > 0 && keys.Length <= Config.MaxKeys, "Empty or excessive catalog");
+                        var items = keys.Select(k => selected == null ? DescribeAsset(snapshot, catalog, k, request, conversion)
+                            : DescribeSelectedAsset(snapshot, catalog, k, request, conversion)).ToArray();
+                        foreach (var item in items.OfType<SourceAsset>()) allowed.Add(item.Key, item);
+                        result = new { source, entry.MasterVersion, entry.ClientVersion, items };
                         break;
                     case "extract":
                         stage = "extract.pinned_plan_check";
                         var key = request.Key ?? "";
                         if (snapshot == null || catalog == null || !allowed.TryGetValue(key, out var asset))
                             throw new InvalidDataException("Asset outside the pinned plan");
+                        updaterSession!.Converter = asset.Converter;
                         if (asset.Profile == AcbProfile)
                         {
                             stage = "extract.acb_worker";
@@ -229,8 +238,14 @@ public sealed partial class AssetService
                         else
                         {
                             stage = "extract.bundle_download_worker";
-                            result = SourceOutput(await ExportKey(snapshot, catalog, key, CancellationToken.None), scores, converter);
+                            result = SourceOutput(await ExportKey(snapshot, catalog, key, CancellationToken.None), scores, asset.Converter);
                         }
+                        break;
+                    case "player":
+                        Require(!jacketsOnly && changed.Count == 0, "Player requires pinned catalogs");
+                        allowed.Clear();
+                        stage = "player.build";
+                        result = await BuildProductionPlayer(pinned);
                         break;
                     case "finish":
                         var current = await ReadSourceVersions();
@@ -251,9 +266,18 @@ public sealed partial class AssetService
             catch (Exception error) when (error is not OperationCanceledException)
             {
                 // Do not persist exception text: it can contain private URLs or upstream response bodies.
-                requestFailed = true;
+                if (request.Action == "plan") allowed.Clear();
                 var reported = error is SourceStageException { InnerException: { } inner } ? inner : error;
-                LogSourceFailure(request, stage, error);
+                if (request.Action == "extract" && updaterSession.Scope == "catalog" && reported is UnsupportedInputException)
+                {
+                    updaterSession.SkippedRequests++;
+                    Console.Error.WriteLine($"[asset-source] catalog.skipped key={LogField(request.Key)} reason=unsupported_input");
+                }
+                else
+                {
+                    requestFailed = true;
+                    LogSourceFailure(request, stage, error);
+                }
                 result = new { error = reported.GetType().Name };
             }
             if (request.Action == "extract" && !requestFailed)
@@ -301,7 +325,7 @@ public sealed partial class AssetService
     {
         var prefix = request.Prefix;
         var keys = request.Keys;
-        Require(request.Converter is "image" or "text" or "audio" or "video", "Unknown asset converter");
+        Require(request.Converter is "image" or "text" or "audio" or "video" or "cri", "Unknown asset converter");
         Require(prefix != null && prefix.EndsWith('/') && prefix[..^1].Split('/').All(SafeSegment), "Invalid asset prefix");
         Require(keys is { Length: > 0 } && keys.Length <= Config.MaxKeys, "Empty or excessive asset keys");
         foreach (var key in keys!)
@@ -340,13 +364,14 @@ public sealed partial class AssetService
     private static bool AssetMedia(string converter, string mediaType) => converter switch
     {
         "image" => mediaType is "image/png" or "image/webp",
-        "text" => mediaType is "application/json" or "text/plain; charset=utf-8",
+        "text" => mediaType is "application/json" or "text/plain; charset=utf-8" or "application/octet-stream",
         "audio" => mediaType == "audio/mp4",
         "video" => mediaType == "video/mp4",
+        "cri" => mediaType is "audio/mp4" or "video/mp4",
         _ => false
     };
 
-    private object SourceOutput(Manifest manifest, bool scores, string? converter)
+    internal object SourceOutput(Manifest manifest, bool scores, string? converter)
     {
         var inputs = SourceInputs(manifest.Sources);
         object DescribeFile(PublishedFile f, string? name = null) => new
@@ -360,10 +385,20 @@ public sealed partial class AssetService
         };
         if (converter != null)
         {
-            var files = PathFiles(manifest).Where(pair => AssetMedia(converter, pair.Value.MediaType))
-                .Select(pair => DescribeFile(pair.Value, pair.Key)).ToArray();
-            Require(files.Length > 0, "No addressable asset media");
-            return new { inputs, files };
+            // Only the specialist pipelines consume these auxiliary outputs. A missing
+            // address or an unexpected format on any other file must not truncate an atlas.
+            var names = PathNamesById(manifest);
+            var files = new Dictionary<string, object>(StringComparer.Ordinal);
+            foreach (var file in manifest.Files)
+            {
+                if ((converter == "image" && file.MediaType == "application/x-unity-astc") ||
+                    (converter == "text" && file.MediaType == "application/gzip")) continue;
+                Require(AssetMedia(converter, file.MediaType) && names.ContainsKey(file.Id), "Invalid or unaddressable asset media");
+                var name = names[file.Id];
+                files.TryAdd(name, DescribeFile(file, name));
+            }
+            Require(files.Count > 0, "No addressable asset media");
+            return new { inputs, files = files.Values };
         }
         if (scores)
         {
@@ -388,41 +423,127 @@ public sealed partial class AssetService
         };
     }
 
-    private static bool AssetType(string? converter, string resourceType) => converter switch
+    private static string AssetConversion(Config scope, string converter) => Crypto.Identity("assets/1", converter,
+        converter is "audio" or "video" or "cri" ? Json.Write(scope.CriKey) : "");
+
+    private static bool CriAsset(Location target) => target.Provider == Catalog.Cri || target.ResourceType.StartsWith("CriWare.", StringComparison.Ordinal);
+
+    private static string AssetConverter(Location target) => target.ResourceType switch
     {
-        "image" => resourceType is "UnityEngine.Texture2D" or "UnityEngine.Sprite" or "UnityEngine.U2D.SpriteAtlas",
-        "text" => resourceType == "UnityEngine.TextAsset",
-        "audio" => resourceType is "CriWare.Assets.CriAtomAcbAsset" or Worker.SplitAcbType,
-        "video" => resourceType == "CriWare.Assets.CriManaUsmAsset",
-        _ => false
+        "UnityEngine.Texture2D" or "UnityEngine.Sprite" or "UnityEngine.U2D.SpriteAtlas" => "image",
+        "UnityEngine.TextAsset" => "text",
+        "CriWare.Assets.CriAtomAcbAsset" or Worker.SplitAcbType => "audio",
+        "CriWare.Assets.CriManaUsmAsset" => "video",
+        _ when CriAsset(target) => "cri",
+        _ => throw new InvalidDataException("Supported catalog type has no updater converter")
     };
 
-    private object DescribeAsset(Snapshot snapshot, Catalog catalog, string key, SourceRequest request, string? conversion)
+    private static string? Specialist(string key, string type) => type switch
+    {
+        "UnityEngine.Texture2D" or "UnityEngine.Sprite" when key.StartsWith("Image/Jacket/", StringComparison.Ordinal) => "jackets",
+        "UnityEngine.TextAsset" when key.StartsWith("Live/MusicScore/", StringComparison.Ordinal) => "scores",
+        _ => null
+    };
+
+    private static bool SafeCatalogKey(string key) => key.Split('/').All(part => SafeSegment(part)
+        && part is not ("__proto__" or "prototype" or "constructor") && !part.Contains('='));
+
+    // Collapse aliases across the entire catalog BEFORE filtering by prefix. Otherwise an
+    // alias outside a specialist directory can cause the same target to be planned twice.
+    internal static string[] SpecializedKeys(Catalog catalog, string scope)
+    {
+        var prefix = scope == "scores" ? "Live/MusicScore/" : "Image/Jacket/";
+        return ExportSelection.UniqueKeys(catalog, catalog.Keys.Keys)
+            .Where(key => key.StartsWith(prefix, StringComparison.Ordinal) && SafeCatalogKey(key)
+                && ExportSelection.SkipReason(catalog, key) == null && Specialist(key, catalog.Target(key).ResourceType) == scope)
+            .ToArray();
+    }
+
+    internal (CatalogInventory Inventory, CatalogAssetGroup[] Groups) DescribeCatalogAssets(Snapshot snapshot, Catalog catalog)
+    {
+        var keys = ExportSelection.UniqueKeys(catalog, catalog.Keys.Keys);
+        Require(keys.Length > 0 && keys.Length <= Config.MaxKeys, "Empty or excessive catalog");
+        var grouped = new SortedDictionary<string, List<SourceAsset>>(StringComparer.Ordinal);
+        var delegated = new Dictionary<string, List<string>> { ["jackets"] = [], ["scores"] = [] };
+        var skipped = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+        var types = new Dictionary<string, string>(StringComparer.Ordinal);
+        var selectedConfig = Config.ForSnapshot(snapshot);
+        foreach (var key in keys)
+        {
+            // Only explicit service skip reasons are nonfatal. Never expose dependency paths
+            // or exception text, or treat malformed dependencies as an ambiguous label.
+            var reason = ExportSelection.SkipReason(catalog, key) switch
+            {
+                null => null,
+                "Ambiguous asset key" => "ambiguous_key",
+                string message when message.StartsWith("Unsupported local dependency:", StringComparison.Ordinal) => "local_dependency",
+                string message when message.StartsWith("Unsupported export type:", StringComparison.Ordinal) => "unsupported_type",
+                _ => throw new InvalidDataException("Unrecognized catalog skip reason")
+            };
+            var target = reason == "ambiguous_key" ? null : catalog.Target(key);
+            var type = target?.ResourceType ?? "Ambiguous";
+            if (type.Length is 0 or > 255 || !Regex.IsMatch(type, @"\A[A-Za-z_][A-Za-z0-9_.+`]*\z")) type = "Redacted";
+            var auditKey = key;
+            if (!SafeCatalogKey(key))
+            {
+                auditKey = "redacted-" + Crypto.Sha256(System.Text.Encoding.UTF8.GetBytes(key));
+                reason = "unsafe_key";
+            }
+            types.Add(auditKey, type);
+            if (reason != null)
+            {
+                (skipped.TryGetValue(reason, out var list) ? list : skipped[reason] = []).Add(auditKey);
+                continue;
+            }
+            if (Specialist(key, type) is { } scope)
+            {
+                Require(ExportInputs(catalog, key).Locations.Length > 0, "Missing asset dependencies");
+                delegated[scope].Add(key);
+                continue;
+            }
+            var converter = AssetConverter(target!);
+            var request = new SourceRequest("plan", Scope: "assets", Converter: converter);
+            var item = DescribeAsset(snapshot, catalog, key, request, AssetConversion(selectedConfig, converter));
+            (grouped.TryGetValue(converter, out var group) ? group : grouped[converter] = []).Add(item);
+        }
+        var inventory = new CatalogInventory(grouped.ToDictionary(pair => pair.Key, pair => pair.Value.Count), delegated, skipped, types);
+        return (inventory, grouped.Select(pair => new CatalogAssetGroup(pair.Key, pair.Value.ToArray())).ToArray());
+    }
+
+    // Explicit selections retain per-key errors (including keys missing in this region).
+    // Full-catalog and specialist discovery must instead abort on invalid export inputs.
+    private object DescribeSelectedAsset(Snapshot snapshot, Catalog catalog, string key, SourceRequest request, string? conversion)
     {
         try
         {
-            var scope = request.Scope;
-            Require(key.Split('/').All(SafeSegment) && ExportSelection.SkipReason(catalog, key) == null, "Unsupported asset");
-            var (target, profile, dependencies) = scope == "bgm"
-                ? (catalog.Target(key), AcbProfile, CueSheetDependencies(catalog, key))
-                : ExportInputs(catalog, key);
-            var version = scope switch
-            {
-                "assets" when AssetType(request.Converter, target.ResourceType) => conversion!,
-                "bgm" when target.ResourceType is "CriWare.Assets.CriAtomAcbAsset" or Worker.SplitAcbType => "bgm/1",
-                "scores" when target.ResourceType == "UnityEngine.TextAsset" => "score/1",
-                "jackets" when target.ResourceType is "UnityEngine.Texture2D" or "UnityEngine.Sprite" => "jacket/2",
-                _ => throw new InvalidDataException("Unexpected asset type")
-            };
-            var ids = dependencies.OrderBy(l => l.Id).Select(BundleIdentity.Id).ToArray();
-            if (scope == "bgm") Array.Sort(ids, StringComparer.Ordinal);
-            var strong = Wanted(dependencies) != null && dependencies.All(l => l.Options!.Crc != 0);
-            // A JP placeholder is only a filename. Its version/hash-specific root must stay in the identity.
-            var origin = snapshot.Assets?.BundleRoot ?? snapshot.CdnRoot;
-            var identity = Crypto.Identity(version, origin, key, target.Internal, target.Provider, target.ResourceType,
-                profile, classDataIdentity, Json.Write(ids), strong ? "" : snapshot.Id);
-            return new SourceAsset(key, identity, ids, profile);
+            Require(ExportSelection.SkipReason(catalog, key) == null, "Unsupported asset");
+            return DescribeAsset(snapshot, catalog, key, request, conversion);
         }
         catch (InvalidDataException) { return new { key, error = "unsupported" }; }
+    }
+
+    private SourceAsset DescribeAsset(Snapshot snapshot, Catalog catalog, string key, SourceRequest request, string? conversion)
+    {
+        var scope = request.Scope;
+        var (target, profile, dependencies) = scope == "bgm"
+            ? (catalog.Target(key), AcbProfile, CueSheetDependencies(catalog, key))
+            : ExportInputs(catalog, key);
+        Require(dependencies.Length > 0, "Missing asset dependencies");
+        var version = scope switch
+        {
+            "assets" when (request.Converter == "cri" ? CriAsset(target) : request.Converter == AssetConverter(target)) => conversion!,
+            "bgm" when target.ResourceType is "CriWare.Assets.CriAtomAcbAsset" or Worker.SplitAcbType => "bgm/1",
+            "scores" when target.ResourceType == "UnityEngine.TextAsset" => "score/1",
+            "jackets" when target.ResourceType is "UnityEngine.Texture2D" or "UnityEngine.Sprite" => "jacket/2",
+            _ => throw new InvalidDataException("Unexpected asset type")
+        };
+        var ids = dependencies.OrderBy(l => l.Id).Select(BundleIdentity.Id).ToArray();
+        if (scope == "bgm") Array.Sort(ids, StringComparer.Ordinal);
+        var strong = Wanted(dependencies) != null && dependencies.All(l => l.Options!.Crc != 0);
+        // A JP placeholder is only a filename. Its version/hash-specific root must stay in the identity.
+        var origin = snapshot.Assets?.BundleRoot ?? snapshot.CdnRoot;
+        var identity = Crypto.Identity(version, origin, key, target.Internal, target.Provider, target.ResourceType,
+            profile, classDataIdentity, Json.Write(ids), strong ? "" : snapshot.Id);
+        return new SourceAsset(key, identity, ids, profile, request.Scope == "assets" ? request.Converter : null);
     }
 }

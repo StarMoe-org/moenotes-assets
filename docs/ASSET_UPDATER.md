@@ -10,7 +10,7 @@
 
 [现有服务](../README.md#export-formats) 负责 Catalog、依赖下载、Unity 资源提取、媒体转换和按路径提供文件。新 [updater](../updater/__main__.py) 通过 [C# 数据源](../CSharp/AssetService.UpdaterSource.cs) 获取指定范围的资源，再由 Python 调用 nnnotes、保存检查点和发布版本清单。在线构建由 updater 启动 C# 子进程。离线升级只需已有谱面存储、匹配的本地母表镜像和 Python 环境。
 
-`--scope` 默认值为 `jackets`。`--scope all` 目前只合并 `jackets` 与 `scores`。普通组卡统计还需 `--deck`，激奏适性还需 `--gekisou-aptitude`。`--stats-cache` 指定模型本地缓存，与发布存储中的检查点分开管理。
+`--scope` 默认值为 `jackets`。`--scope all` 合并 `jackets`、`scores` 和五个规范来源 Catalog 中所有可转换的通用资源；曲绘和谱面键由专用管线负责，不重复导出。每个唯一 Catalog 键都会进入已发布、专用管线委派或按原因跳过的清单；未映射的 C# 支持类型会阻断构建。普通组卡统计还需 `--deck`，激奏适性还需 `--gekisou-aptitude`。`--stats-cache` 指定模型本地缓存，与发布存储中的检查点分开管理。
 
 | 资源或场景 | 已有实现 | 距离统一发布还缺什么 |
 | --- | --- | --- |
@@ -18,7 +18,7 @@
 | 谱面与基础音乐文档 | `Live/MusicScore/`、原始 gzip、JSON/SUS、正式谱面统计、母表校验 | 线上挂载和版本切换 |
 | 普通组卡统计 | 原生模型期望值、技能事件、回放种子、统计检查点 | 五语本地运行时已复验，线上切换待验收 |
 | 激奏适性 | 显式选项，成功和超界样本均有回归测试 | 原版模型未通过整批谱面校验 |
-| 通用图片、文本、音频、视频 | `--scope assets` 按前缀、转换器和完整键选择，独立检查点和指针 | 目前仅按显式键发布，已验证样本路径，待扩展业务清单 |
+| 通用图片、文本、音频、视频与 CRI 媒体 | `--scope all` 全 Catalog 自动发现并按类型导出；`--scope assets` 仍支持按前缀、转换器和完整键显式选择 | 全 Catalog 真实构建与双域名附件统一仍待线上验收 |
 | 3D 谱面站 | [chart-site](CHART_SITE.md) 已能组合静态舞台包、谱面、歌曲和曲绘 | 核对静态舞台包输入版本，验证跨服合并和实际播放 |
 | Live2D | [model-site](MODEL_SITE.md) 已能增量导出模型、贴图、动作、表情、着色器和索引 | APK 依赖版本、区服隔离、剧情共享模型及实机播放 |
 | 剧情 | C# 可导出部分原始脚本和媒体，nnnotes 可构建剧情站 | 按章节组织 ADV 指令、场景、语音、口型、模型和索引 |
@@ -266,6 +266,27 @@ Playfetch v0.92 用本机已保存的日服账号获取 `com.bushiroad.sirius` 1
 临时副本中以 `release --player` 和统一 `site` 导出更新根 `f9668c7046d24c775997de05c6c1e48194c1ceec2eb853cf31d57ac9d71ee32a`（generation 3），播放器 revision `b95d32bf4b832658a8ae944d0363ab26130f624fc7d0513de950691cad013af1`。静态站 `versions/b6ad9b57a2c40bfec85d7bf48f760469bc8f8f296caadf31d3e44c404d554e7a` 共 28,821 个文件、404 charts、293 models。独立 `player_site.verify` 校验 699 个清单/索引文件与 3,764 个去重资源，合计 4,463 项全部通过。更新后的最终站再由主站回放引擎完成五语 2,020 次谱面回放、14,360,380 帧，无失败；`tests/test_site.py` 14 项通过。
 
 Windows Chromium 使用干净主站 HEAD 临时副本、保留默认完整资源 API，仅把 `PUBLIC_CHART_SITE` 指向最终统一版本，并将故事源置空以强制读取统一 chart 集合。选择 JP 区服后，模型 `live2d_nagi_018_birthday2627_01` 经主站 `/api/v1/live2d/jp/chart/` 清单和资产代理加载，产生可见 840×800 WebGL2 画布，代理请求零失败、无页面异常。此前共用模型 `adv_live2d_rana_003_casual_spring_01` 的动作 `bye02_C` 与表情 `smile02` 也已通过控件交互；3D 画布 1152×648，播放时间轴推进到 0:03 / 2:02。统一静态根只负责播放器资源，不提供资源服务 `/versions/current_version.json` 或 `Band/2/band_small_Icon` 等通用 UI 资源；生产接入应保留完整 `PUBLIC_ASSET_API`，只切换 `PUBLIC_CHART_SITE`，避免引发非播放器图标缺失和区服回退。所有测试数据仍只在临时目录，未改主站源码、原 APK、生产配置、线上流量；未推送或部署。
+
+#### 2026-12-14 新生产端迁移边界
+
+本轮已经验证的是 `moenotes.site/1` 的不可变静态导出和其中的播放器集合，不是对 `assets.bdon.moe` 旧 HTTP 服务接口的逐项复刻。资源路径、资源浏览、Bundle、版本检测、历史 diff、回滚和稳定路径映射，本质上都是资产浏览器及发布运维的附属能力；新导出器可以提供自己的资产浏览器兼容层和数据协议，不要求继续还原旧接口名称、旧 JSON 结构或旧 URL。
+
+| 层次 | 新生产端目标 | 是否要求兼容旧端 |
+| --- | --- | --- |
+| 核心静态发布 | 输出自描述的版本目录、清单、内容寻址资源，以及 3D/Live2D 播放器文件；播放器可从新版本根加载 `charts.json`、`models.json` 和共享资源 | 不要求旧 `/chart-site` 以外的 URL 结构；当前已完成播放器集合验证 |
+| 资产浏览器兼容层 | 面向新的资产浏览器提供资源列表、Bundle/依赖查看、版本列表、diff、当前发布和回滚等查询/操作；可以使用新的路由和新的数据格式 | **不要求**复刻 `/assets`、`/bundles`、`/versions/current_version.json` 等旧 API；只需覆盖新资产浏览器实际使用的能力 |
+| 主站运行时资源 | 让主站通过新的资源 URL/配置读取普通图片、音频、视频、剧情表和播放器资源；必要时由前端资源客户端适配新清单 | 不要求普通资源继续使用 `/{locale}/{key}/{label}` 旧路径；但新地址、MIME、缓存和内容摘要必须稳定 |
+| 发布指针与回滚 | 新导出器内部能确定当前版本、历史版本和可恢复版本，并能原子切换或回滚 | 不要求保留旧 `current_version.json`、`release.json` 或旧版本目录语义 |
+| S3 附属资源 | `storage.bdon.moe` 作为独立 S3 对象存储，后续按功能复制剧情、识别、Game UI、音乐站附属文件、拼图和厂商运行时 | 不要求现在纳入统一导出器；各功能完成复制后更新对应 `PUBLIC_*` 配置即可 |
+
+当前边界如下：
+
+- **已完成**：统一静态根、404 张谱面、293 个 Live2D 模型、播放器索引/清单/共享资源校验，以及主站 3D/Live2D 浏览器验收。
+- **需要重新设计但不是旧 API 复刻**：新资产浏览器的资源查询、Bundle/依赖视图、版本与 diff 展示、发布切换和回滚操作。优先定义新导出格式的索引和兼容层接口，再决定是否保留旧 API 的部分字段。
+- **可后迁**：`storage.bdon.moe` 上的剧情站（TW/JP）、截图识别 `recognition/`、Game UI manifest、音乐数据与 replay 附属文件、`songs/replay-panel.js`、滑块拼图和 MotionSync Core。迁移时可保留相对目录，也可使用新前缀；只需逐项更新对应的 `PUBLIC_*` 配置，并验证 CORS、MIME、缓存、ETag 和 Range 行为。
+- **不在本任务范围**：`metadata.bdon.moe`、`api.bdon.moe`、Live2D 官方 Cubism Core 等独立服务。
+
+因此生产迁移应拆成两条线：一条线定义新导出器和新资产浏览器的原生协议，另一条线后续迁移 S3 附属对象。最终目标是功能等价和可回滚，不是让新端在接口和路径上强行伪装成旧的 `assets.bdon.moe`。
 
 ### P2 · 剧情、识别和原生 UI
 

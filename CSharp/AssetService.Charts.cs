@@ -150,14 +150,16 @@ public sealed partial class AssetService
         foreach (var name in names ?? MasterTables)
         {
             var bytes = await Fetch(new Uri(root.AbsoluteUri.TrimEnd('/') + "/" + name + ".json"), 256 << 20, token);
-            var node = JsonNode.Parse(bytes);
-            tables[name] = (node is JsonObject o ? o["_allData"] : node) as JsonArray ?? throw new InvalidDataException($"{name}: no rows");
+            tables[name] = MasterRows(name, JsonNode.Parse(bytes));
         }
         return tables;
     }
 
+    private static JsonArray MasterRows(string name, JsonNode? node) =>
+        (node is JsonObject o ? o["_allData"] : node) as JsonArray ?? throw new InvalidDataException($"{name}: no rows");
+
     /// <summary>One server the chart site takes songs from: its snapshot and catalog, and its master data.</summary>
-    private sealed record ChartSource(string Region, Snapshot Snapshot, Catalog Catalog, Dictionary<string, JsonArray> Master);
+    internal sealed record ChartSource(string Region, Snapshot Snapshot, Catalog Catalog, Dictionary<string, JsonArray> Master);
 
     /// <summary>
     /// The chart site's servers, in the order charts are taken from them: the build's snapshot (the default region's), then
@@ -182,10 +184,10 @@ public sealed partial class AssetService
     /// What each chart of one song is built from, hashed: the build version, static base and locale, the master rows, and
     /// the published score, BGM (with the cue sheet's plaintext sources, which hold its ACB) and jacket.
     /// </summary>
-    private async Task<Dictionary<string, string>> ChartInputs(Snapshot snapshot, Catalog catalog, Dictionary<string, JsonArray> master, List<ChartMaster.Chart> charts, string baseIdentity, string locale, CancellationToken token)
+    private async Task<Dictionary<string, string>> ChartInputs(Snapshot snapshot, Catalog catalog, Dictionary<string, JsonArray> master, List<ChartMaster.Chart> charts, string baseIdentity, string locale, CancellationToken token, ChartMaster.SongRows? song = null)
     {
         static string Files(Manifest export) => string.Join(',', export.Files.Select(f => f.Sha256));
-        var song = ChartMaster.Song(master, charts[0].MusicId, locale);
+        song ??= ChartMaster.Song(master, charts[0].MusicId, locale);
         var bgm = await ExportKey(snapshot, catalog, $"Cri/Sound/{song.Sheet}", token);
         string[] common = [ChartSite.BuildVersion.ToString(CultureInfo.InvariantCulture), baseIdentity, locale, Json.Write(song),
             Files(bgm), string.Join(',', bgm.Sources.Select(s => s.PlainSha256 ?? s.DownloadSha256)),
@@ -231,9 +233,9 @@ public sealed partial class AssetService
     }
 
     /// <summary>What each chart of one song needs, from the song's exports in the snapshot.</summary>
-    private async Task<List<ChartSite.ChartInput>> SongInputs(Snapshot snapshot, Catalog catalog, Dictionary<string, JsonArray> master, List<ChartMaster.Chart> charts, string locale, CancellationToken token)
+    private async Task<List<ChartSite.ChartInput>> SongInputs(Snapshot snapshot, Catalog catalog, Dictionary<string, JsonArray> master, List<ChartMaster.Chart> charts, string locale, CancellationToken token, ChartMaster.SongRows? song = null)
     {
-        var song = ChartMaster.Song(master, charts[0].MusicId, locale);
+        song ??= ChartMaster.Song(master, charts[0].MusicId, locale);
         var bgm = await ExportKey(snapshot, catalog, $"Cri/Sound/{song.Sheet}", token);
         var acb = AcbCues.Parse((await ReadCueSheet(snapshot, catalog, $"Cri/Sound/{song.Sheet}", token)).Bytes);
         var cue = acb.TryGetValue(song.Cue, out var c) ? c : throw new InvalidDataException($"{song.Sheet}: cue {song.Cue} missing");
@@ -394,14 +396,31 @@ public static class ChartMaster
         master[table].Select(r => r!.AsObject()).ToDictionary(r => ChartSite.Integer(r["_id"]));
 
     /// <summary>Every MasterLiveMusic x difficulty with a MasterLiveMusicScore row, in music id order (nnnotes web.all_pairs).</summary>
-    public static List<Chart> Charts(Dictionary<string, JsonArray> master)
+    public static List<Chart> Charts(Dictionary<string, JsonArray> master) => Charts(master, strict: false);
+
+    internal static List<Chart> Charts(Dictionary<string, JsonArray> master, bool strict)
     {
         var scores = ById(master, "MasterLiveMusicScore"); var output = new List<Chart>();
+        var seen = new HashSet<long>();
         foreach (var music in master["MasterLiveMusic"].Select(r => r!.AsObject()).OrderBy(r => ChartSite.Integer(r["_id"])))
+        {
+            var id = ChartSite.Integer(music["_id"]);
+            if (strict) Require(id is > 0 and <= int.MaxValue && seen.Add(id), $"Invalid or duplicate MasterLiveMusic {id}");
             foreach (var difficulty in ChartScore.Difficulties)
-                if (music[$"_{difficulty}ID"] is JsonValue scoreId && scoreId.GetValueKind() == System.Text.Json.JsonValueKind.Number && scores.TryGetValue(ChartSite.Integer(scoreId), out var score))
-                    output.Add(new((int)ChartSite.Integer(music["_id"]), difficulty, ChartSite.Integer(score["_id"]), (string)score["_musicScoreTextFileName"]!,
-                        score["_musicScoreLevel"]?.DeepClone(), score["_musicScoreDisplayLevel"]?.DeepClone(), ChartSite.Integer(score["_fullComboCount"])));
+            {
+                if (music[$"_{difficulty}ID"] is not { } scoreId) continue;
+                if (scoreId.GetValueKind() != System.Text.Json.JsonValueKind.Number || !scores.TryGetValue(ChartSite.Integer(scoreId), out var score))
+                {
+                    // A null or zero binding means that the song has no such difficulty. A dangling binding is different.
+                    if (strict) Require(ChartSite.Integer(scoreId) == 0, $"{id}_{difficulty}: missing MasterLiveMusicScore {scoreId}");
+                    continue;
+                }
+                var file = (string)score["_musicScoreTextFileName"]!;
+                if (strict) Require(!string.IsNullOrWhiteSpace(file), $"{id}_{difficulty}: missing score file");
+                output.Add(new((int)id, difficulty, ChartSite.Integer(score["_id"]), file,
+                    score["_musicScoreLevel"]?.DeepClone(), score["_musicScoreDisplayLevel"]?.DeepClone(), ChartSite.Integer(score["_fullComboCount"])));
+            }
+        }
         return output;
     }
 

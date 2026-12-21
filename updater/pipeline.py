@@ -117,7 +117,7 @@ def publish_results(results):
     return reports
 
 
-def run_pipelines(source, languages, pipelines):
+def run_pipelines(source, languages, pipelines, *, after_prepare=None):
     results = []
     for pipeline in pipelines:
         started = time.monotonic()
@@ -131,6 +131,7 @@ def run_pipelines(source, languages, pipelines):
         results.append((pipeline, result))
         emit("pipeline.prepared", pipeline=pipeline.pub.collection,
              elapsed_ms=int((time.monotonic() - started) * 1000))
+    extra = after_prepare(source) if after_prepare is not None else {}
     started = time.monotonic()
     emit("source.finish.start")
     try:
@@ -146,9 +147,9 @@ def run_pipelines(source, languages, pipelines):
         raise ConflictDuringBuild("Source changed during conversion; run again")
     reports = publish_results(results)
     if len(reports) == 1:
-        return {**summary, **next(iter(reports.values()))}
+        return {**summary, **next(iter(reports.values())), **(extra or {})}
     return dict(summary, collections=reports, failures=[dict(collection=name, **failure)
-                for name, report in reports.items() for failure in report["failures"]])
+                for name, report in reports.items() for failure in report["failures"]], **(extra or {}))
 
 
 class Updater(Pipeline):

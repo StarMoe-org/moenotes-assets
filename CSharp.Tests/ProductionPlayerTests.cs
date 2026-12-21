@@ -1,0 +1,326 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Xunit;
+using static MoenotesAssets.AssetService;
+namespace MoenotesAssets.Tests;
+
+public sealed class ProductionPlayerTests
+{
+    private static Dictionary<(string Region, string Locale), Snapshot> Pinned() =>
+        new[] { ("jp", "ja"), ("kr", "ko"), ("en", "en"), ("tw", "zh-Hans"), ("tw", "zh-Hant") }
+            .ToDictionary(s => s, s => new Snapshot(s.Item2, "digest", s.Item1, s.Item2, "main", "https://cdn.example.invalid", "hash", 1));
+
+    [Fact]
+    public void RequiresAllFivePinnedScopesAndUsesStablePriority()
+    {
+        var pinned = Pinned();
+        Assert.Equal(new[] { "zh-Hant", "zh-Hans", "en", "ko", "ja" }, ProductionSnapshots(pinned).Select(s => s.Locale));
+        foreach (var scope in pinned.Keys)
+        {
+            var incomplete = Pinned();
+            incomplete.Remove(scope);
+            Assert.Contains(scope.Locale, Assert.Throws<InvalidDataException>(() => ProductionSnapshots(incomplete)).Message);
+        }
+        pinned[("tw", "zh-Hans")] = pinned[("tw", "zh-Hant")];
+        Assert.Throws<InvalidDataException>(() => ProductionSnapshots(pinned));
+    }
+
+    private static Dictionary<string, JsonArray> Master() => new()
+    {
+        ["MasterLiveMusic"] = [new JsonObject { ["_id"] = 1, ["_easyID"] = 10, ["_hardID"] = 11, ["_expertID"] = 12,
+            ["_vocalCharacterIDs"] = new JsonArray(5), ["_musicSoundID"] = 7, ["_jacketAssetName"] = "pic" }],
+        ["MasterLiveMusicScore"] = new JsonArray([.. new[] { 10, 11, 12 }.Select(i => (JsonNode)new JsonObject
+            { ["_id"] = i, ["_musicScoreTextFileName"] = $"score{i}", ["_fullComboCount"] = 42 })]),
+        ["MasterSound"] = [new JsonObject { ["_id"] = 7, ["_soundCueSheetID"] = 8, ["_cueName"] = "cue" }],
+        ["MasterSoundCueSheet"] = [new JsonObject { ["_id"] = 8, ["_cueSheetName"] = "sheet" }],
+        ["MasterCharacter"] = [new JsonObject { ["_id"] = 5, ["_bandID"] = 1 }],
+        ["MasterBand"] = [new JsonObject { ["_id"] = 1 }],
+        ["MasterText"] = [new JsonObject { ["_id"] = "title", ["_japanese"] = "title", ["_english"] = "title" }],
+        ["MasterCharacterCostume"] = [new JsonObject { ["_id"] = 1 }],
+        ["MasterAdv"] = [new JsonObject { ["_id"] = 1, ["_advEpisodeAsset"] = "episode", ["_titleTextID"] = "title" }],
+        ["MasterAdvChat"] = [new JsonObject { ["_id"] = 1 }],
+        ["MasterCharacterFriendship"] = [new JsonObject { ["_id"] = 1 }],
+        ["MasterHomeSpot"] = [new JsonObject { ["_id"] = 1 }],
+        ["MasterStoryChapter"] = [new JsonObject { ["_id"] = 1 }],
+        ["MasterStoryEpisode"] = [new JsonObject { ["_id"] = 1, ["_advID"] = 1 }],
+        ["MasterStoryFriendshipEpisode"] = [new JsonObject { ["_id"] = 1 }],
+        ["MasterStoryHomeSpotTapTalkEpisode"] = [new JsonObject { ["_id"] = 1 }],
+        ["MasterStoryLiveResultEpisode"] = [new JsonObject { ["_id"] = 1 }],
+    };
+
+    private static ChartSource[] Sources() => [.. ProductionSnapshots(Pinned()).Select(snapshot =>
+    {
+        var catalog = new Catalog();
+        foreach (var key in new[] { "Image/Jacket/pic", "Cri/Sound/sheet", "Live/MusicScore/score10", $"Character/Live2D/{snapshot.Region}/shared/model/shared" })
+            catalog.Keys.Add(key, [1]);
+        if (snapshot.Locale == "zh-Hans") catalog.Keys.Add("Live/MusicScore/score11", [2]);
+        if (snapshot.Region == "jp") catalog.Keys.Add("Live/MusicScore/score12", [3]);
+        var id = snapshot.Locale.Replace('-', '_').ToLowerInvariant();
+        catalog.Keys.Add($"Character/Live2D/group/{id}/model/{id}", [4]);
+        return new ChartSource(snapshot.Region, snapshot, catalog, Master());
+    })];
+
+    private static ChartSource StorySource(string region, string locale, long advId = 1)
+    {
+        var snapshot = Pinned()[(region, locale)];
+        var master = Master();
+        var asset = "episode" + advId;
+        master["MasterAdv"] = [new JsonObject { ["_id"] = advId, ["_advEpisodeAsset"] = asset, ["_titleTextID"] = "title" }];
+        var catalog = new Catalog();
+        const uint bundleId = 100;
+        catalog.Locations.Add(bundleId, new Location(bundleId, "fixture.bundle", "https://cdn.example.invalid/fixture.bundle", Catalog.Plain,
+            "UnityEngine.ResourceManagement.ResourceProviders.IAssetBundleResource", [], new BundleOptions(new string('a', 32), "fixture.bundle", 0, 128)));
+        uint next = 1;
+        void Add(string key, string internalId, string type)
+        {
+            var id = next++;
+            catalog.Keys.Add(key, [id]);
+            catalog.Locations.Add(id, new Location(id, key, internalId, "UnityEngine.ResourceManagement.ResourceProviders.BundledAssetProvider", type, [bundleId], null));
+        }
+        var episodeKey = $"Adv/Episode/{asset}/{asset}";
+        Add(episodeKey, "Assets/" + asset, "UnityEngine.MonoBehaviour");
+        Add(episodeKey + "-Text", "Assets/" + asset + "-Text", "UnityEngine.TextAsset");
+        Add(episodeKey + "-Sound", "Assets/" + asset + "-Sound", "UnityEngine.TextAsset");
+        Add(episodeKey + "-SoundCueSheet", "Assets/" + asset + "-SoundCueSheet", "UnityEngine.TextAsset");
+        Add(episodeKey + "-Video", "Assets/" + asset + "-Video", "UnityEngine.TextAsset");
+        return new ChartSource(region, snapshot, catalog, master);
+    }
+
+    private static PlayerStoryDocument StoryDocument(PlayerStoryPlan plan)
+    {
+        var commands = new[] { new PyObject { ["i"] = 0L, ["cmd"] = "Talk", ["raw"] = 2L, ["AdvTextID"] = 9L } };
+        var text = new PyObject
+        {
+            ["9"] = new PyObject { ["japanese"] = "本文", ["english"] = "Text", ["traditionalChinese"] = "繁體", ["simplifiedChinese"] = "简体", ["korean"] = "한국어" }
+        };
+        var episode = new AdvStory.Episode(plan.AdvId, plan.Asset, commands, text, new PyObject(), new PyObject(), new PyObject(), [],
+            new PyObject { ["_id"] = plan.AdvId, ["_advEpisodeAsset"] = plan.Asset, ["_titleTextID"] = "title" },
+            new PyObject { ["_japanese"] = "Story", ["_english"] = "Story" });
+        return new(plan, episode);
+    }
+
+    [Fact]
+    public void SelectsCompleteChartSourcesAndRejectsAnUnresolvableBinding()
+    {
+        var sources = Sources();
+        var charts = ProductionCharts(sources);
+        Assert.Equal(new[] { "zh-Hant", "zh-Hans", "ja" }, charts.Select(c => c.Source.Snapshot.Locale));
+        Assert.Equal(new[] { "tw", "en", "kr", "jp" }, charts[0].Regions);
+        Assert.Equal(new[] { "jp" }, charts[2].Regions);
+        // No JP jacket: the score cannot be combined with another region's jacket.
+        sources[^1].Catalog.Keys.Remove("Image/Jacket/pic");
+        Assert.Contains("jp/ja", Assert.Throws<InvalidDataException>(() => ProductionCharts(sources)).Message);
+        sources[^1].Catalog.Keys.Add("Image/Jacket/pic", [1]);
+        sources[^1].Catalog.Keys.Remove("Live/MusicScore/score12");
+        Assert.Contains("1_expert", Assert.Throws<InvalidDataException>(() => ProductionCharts(sources)).Message);
+        sources[0].Master["MasterLiveMusic"][0]!["_normalID"] = 999;
+        Assert.Contains("MasterLiveMusicScore 999", Assert.Throws<InvalidDataException>(() => ProductionCharts(sources)).Message);
+    }
+
+    [Fact]
+    public async Task LocalMasterRequiresEveryChartModelAndStoryTableInEachRegion()
+    {
+        using var dir = new TempDirectory();
+        var path = Directory.CreateDirectory(Path.Combine(dir.Path, "kr")).FullName;
+        var names = new JsonArray();
+        foreach (var (name, rows) in Master())
+        {
+            var bytes = JsonSerializer.SerializeToUtf8Bytes(name == "MasterText" ? rows : (JsonNode)new JsonObject { ["_allData"] = rows });
+            File.WriteAllBytes(Path.Combine(path, name + ".json"), bytes);
+            names.Add(new JsonObject { ["name"] = name + ".json", ["hash"] = Convert.ToHexStringLower(SHA256.HashData(bytes)) });
+        }
+        File.WriteAllText(Path.Combine(path, "MasterManifest.json"), new JsonObject { ["version"] = "master-kr", ["files"] = names }.ToJsonString());
+        File.WriteAllText(Path.Combine(dir.Path, "current_version.json"), new JsonObject
+        {
+            ["schema_version"] = 1,
+            ["regions"] = new JsonObject { ["kr"] = new JsonObject { ["version"] = "master-kr", ["resource_version"] = "1.3.0.200", ["data_path"] = "kr" } }
+        }.ToJsonString());
+        var tables = await ProductionMaster(dir.Path, "kr", CancellationToken.None);
+        Assert.Equal(17, tables.Count);
+        Assert.Equal(3, ChartMaster.Charts(tables).Count);
+        var chatPath = Path.Combine(path, "MasterAdvChat.json");
+        var chatBytes = File.ReadAllBytes(chatPath);
+        File.Delete(chatPath);
+        var storyError = await Assert.ThrowsAsync<InvalidDataException>(() => ProductionMaster(dir.Path, "kr", CancellationToken.None));
+        Assert.Contains("kr/MasterAdvChat", storyError.Message);
+        File.WriteAllBytes(chatPath, chatBytes);
+        File.Delete(Path.Combine(path, "MasterCharacterCostume.json"));
+        var error = await Assert.ThrowsAsync<InvalidDataException>(() => ProductionMaster(dir.Path, "kr", CancellationToken.None));
+        Assert.Contains("kr/MasterCharacterCostume", error.Message);
+        await Assert.ThrowsAsync<InvalidDataException>(() => ProductionMaster(dir.Path, "jp", CancellationToken.None));
+    }
+
+    private static PlayerApk WriteApkData(string path, char digest)
+    {
+        Directory.CreateDirectory(Path.Combine(path, "shaders"));
+        File.WriteAllText(Path.Combine(path, "shaders", "mask.json"), "{}");
+        File.WriteAllText(Path.Combine(path, ApkData.Manifest), $$"""
+            {"format":1,"apk":{"sha256":"{{new string(digest, 64)}}","bytes":12,"unityVersion":"test"},
+             "scripts":{"file":"test","classes":[[1,"test","ns","class"]]},"resources":{},
+             "shaders":[{"name":"mask","parsed":"mask.json","source":"test","variants":[]}]}
+            """);
+        return ProductionApk(path);
+    }
+
+    [Fact]
+    public void ProductionStoryPlanRejectsAMissingEpisodeShardAndReferencedTextRowsFailClosed()
+    {
+        var source = StorySource("tw", "zh-Hant");
+        var plan = Assert.Single(ProductionStories([source]));
+        Assert.Equal("Assets/episode1-Text", plan.ShardInternals["text"]);
+        Assert.Equal("Assets/episode1-Sound", plan.ShardInternals["sound"]);
+
+        source.Catalog.Keys.Remove(plan.Key);
+        Assert.Contains("Missing story episode shard", Assert.Throws<InvalidDataException>(() => ProductionStories([source])).Message);
+
+        var document = StoryDocument(plan).Episode.Document();
+        document["text"] = new PyObject();
+        var parsed = UnityTree.Obj(PyJson.Parse(AdvStory.CanonicalJson(document)));
+        Assert.Contains("missing referenced text shard row 9", Assert.Throws<InvalidDataException>(() => ValidatePlayerStoryDocument(parsed)).Message);
+
+        var missingResource = StoryDocument(plan).Episode with
+        {
+            Resources = [new AdvStory.Resource("stage", "Adv/Stage/scene", false)]
+        };
+        var missingDocument = UnityTree.Obj(PyJson.Parse(AdvStory.CanonicalJson(missingResource.Document())));
+        Assert.Contains("resource closure is missing", Assert.Throws<InvalidDataException>(() => ValidatePlayerStoryDocument(missingDocument)).Message);
+        var presentResource = missingResource with { Resources = [new AdvStory.Resource("stage", "Adv/Stage/scene", true)] };
+        var presentDocument = UnityTree.Obj(PyJson.Parse(AdvStory.CanonicalJson(presentResource.Document())));
+        Assert.Contains("no complete export", Assert.Throws<InvalidDataException>(() => ValidatePlayerStoryDocument(presentDocument)).Message);
+    }
+
+    [Fact]
+    public void ProductionStoriesWriteContentAddressedEpisodesAndDeterministicIndex()
+    {
+        using var dir = new TempDirectory();
+        var plan = Assert.Single(ProductionStories([StorySource("tw", "zh-Hant")]));
+        var result = WriteProductionStories(dir.Path, [StoryDocument(plan)], []);
+
+        Assert.Equal(new PlayerStorySiteResult(1, 0), result);
+        var index = JsonNode.Parse(File.ReadAllBytes(Path.Combine(dir.Path, "stories.json")))!;
+        Assert.Equal("ournotes.stories/1", (string?)index["format"]);
+        Assert.Equal("stories/1.json", (string?)index["stories"]![0]!["manifest"]);
+        var manifest = JsonNode.Parse(File.ReadAllBytes(Path.Combine(dir.Path, "stories", "1.json")))!;
+        Assert.Equal(5, manifest["languages"]!.AsObject().Count);
+        var episode = manifest["files"]!["story/1.json"]!;
+        var asset = (string)episode["asset"]!;
+        Assert.StartsWith("assets/", asset);
+        Assert.True(File.Exists(Path.Combine(dir.Path, asset.Replace('/', Path.DirectorySeparatorChar))));
+        var englishAsset = (string)manifest["languages"]!["en"]!["files"]!["text.json"]!["asset"]!;
+        var english = JsonNode.Parse(File.ReadAllBytes(Path.Combine(dir.Path, englishAsset.Replace('/', Path.DirectorySeparatorChar))))!;
+        Assert.Equal("en", (string?)english["language"]);
+        Assert.Equal("zh-Hant", (string?)english["sourceLocale"]);
+        Assert.Equal("Text", (string?)english["text"]!["9"]);
+    }
+
+    [Fact]
+    public void ProductionStoryPublishesPresentStageResourceAsContentAddressedDescriptor()
+    {
+        using var dir = new TempDirectory();
+        var plan = Assert.Single(ProductionStories([StorySource("tw", "zh-Hant")]));
+        var document = StoryDocument(plan);
+        var resource = new AdvStory.Resource("stage", "Adv/Stage/scene/main", true);
+        var episode = document.Episode with { Resources = [resource] };
+        var bytes = Encoding.UTF8.GetBytes("synthetic stage artifact");
+        var artifact = new Artifact("scene.json", "main-stage", "application/json", bytes.LongLength,
+            Convert.ToHexStringLower(SHA256.HashData(bytes)), new { source = "synthetic" });
+        var exported = new PlayerStoryResourceExport(resource, [new PlayerStoryArtifact(artifact, bytes)]);
+        var result = WriteProductionStories(dir.Path, [document with { Episode = episode, ResourceExports = [exported] }], []);
+
+        Assert.Equal(new PlayerStorySiteResult(1, 0), result);
+        var manifest = JsonNode.Parse(File.ReadAllBytes(Path.Combine(dir.Path, "stories", "1.json")))!;
+        var files = manifest["files"]!.AsObject();
+        var descriptorPair = Assert.Single(files, pair => pair.Key.StartsWith("resources/stage/", StringComparison.Ordinal));
+        var descriptorAsset = (string)descriptorPair.Value!["asset"]!;
+        var descriptor = JsonNode.Parse(File.ReadAllBytes(Path.Combine(dir.Path, descriptorAsset.Replace('/', Path.DirectorySeparatorChar))))!;
+        Assert.Equal(resource.Address, (string?)descriptor["address"]);
+        Assert.Equal("stage", (string?)descriptor["kind"]);
+        var artifactRow = descriptor["artifacts"]![0]!;
+        Assert.Equal("main-stage", (string?)artifactRow["label"]);
+        Assert.Equal("application/json", (string?)artifactRow["mime"]);
+        Assert.Equal(bytes.LongLength, (long)artifactRow["bytes"]!);
+        Assert.Equal(artifact.Sha256, (string?)artifactRow["sha256"]);
+        var content = (string)artifactRow["asset"]!;
+        Assert.StartsWith("assets/", content);
+        Assert.True(File.Exists(Path.Combine(dir.Path, content.Replace('/', Path.DirectorySeparatorChar))));
+        Assert.DoesNotContain("https://", descriptor.ToJsonString(), StringComparison.OrdinalIgnoreCase);
+        VerifyNoRawPlayerApk(dir.Path);
+    }
+
+    [Fact]
+    public void ProductionStoryRejectsMissingAndUnexportablePresentResources()
+    {
+        using var dir = new TempDirectory();
+        var plan = Assert.Single(ProductionStories([StorySource("tw", "zh-Hant")]));
+        var document = StoryDocument(plan);
+        var missing = document.Episode with { Resources = [new AdvStory.Resource("stage", "Adv/Stage/scene", false)] };
+        Assert.Contains("resource closure is missing", Assert.Throws<InvalidDataException>(() =>
+            ValidatePlayerStoryDocument(missing, [])).Message);
+
+        var present = document.Episode with { Resources = [new AdvStory.Resource("stage", "Adv/Stage/scene", true)] };
+        var unsupportedDocument = document with { Episode = present };
+        Assert.Contains("no complete export", Assert.Throws<InvalidDataException>(() =>
+            WriteProductionStories(dir.Path, [unsupportedDocument], [])).Message);
+        var emptyExport = new PlayerStoryResourceExport(present.Resources[0], []);
+        Assert.Contains("no complete export", Assert.Throws<InvalidDataException>(() =>
+            WriteProductionStories(dir.Path, [unsupportedDocument with { ResourceExports = [emptyExport] }], [])).Message);
+    }
+
+    [Fact]
+    public void ProductionStoryCountsCoverAllFivePinnedLocaleDocumentsAndJapaneseRoot()
+    {
+        using var dir = new TempDirectory();
+        var sources = new[]
+        {
+            StorySource("tw", "zh-Hant"), StorySource("tw", "zh-Hans"), StorySource("en", "en"),
+            StorySource("kr", "ko"), StorySource("jp", "ja")
+        };
+        var plans = ProductionStories(sources);
+        Assert.Equal(5, plans.Length);
+        var documents = plans.Select(StoryDocument).ToArray();
+        var result = WriteProductionStories(dir.Path, documents, []);
+
+        Assert.Equal(new PlayerStorySiteResult(2, 0), result);
+        var paths = JsonNode.Parse(File.ReadAllBytes(Path.Combine(dir.Path, "stories.json")))!["stories"]!.AsArray()
+            .Select(row => (string?)row!["manifest"]).Order(StringComparer.Ordinal).ToArray();
+        Assert.Equal(new[] { "stories/1.json", "stories/jp/1.json" }, paths);
+    }
+
+    [Fact]
+    public void ModelUnionUsesRegionalApksAndPublishesProvenanceInBothManifestsAndIndex()
+    {
+        using var dir = new TempDirectory();
+        var international = WriteApkData(dir.Path, 'a');
+        var japan = WriteApkData(Path.Combine(dir.Path, "jp"), 'b');
+        var sources = Sources();
+        var models = ProductionModels(sources, international, japan);
+        Assert.Equal(new[] { "en", "ja", "ko", "shared", "zh_hans", "zh_hant" }, models.Select(m => m.Id));
+        Assert.All(models.Where(m => m.Id != "ja"), item => Assert.Equal(international, item.Apk));
+        Assert.Equal(japan, models.Single(item => item.Id == "ja").Apk);
+        var shared = models.Single(item => item.Id == "shared");
+        Assert.Equal("zh-Hant", shared.Source.Snapshot.Locale);
+        Assert.Equal("Character/Live2D/tw/shared/model/shared", shared.Key);
+        var site = Path.Combine(dir.Path, "site");
+        File.WriteAllText(Path.Combine(dir.Path, Live2DModel.SummaryFile), """{"canvas":{},"textures":[],"nodes":1}""");
+        File.WriteAllText(Path.Combine(dir.Path, Live2DModel.Index), "{}");
+        ModelSite.Ingest(site, shared.Id, shared.Key, dir.Path, [Live2DModel.Index], null, "inputs");
+        RecordModelOrigin(site, shared);
+        Assert.Equal(1, (int)ChartSite.WriteIndex(site)["models"]!);
+        var manifest = JsonNode.Parse(File.ReadAllText(Path.Combine(site, "models", "shared.json")))!["model"]!;
+        var row = JsonNode.Parse(File.ReadAllText(Path.Combine(site, ModelSite.IndexFile)))!["models"]![0]!;
+        foreach (var facts in new[] { manifest, row })
+        {
+            Assert.Equal("tw", (string?)facts["sourceRegion"]);
+            Assert.Equal("zh-Hant", (string?)facts["sourceLocale"]);
+            Assert.Equal(new[] { "tw", "en", "kr", "jp" }, facts["regions"]!.AsArray().Select(r => (string?)r));
+            Assert.Equal(international.Sha256, (string?)facts["apkSha256"]);
+        }
+        sources[^1].Catalog.Keys.Clear();
+        Assert.Contains("jp/ja", Assert.Throws<InvalidDataException>(() => ProductionModels(sources, international, japan)).Message);
+        File.Delete(Path.Combine(japan.Directory, "shaders", "mask.json"));
+        Assert.Throws<FileNotFoundException>(() => ProductionApk(japan.Directory));
+        Assert.Throws<InvalidDataException>(() => WriteApkData(japan.Directory, 'x'));
+    }
+}

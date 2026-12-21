@@ -23,27 +23,30 @@ ffmpeg = "ffmpeg"
 ffprobe = "ffprobe"
 version_url = "https://metadata.bdon.moe/current_version.json"
 version_poll_secs = 0
+# The production player reads verified local master tables, not the service's live master roots.
+chart_base_url = "https://github.com/StarMoe-org/ournotes-player/releases/download/static-base-tw-1.0.1/ournotes-static-base-tw-1.0.1.zip"
+chart_base_sha256 = "ab6ee0103e32812be74e61735a5479b6403ceb624d96613d0e70dbd17b3cca7a"
 jp_version_broker_url = "https://metadata.bdon.moe/jp/version-lease"
 
 [[regions]]
 id = "tw"
 cdn_root = "https://cdn.example.invalid"
 locale = "zh-Hant"
-locales = ["zh-Hans", "zh-Hant", "en", "ko", "ja"]
+locales = ["zh-Hans", "zh-Hant"]
 metadata_region = "hk-tw-mo"
 
 [[regions]]
 id = "en"
 cdn_root = "https://cdn.example.invalid"
 locale = "en"
-locales = ["zh-Hans", "zh-Hant", "en", "ko", "ja"]
+locales = ["en"]
 metadata_region = "en"
 
 [[regions]]
 id = "kr"
 cdn_root = "https://cdn.example.invalid"
 locale = "ko"
-locales = ["zh-Hans", "zh-Hant", "en", "ko", "ja"]
+locales = ["ko"]
 metadata_region = "kr"
 
 [[regions]]

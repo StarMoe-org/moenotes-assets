@@ -20,7 +20,19 @@ def read_file(directory, name):
 
 
 def verify(directory):
-    return _verify(lambda name: read_file(directory, name), lambda name: (directory / name).exists())
+    hashes, counts = _verify(lambda name: read_file(directory, name), lambda name: (directory / name).exists())
+    root = directory / "apk-data"
+    if root.exists():
+        _reject_links(root)
+        actual = set()
+        for path in root.rglob("*"):
+            _reject_links(path)
+            if path.is_file():
+                actual.add(path.relative_to(directory).as_posix())
+        expected = {name for name in hashes if name.startswith("apk-data/")}
+        if actual != expected:
+            raise IntegrityError("APK-derived data contains missing or unreferenced files")
+    return hashes, counts
 
 
 def blob_key(sha):
@@ -38,7 +50,7 @@ def stage(store, directory, previous=None):
     files, counts = verify(directory)
     if previous:
         prior = read_version(store, previous, "player", FORMAT)["counts"]
-        for kind in ("charts", "models"):
+        for kind in ("charts", "models", "apk_data"):
             if prior.get(kind) and not counts.get(kind):
                 raise IntegrityError(f"Missing previously included player {kind}")
     for name, sha in files.items():
@@ -112,6 +124,82 @@ def _check_references(read, kind, doc):
                 require(layer["file"])
     except (AttributeError, KeyError, TypeError, ValueError) as error:
         raise IntegrityError(f"Invalid {kind} entry document: {error}") from error
+
+
+def _apk_data_files(read, exists, hashes):
+    manifest = "apk-data/apk.json"
+    if not exists(manifest):
+        return 0
+    try:
+        data = read(manifest)
+        doc = json.loads(data)
+        if not isinstance(doc, dict) or type(doc.get("format")) is not int or doc["format"] != 1:
+            raise IntegrityError("Invalid APK-derived data format")
+        apk = doc.get("apk")
+        scripts = doc.get("scripts")
+        if (not isinstance(apk, dict) or type(apk.get("bytes")) is not int or apk["bytes"] <= 0
+                or not isinstance(apk.get("unityVersion"), str) or not apk["unityVersion"]
+                or not isinstance(scripts, dict) or not isinstance(scripts.get("file"), str)
+                or not isinstance(scripts.get("classes"), list) or not scripts["classes"]
+                or not isinstance(doc.get("resources"), dict) or not isinstance(doc.get("shaders"), list)):
+            raise IntegrityError("Invalid APK-derived data manifest")
+        apk_sha = checked_hash(apk.get("sha256"))
+        source_manifest = "apk-data/source.json"
+        if not exists(source_manifest):
+            raise IntegrityError("APK-derived source provenance is missing")
+        source_data = read(source_manifest)
+        source = json.loads(source_data)
+        if (not isinstance(source, dict) or type(source.get("format")) is not int or source["format"] != 1
+                or not isinstance(source.get("package"), str) or not source["package"]
+                or type(source.get("versionCode")) is not int or source["versionCode"] <= 0
+                or not isinstance(source.get("versionName"), str)
+                or source.get("baseSha256") != apk_sha or source.get("playSha256") != apk_sha
+                or source.get("baseBytes") != apk["bytes"]
+                or source.get("scriptsSha256") != apk.get("scriptsSha256")
+                or source.get("bootSha256", apk_sha) != apk.get("bootSha256", apk_sha)):
+            raise IntegrityError("APK-derived source provenance does not match apk.json")
+        checked_hash(source.get("manifestSha256"))
+        for row in scripts["classes"]:
+            if (not isinstance(row, list) or len(row) != 4 or type(row[0]) is not int
+                    or any(not isinstance(value, str) for value in row[1:])):
+                raise IntegrityError("Invalid APK script class record")
+
+        hashes[manifest] = digest(data)
+        hashes[source_manifest] = digest(source_data)
+        referenced = {manifest, source_manifest}
+
+        def shader_file(relative):
+            if not isinstance(relative, str) or "\\\\" in relative or relative.startswith("/"):
+                raise IntegrityError("Invalid APK shader path")
+            path = "apk-data/shaders/" + relative
+            try:
+                _validate_key(path)
+            except ValueError as error:
+                raise IntegrityError("Invalid APK shader path") from error
+            if path not in referenced:
+                raw = read(path)
+                hashes[path] = digest(raw)
+                referenced.add(path)
+            return path
+
+        shader_names = set()
+        for shader in doc["shaders"]:
+            if not isinstance(shader, dict) or not isinstance(shader.get("name"), str) or not shader["name"]:
+                raise IntegrityError("Invalid APK shader record")
+            if shader["name"] in shader_names:
+                raise IntegrityError("Duplicate APK shader name")
+            shader_names.add(shader["name"])
+            shader_file(shader.get("parsed"))
+            variants = shader.get("variants")
+            if not isinstance(variants, list):
+                raise IntegrityError("Invalid APK shader variants")
+            for variant in variants:
+                if not isinstance(variant, dict) or not isinstance(variant.get("file"), str):
+                    raise IntegrityError("Invalid APK shader variant")
+                shader_file(variant["file"])
+        return len(referenced)
+    except (KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
+        raise IntegrityError("Invalid APK-derived data manifest") from error
 
 
 def _verify(read, exists):
@@ -191,6 +279,9 @@ def _verify(read, exists):
                 raise IntegrityError(f"Mismatched byte count: {name}")
             _check_references(read, kind, doc)
         counts[kind] = len(seen)
+    apk_files = _apk_data_files(read, exists, hashes)
+    if apk_files:
+        counts["apk_data"] = apk_files
     if not any(counts.values()):
-        raise IntegrityError("No player charts or models")
+        raise IntegrityError("No player charts, models, or APK-derived data")
     return hashes, counts

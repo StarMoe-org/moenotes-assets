@@ -6,7 +6,8 @@ from contextlib import redirect_stderr
 from pathlib import Path
 from unittest.mock import patch
 
-from updater.assets import AssetPublication, AssetUpdater, selection
+from updater.assets import AssetPublication, AssetUpdater, CatalogAssetUpdater, check_inventory, check_output, selection
+from updater.pipeline import SOURCES
 from updater.publication import IntegrityError, digest, encode, object_key
 from updater.source import SourceError
 from updater.storage import LocalStore
@@ -40,6 +41,45 @@ class Media:
         name, media = ("a.m4a", "audio/mp4") if key.startswith("Cri/") else ("b.txt", "text/plain; charset=utf-8")
         return dict(inputs=[dict(id=sha, plain_sha256=sha, download_sha256=sha)],
                     files=[dict(data=data, name=name, media_type=media, bytes=len(data), sha256=sha)])
+
+    def finish(self):
+        return dict(stable=["hk-tw-mo"])
+
+
+class CatalogMedia:
+    key = "Text/catalog"
+    score = "Live/MusicScore/sample"
+
+    def __init__(self):
+        self.content = {self.key: b'{"catalog":true}'}
+        self.probe = digest(b"catalog-probe")
+        self.mismatch = False
+        self.work = []
+
+    def plan_catalog(self, region, locale, known):
+        metadata_region = "hk-tw-mo" if region == "tw" else region
+        if known == self.probe:
+            return dict(unchanged=True, metadata_region=metadata_region)
+        data = self.content[self.key]
+        sha = digest(data)
+        item = dict(key=self.key, converter="text", profile="text-profile",
+                    identity=digest(encode([self.key, sha])), dependencies=[sha])
+        inventory = dict(catalog_keys=3 if self.mismatch else 2, assets=1,
+                         converters={"text": 1}, delegated={"jackets": 0, "scores": 1}, skipped={},
+                         delegated_keys={"jackets": [], "scores": [self.score]}, skipped_keys={},
+                         types={self.key: "UnityEngine.TextAsset", self.score: "UnityEngine.TextAsset"})
+        return dict(source=dict(region=region, locale=locale, metadata_region=metadata_region,
+                                catalog_sha256=digest(b"catalog"), snapshot="catalog", probe=self.probe),
+                    catalog_keys=2, inventory=inventory,
+                    groups=[dict(converter="text", items=[item])])
+
+    def extract(self, key):
+        self.work.append(key)
+        data = self.content[key]
+        sha = digest(data)
+        return dict(inputs=[dict(id=sha, plain_sha256=sha, download_sha256=sha)],
+                    files=[dict(data=data, name="catalog.json", media_type="application/json",
+                                bytes=len(data), sha256=sha)])
 
     def finish(self):
         return dict(stable=["hk-tw-mo"])
@@ -114,10 +154,35 @@ class AssetTests(unittest.TestCase):
         with patch.object(self.source, "extract", side_effect=AssertionError("extracted twice")):
             self.assertEqual(self.run_media(verify=True)["asset_hits"], 6)
 
+    def test_full_catalog_publishes_every_generic_key_and_reuses_unchanged_inventory(self):
+        source = CatalogMedia()
+        first = CatalogAssetUpdater(self.store, verify=True).run(source, ["zh-cn"])
+        self.assertEqual(first["assets"], 1)
+        self.assertEqual(source.work, [CatalogMedia.key])
+        scope = AssetPublication(self.store).languages["zh-cn"]
+        self.assertEqual(scope["inventory"]["catalog_keys"], 2)
+        self.assertEqual(scope["inventory"]["delegated"]["scores"], 1)
+        self.assertIn(CatalogMedia.key, scope["entries"])
+
+        source.work.clear()
+        repeat = CatalogAssetUpdater(self.store, verify=True).run(source, ["zh-cn"])
+        self.assertEqual(source.work, [])
+        self.assertEqual(repeat["assets"], 0)
+        self.assertEqual(repeat["revision"], first["revision"])
+
+    def test_full_catalog_inventory_must_account_for_every_key(self):
+        source = CatalogMedia()
+        source.mismatch = True
+        with self.assertRaisesRegex(IntegrityError, "does not account for every catalog key"):
+            CatalogAssetUpdater(self.store).run(source, ["zh-cn"])
+        self.assertIsNone(self.store.read(AssetPublication.current))
+
     def test_strict_selection(self):
         for rows in ([], ROWS * 2, [("other", "X/", "X/a")], [("text", "X/", "X/../b")], [("text", "X/", "Y/b")]):
             with self.assertRaises(ValueError):
                 selection(rows)
+        self.assertEqual(selection([("cri", "Cri/", "Cri/Video/sample")])[0]["converter"], "cri")
+        check_output("cri", "sample.mp4", dict(media_type="video/mp4", bytes=1, sha256=digest(b"x")))
 
 
 @unittest.skipUnless(os.environ.get("MOENOTES_MEDIA_SNAPSHOT"), "Set MOENOTES_MEDIA_SNAPSHOT to the four-key TW store")

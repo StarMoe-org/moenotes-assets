@@ -105,7 +105,11 @@ public sealed partial class AssetService
             Directory.CreateDirectory(stage); var output = Path.Combine(stage, "out");
             Artifact[] files;
             await workers.WaitAsync(token);
-            try { files = await Processes.Worker(new(Config.ForSnapshot(snapshot), target, leases.Select(l => l.Value.Input).ToArray(), output, Mode: "live2d", ApkData: apkData), stage, token); }
+            try
+            {
+                if (updaterSession != null) Interlocked.Increment(ref updaterSession.Extractions);
+                files = await Processes.Worker(new(Config.ForSnapshot(snapshot), target, leases.Select(l => l.Value.Input).ToArray(), output, Mode: "live2d", ApkData: apkData), stage, token);
+            }
             finally { workers.Release(); }
             ModelSite.Ingest(ChartSiteRoot, id, key, output, files.Select(f => f.Name), names, inputs);
         }

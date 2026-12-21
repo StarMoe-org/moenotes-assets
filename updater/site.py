@@ -4,7 +4,7 @@ import json
 import sys
 from pathlib import Path
 
-from . import player_site
+from . import companions, player_site
 from .assets import check_output
 from .music_site import MARKER, immutable, outputs
 from .pipeline import SOURCES
@@ -28,6 +28,10 @@ def routes(publications):
             raise IntegrityError(f"Conflicting release path: {path}")
 
     for pub in publications:
+        if pub.collection == "companions":
+            for name, sha in pub.files.items():
+                add(name, {"sha256": sha, "_companions": True})
+            continue
         for language, scope in pub.languages.items():
             region, locale = SOURCES[language]
             prefix = "" if region == "tw" else region + "/"
@@ -43,7 +47,7 @@ def routes(publications):
                     add(prefix + locale + suffix, ref)
                     if converter == "image":
                         add(language + suffix, ref)
-                    if converter in ("audio", "video") or key.startswith(("Live/MusicScore/", "Image/Jacket/")):
+                    if converter in ("audio", "video", "cri") or key.startswith(("Live/MusicScore/", "Image/Jacket/")):
                         shared.setdefault((region, suffix), {})[locale] = ref
 
     # The UI can request a score or a clip in another UI language, within the same catalog region.
@@ -103,17 +107,26 @@ def publish(store, output, *, player=None):
     extra = {}
     if pinned or player is not None:
         player_files, counts = player_site.restore(source, pinned) if pinned else player_site.verify(player)
-        for kind in ("charts", "models"):
+        for kind in ("charts", "models", "apk_data"):
             if prior_player.get(kind) and not counts.get(kind):
                 raise IntegrityError(f"Missing previously included player {kind}")
         hashes.update({f"chart-site/{name}": sha for name, sha in player_files.items()})
         extra["player"] = dict(path="chart-site", **counts)
         if pinned:
             extra["player"]["revision"] = pinned
+    companion = pubs.get("companions")
+    if companion is not None:
+        extra["companions"] = dict(companion.metadata, revision=companion.revision)
     index = encode(dict(format=FORMAT, root=root, music=music, servers=servers, files=hashes, **extra))
     directory = f"versions/{digest(index)}"
     for name, ref in paths.items():
-        immutable(site, f"{directory}/{name}", scores.load(ref))
+        if ref.get("_companions"):
+            value = companions.load(source, ref["sha256"])
+            if digest(value) != ref["sha256"]:
+                raise IntegrityError(f"Companion object changed during export: {name}")
+        else:
+            value = scores.load(ref)
+        immutable(site, f"{directory}/{name}", value)
     for name, value in data.items():
         immutable(site, f"{directory}/{name}", value)
     for name, sha in player_files.items():

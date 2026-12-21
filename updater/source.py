@@ -65,7 +65,10 @@ class AssetSource:
             emit("source.request.failed", **context, error_type="SourceError", elapsed_ms=elapsed_ms)
             raise SourceError(reply["error"])
         if action == "plan":
-            emit("source.plan.done", **context, count=len(reply.get("items", [])),
+            count = len(reply.get("items", []))
+            if context["scope"] == "catalog":
+                count = sum(len(group.get("items", [])) for group in reply.get("groups", []))
+            emit("source.plan.done", **context, count=count,
                  status="unchanged" if reply.get("unchanged") else "planned", elapsed_ms=elapsed_ms)
         elif action == "extract" and elapsed_ms >= SLOW_REQUEST_MS:
             emit("source.request.slow", **context, elapsed_ms=elapsed_ms)
@@ -81,8 +84,17 @@ class AssetSource:
         return self.request("plan", scope="assets", region=region, locale=locale, converter=converter,
                             prefix=prefix, keys=keys, known=known)
 
+    def plan_catalog(self, region, locale, known=None):
+        return self.request("plan", scope="catalog", region=region, locale=locale, known=known)
+
     def plan_bgm(self, region, locale, keys, known=None):
         return self.request("plan", scope="bgm", region=region, locale=locale, keys=keys, known=known)
+
+    def build_player(self):
+        result = self.request("player")
+        if not isinstance(result.get("path"), str):
+            raise SourceError("Player builder returned no local output")
+        return result
 
     def extract(self, key):
         result = self.request("extract", key=key)
@@ -101,8 +113,12 @@ class AssetSource:
 
 @contextmanager
 def open_source(assembly, config):
-    # The extraction worker needs no access to the publisher's AWS environment.
-    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("AWS_")}
+    # The C# source process never receives publisher, Playfetch-account, or Mihomo subscription credentials.
+    blocked = {"VERSION", "DEFAULT", "ACCOUNTS", "SUBSCRIBE_URL", "PLAYFETCH_CREDENTIALS",
+               "PLAYFETCH_CREDENTIALS_B64", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY"}
+    prefixes = ("AWS_", "ACCOUNTS_", "MOENOTES_PLAYFETCH_")
+    env = {k: v for k, v in os.environ.items()
+           if k.upper() not in blocked and not k.upper().startswith(prefixes)}
     with subprocess.Popen(["dotnet", assembly, "asset-source", config], env=env,
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, encoding="utf-8") as proc:
         try:

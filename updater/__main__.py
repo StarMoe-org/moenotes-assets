@@ -1,17 +1,19 @@
 import argparse
 import json
+import os
 import sys
 import time
 from pathlib import Path
 
 from nnnotes import musicdata
 
-from .assets import AssetUpdater, selection
+from .assets import AssetUpdater, CatalogAssetUpdater, selection
 from .diagnostics import summarize_suppression
 from .jackets import JacketEncoder
 from .master import MasterData, MasterError
 from .music import MusicEncoder
 from .pipeline import ConflictDuringBuild, SOURCES, Updater, run_pipelines
+from .production_player import build as build_player
 from .publication import IntegrityError
 from .replay import Replay
 from .scores import ScoreUpdater
@@ -21,9 +23,10 @@ from .storage import LocalStore, S3Store
 
 def main():
     parser = argparse.ArgumentParser(description="Build shared assets and nnnotes music data in isolation.")
-    parser.add_argument("--scope", choices=("jackets", "scores", "all", "assets"), default="jackets")
+    parser.add_argument("--scope", choices=("jackets", "scores", "all", "assets"), default="jackets",
+                        help="all includes jackets, scores, replay/deck and every supported general catalog asset")
     parser.add_argument("--asset", nargs=3, action="append", metavar=("CONVERTER", "PREFIX", "KEY"),
-                        help="Repeat to select all desired keys for --scope assets (image/text/audio/video)")
+                        help="Repeat to select desired keys for --scope assets (image/text/audio/video/cri)")
     parser.add_argument("--master-root", help="MasterData sync HTTPS root or local mirror with index.json (scores/all)")
     parser.add_argument("--replay", action="store_true", help="Build replay and deck data (implies --deck --bgm)")
     parser.add_argument("--replay-engine", type=Path, help="Matching WASM replay package for --replay")
@@ -83,6 +86,8 @@ def main():
         pipelines.append(AssetUpdater(store, selected, verify=args.verify))
     if args.scope in ("jackets", "all"):
         pipelines.append(Updater(store, JacketEncoder(), verify=args.verify, allow_tw_ja=args.allow_tw_ja))
+    if args.scope == "all":
+        pipelines.append(CatalogAssetUpdater(store, verify=args.verify))
     if args.scope in ("scores", "all"):
         deck = musicdata.Deck(aptitude=args.gekisou_aptitude, cache=args.stats_cache) if args.deck else None
         replay = Replay(deck, args.replay_engine, args.recommend_engine) if args.replay else None
@@ -92,8 +97,21 @@ def main():
     if args.offline:
         report = scores.replay(args.language)
     else:
+        after_prepare = None
+        if args.scope == "all":
+            apk_data = os.environ.get("MOENOTES_PLAYER_APK_DATA")
+            if not apk_data or not Path(apk_data).is_dir():
+                parser.error("--scope all requires verified MOENOTES_PLAYER_APK_DATA")
+            master_root = os.environ.get("MOENOTES_PLAYER_MASTER_ROOT")
+            if not master_root or not Path(master_root).is_dir():
+                parser.error("--scope all requires verified MOENOTES_PLAYER_MASTER_ROOT")
+            def after_prepare(source):
+                player = build_player(source, store, apk_data)
+                return dict(player_revision=player["revision"], companions_revision=player["companions_revision"],
+                            player_charts=player["charts"], player_models=player["models"], player_apk_data=player["apk_data"],
+                            player_stories=player["stories"], player_story_models=player["story_models"])
         with open_source(args.assembly, args.config) as source:
-            report = run_pipelines(source, args.language or SOURCES, pipelines)
+            report = run_pipelines(source, args.language or SOURCES, pipelines, after_prepare=after_prepare)
     report["elapsed_seconds"] = round(time.monotonic() - started, 3)
     print(json.dumps(report, sort_keys=True))
     return 1 if report["failures"] else 0

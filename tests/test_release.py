@@ -150,6 +150,29 @@ class ReleaseTests(unittest.TestCase):
             release.publish(self.store)
         self.assertEqual(self.store.read(ROOT), before)
 
+    def test_companions_are_pinned_carried_forward_and_rollback_checked(self):
+        revision = "f" * 64
+        path = f"game-ui/tw/{'a' * 64}/manifest.json"
+        files = {path: "b" * 64}
+        metadata = dict(roots=[path], game_ui={"tw": path}, counts={"game_ui": 1}, files=1, bytes=128)
+        with patch.object(release.companions, "restore", return_value=(files, metadata)):
+            first = release.publish(self.store, companions_revision=revision)
+            self.assertEqual(first["collections"]["companions"], revision)
+            before = self.store.read(ROOT)
+            reduced = dict(roots=[], game_ui={}, counts={}, files=0, bytes=0)
+            def restore(_store, candidate):
+                return (files, metadata) if candidate == revision else (files, reduced)
+            with patch.object(release.companions, "restore", side_effect=restore):
+                with self.assertRaisesRegex(IntegrityError, "Missing previously published companion"):
+                    release.publish(self.store, companions_revision="e" * 64)
+            self.assertEqual(self.store.read(ROOT), before)
+            self.change_cover()
+            second = release.publish(self.store)
+            self.assertEqual(second["collections"]["companions"], revision)
+            restored = release.publish(self.store, first["revision"])
+            self.assertEqual(restored["collections"]["companions"], revision)
+            self.assertEqual(restored["generation"], 3)
+
     def test_candidate_changes_during_validation(self):
         validate = release.validate
 

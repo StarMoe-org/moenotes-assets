@@ -152,6 +152,159 @@ public class AssetUpdaterSourceTests
         });
     }
 
+    private static readonly Snapshot Sample = new("fixture", "catalog", "tw", "zh-Hans", "v1", "https://cdn.invalid", "hash", 1);
+
+    [Fact]
+    public async Task OfflineInventoryUsesTheSameAliasesAndTypesAsSpecialists()
+    {
+        const string jacket = "Image/Jacket/cover", atlas = "Image/Jacket/atlas", text = "Text/regular";
+        using var dir = new TempDirectory();
+        await using var service = new AssetService(new Config { DataDir = dir.Path, CdnRoot = Sample.CdnRoot });
+        var catalog = Catalog.Parse(Fixture.Catalog(1, 1, Catalog.Plain, jacketKey: jacket));
+        var score = catalog.Target(Fixture.Key);
+        var image = catalog.Target(jacket);
+        catalog.Keys["0000-guid"] = [score.Id];
+        catalog.Keys[atlas] = [1];
+        catalog.Locations[1] = image with { Id = 1, Key = atlas, Internal = "atlas", ResourceType = "UnityEngine.U2D.SpriteAtlas" };
+        catalog.Keys["Image/Jacket/sprite"] = [2];
+        catalog.Locations[2] = image with { Id = 2, Key = "Image/Jacket/sprite", Internal = "sprite", ResourceType = "UnityEngine.Sprite" };
+        catalog.Keys[text] = [3];
+        catalog.Locations[3] = score with { Id = 3, Key = text, Internal = "text" };
+        catalog.Keys["Live/MusicScore/alias"] = [3];
+        catalog.Keys["all"] = [score.Id, image.Id];
+        var (inventory, groups) = service.DescribeCatalogAssets(Sample, catalog);
+        Assert.Equal(6, inventory.CatalogKeys);
+        Assert.Equal(2, inventory.Assets);
+        Assert.Equal(new[] { "all" }, inventory.SkippedKeys["ambiguous_key"]);
+        Assert.Equal("Ambiguous", inventory.Types["all"]);
+        Assert.Equal("UnityEngine.U2D.SpriteAtlas", inventory.Types[atlas]);
+        Assert.Equal(new[] { atlas, text }, groups.SelectMany(g => g.Items).Select(item => item.Key));
+        Assert.Equal(new[] { jacket, "Image/Jacket/sprite" }, inventory.DelegatedKeys["jackets"]);
+        Assert.Equal(new[] { Fixture.Key }, inventory.DelegatedKeys["scores"]);
+        foreach (var (scope, keys) in inventory.DelegatedKeys)
+            Assert.Equal(keys, AssetService.SpecializedKeys(catalog, scope));
+    }
+
+    [Fact]
+    public async Task OfflineInventoryRedactsUnsafeKeysAndOnlySkipsExplicitReasons()
+    {
+        using var dir = new TempDirectory();
+        await using var service = new AssetService(new Config { DataDir = dir.Path, CdnRoot = Sample.CdnRoot });
+        const string local = "Text/local", unsafeKey = "https://example.invalid/private?value=fixture";
+        var catalog = Catalog.Parse(Fixture.Catalog(1, 1, Catalog.Plain, internalId: "local/hidden.bundle", assetKey: local));
+        var target = catalog.Target(local);
+        catalog.Keys[unsafeKey] = [1];
+        catalog.Locations[1] = target with { Id = 1, Key = unsafeKey, Internal = "different", ResourceType = unsafeKey };
+        var (inventory, groups) = service.DescribeCatalogAssets(Sample, catalog);
+        Assert.Empty(groups);
+        Assert.Equal(new[] { local }, inventory.SkippedKeys["local_dependency"]);
+        var alias = Assert.Single(inventory.SkippedKeys["unsafe_key"]);
+        Assert.Matches("^redacted-[0-9a-f]{64}$", alias);
+        Assert.Equal("Redacted", inventory.Types[alias]);
+        Assert.DoesNotContain("private", Json.Write(inventory));
+        Assert.DoesNotContain("hidden.bundle", Json.Write(inventory));
+        Assert.DoesNotContain("://", Json.Write(inventory));
+
+        var dependency = catalog.Locations[Assert.Single(target.Dependencies)];
+        catalog.Locations[dependency.Id] = dependency with { Provider = "Broken.Provider" };
+        Assert.Throws<InvalidDataException>(() => service.DescribeCatalogAssets(Sample, catalog));
+        catalog.Locations[dependency.Id] = dependency with { Internal = "{UnityEngine.AddressableAssets.Addressables.RuntimePath}/Android/shared_monoscripts.bundle" };
+        Assert.Throws<InvalidDataException>(() => service.DescribeCatalogAssets(Sample, catalog));
+        catalog.Keys[local] = [];
+        Assert.Throws<InvalidDataException>(() => service.DescribeCatalogAssets(Sample, catalog));
+    }
+
+    [Fact]
+    public async Task OfflineInventoryExportsBinaryTextAndRejectsTruncatedOutput()
+    {
+        const string key = "Text/binary";
+        using var dir = new TempDirectory();
+        await using var service = new AssetService(new Config { DataDir = dir.Path, CdnRoot = Sample.CdnRoot });
+        byte[] body = [0xff, 0xfe, 0, 1];
+        var serialized = Fixture.Serialized(body: body);
+        var bundle = Fixture.Bundle(serialized);
+        var catalog = Catalog.Parse(Fixture.Catalog(bundle.Length, ~BinaryTools.Crc32(serialized), Catalog.Plain, assetKey: key));
+        var input = Path.Combine(dir.Path, "fixture.bundle");
+        await File.WriteAllBytesAsync(input, bundle);
+        var dependency = Assert.Single(catalog.Closure(key));
+        var result = await Worker.Run(new WorkerJob(service.Config, catalog.Target(key), [new(dependency, input)], Path.Combine(dir.Path, "out")));
+        var file = Assert.Single(result);
+        Assert.Equal(Crypto.Sha256(body), file.Sha256);
+        var published = new PublishedFile("binary", file.Name, file.Label, file.MediaType, file.Bytes, file.Sha256, null);
+        var manifest = new Manifest("fixture", Sample.Id, key, Worker.Profile, [], [published]);
+        var output = JsonNode.Parse(Json.Write(service.SourceOutput(manifest, false, "text")))!;
+        var binary = Assert.Single(output["files"]!.AsArray())!;
+        Assert.Equal("fixture.bin", (string?)binary["name"]);
+        Assert.Equal("application/octet-stream", (string?)binary["media_type"]);
+        var broken = published with { Id = "broken", Label = "../invalid" };
+        Assert.Throws<InvalidDataException>(() => service.SourceOutput(manifest with { Files = [published, broken] }, false, "text"));
+    }
+
+    [Fact]
+    public async Task CatalogInventoryPlansGenericAssetsWithConverterAndProvenance()
+    {
+        const string key = "Text/catalog";
+        var bundle = Fixture.Bundle(Fixture.Serialized());
+        var catalog = Fixture.Catalog(bundle.Length, 0, Catalog.Plain, "UnityEngine.TextAsset", assetKey: key);
+        await WithCatalog(catalog, bundle, async config =>
+        {
+            var request = Json.Write(new { action = "plan", scope = "catalog", region = "tw", locale = "zh-Hans" });
+            var replies = await Run(config, request, Extract(key));
+            var plan = replies[0];
+            var inventory = plan["inventory"]!;
+            Assert.Equal(1, (int)plan["catalog_keys"]!);
+            Assert.Equal(1, (int)inventory["assets"]!);
+            Assert.Equal(1, (int)inventory["converters"]!["text"]!);
+            Assert.Equal(0, (int)inventory["delegated"]!["jackets"]!);
+            Assert.Equal(0, (int)inventory["delegated"]!["scores"]!);
+            Assert.Empty(inventory["delegated_keys"]!["jackets"]!.AsArray());
+            Assert.Empty(inventory["skipped_keys"]!.AsObject());
+            Assert.Equal("UnityEngine.TextAsset", (string?)inventory["types"]![key]);
+            Assert.DoesNotContain("://", Json.Write(plan));
+            var group = Assert.Single(plan["groups"]!.AsArray())!;
+            Assert.Equal("text", (string?)group["converter"]);
+            var item = Assert.Single(group["items"]!.AsArray())!;
+            Assert.Equal(key, (string?)item["key"]);
+            Assert.Equal("text", (string?)item["converter"]);
+            Assert.Equal(1, (int)replies[^1]["extractions"]!);
+            Assert.Equal("application/json", (string?)Assert.Single(replies[1]["files"]!.AsArray())!["media_type"]);
+        });
+    }
+
+    [Fact]
+    public async Task CatalogInventoryAccountsForSpecializedAndUnsupportedKeys()
+    {
+        var bundle = Fixture.Bundle(Fixture.Serialized());
+        var scoreKey = "Live/MusicScore/catalog";
+        var scoreCatalog = Fixture.Catalog(bundle.Length, 0, Catalog.Plain, "UnityEngine.TextAsset", assetKey: scoreKey);
+        await WithCatalog(scoreCatalog, bundle, async config =>
+        {
+            var request = Json.Write(new { action = "plan", scope = "catalog", region = "tw", locale = "zh-Hans" });
+            var replies = await Run(config, request, Extract(scoreKey));
+            var inventory = replies[0]["inventory"]!;
+            Assert.Equal(1, (int)inventory["catalog_keys"]!);
+            Assert.Equal(0, (int)inventory["assets"]!);
+            Assert.Equal(1, (int)inventory["delegated"]!["scores"]!);
+            Assert.Equal(scoreKey, (string?)Assert.Single(inventory["delegated_keys"]!["scores"]!.AsArray()));
+            Assert.Empty(replies[0]["groups"]!.AsArray());
+            Denied(replies[1]);
+        });
+
+        var unsupportedKey = "Prefab/not-exported";
+        var unsupported = Fixture.Catalog(bundle.Length, 0, Catalog.Plain, "UnityEngine.GameObject", assetKey: unsupportedKey);
+        await WithCatalog(unsupported, bundle, async config =>
+        {
+            var request = Json.Write(new { action = "plan", scope = "catalog", region = "tw", locale = "zh-Hans" });
+            var replies = await Run(config, request);
+            var inventory = replies[0]["inventory"]!;
+            Assert.Equal(1, (int)inventory["catalog_keys"]!);
+            Assert.Equal(0, (int)inventory["assets"]!);
+            Assert.Equal(1, (int)inventory["skipped"]!["unsupported_type"]!);
+            Assert.Equal(unsupportedKey, (string?)Assert.Single(inventory["skipped_keys"]!["unsupported_type"]!.AsArray()));
+            Assert.Empty(replies[0]["groups"]!.AsArray());
+        });
+    }
+
     [Theory]
     [InlineData("audio", "Cri/Sound/Test", "CriWare.Assets.CriAtomAcbAsset", "synthetic-tone.m4a")]
     [InlineData("video", "Cri/Video/Test", "CriWare.Assets.CriManaUsmAsset", "Test.mp4")]

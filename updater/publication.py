@@ -35,7 +35,7 @@ def object_key(ref):
            "application/json": "json", "application/gzip": "gz",
            "text/plain; charset=utf-8": "sus", "application/x-cri-acb": "acb",
            "text/javascript": "js", "application/wasm": "wasm",
-           "audio/mp4": "m4a", "video/mp4": "mp4"}[ref["media_type"]]
+           "audio/mp4": "m4a", "video/mp4": "mp4", "application/octet-stream": "bin"}[ref["media_type"]]
     return f"store/{sha[:2]}/{sha}.{ext}"
 
 
@@ -80,7 +80,7 @@ def root_pointer(pointer):
 
 def root_collections(store, revision):
     refs = read_version(store, revision, "root", ROOT_FORMAT)["collections"]
-    if not isinstance(refs, dict) or not {"jackets", "scores"} <= refs.keys() <= {"jackets", "scores", "assets", "player"}:
+    if not isinstance(refs, dict) or not {"jackets", "scores"} <= refs.keys() <= {"jackets", "scores", "assets", "player", "companions"}:
         raise IntegrityError("Invalid root collections")
     return {name: checked_hash(value) for name, value in refs.items()}
 
@@ -201,7 +201,7 @@ class Snapshot:
         data = encode({"format": self.format, "languages": languages})
         revision = digest(data)
         self.validate(languages, verify, revision != self.revision)
-        if revision == self.revision or not any(scope["entries"] for scope in languages.values()):
+        if revision == self.revision or not any(scope["entries"] or scope.get("inventory") for scope in languages.values()):
             return self.revision
         self.immutable(version_key(revision, self.collection), data)
         return revision

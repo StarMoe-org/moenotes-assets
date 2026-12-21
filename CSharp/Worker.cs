@@ -46,6 +46,7 @@ public static class Worker
         Directory.CreateDirectory(job.Output); var output = new Output(job);
         if (job.Mode == "acb") return CueSheet(job, output);
         if (job.Mode == "live2d") return Live2DModel.Build(job);
+        if (job.Mode == "adv") return AdvStory.BuildWorker(job);
         if (job.Target.Provider == Catalog.Cri || (job.Target.ResourceType.StartsWith("CriWare.", StringComparison.Ordinal) && job.Inputs.Any(i => i.Location.Provider == Catalog.Cri)))
         {
             var inputs = job.Inputs.Where(i => i.Location.Provider == Catalog.Cri).ToArray();
@@ -172,7 +173,7 @@ public static class Worker
         }
         finally { manager.UnloadAll(true); }
     }
-    private static AssetExternal Resolve(AssetsManager manager, AssetsFileInstance file, AssetTypeValueField pointer)
+    internal static AssetExternal Resolve(AssetsManager manager, AssetsFileInstance file, AssetTypeValueField pointer)
     {
         return Resolve(manager, file, pointer["m_FileID"].AsInt, pointer["m_PathID"].AsLong);
     }
@@ -241,7 +242,7 @@ public static class Worker
         }
     }
     // Read bytes directly because a TextAsset's m_Script may contain binary or gzip data.
-    private static (string Name, byte[] Bytes) TextAssetBytes(AssetExternal asset, long limit)
+    internal static (string Name, byte[] Bytes) TextAssetBytes(AssetExternal asset, long limit)
     {
         var reader = asset.file.file.Reader; var start = asset.info.GetAbsoluteByteOffset(asset.file.file); reader.Position = start;
         var name = reader.ReadCountStringInt32(); reader.Align();

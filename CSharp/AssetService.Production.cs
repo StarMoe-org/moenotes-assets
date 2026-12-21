@@ -1,0 +1,258 @@
+using System.Security.Cryptography;
+using System.Text.Json.Nodes;
+using static MoenotesAssets.Config;
+namespace MoenotesAssets;
+
+public sealed partial class AssetService
+{
+    // Priority is independent of the order in which Python planned the five catalogs.
+    private static readonly (string Region, string Locale)[] PlayerScopes =
+        [("tw", "zh-Hant"), ("tw", "zh-Hans"), ("en", "en"), ("kr", "ko"), ("jp", "ja")];
+
+    internal static Snapshot[] ProductionSnapshots(IReadOnlyDictionary<(string Region, string Locale), Snapshot> pinned)
+    {
+        var snapshots = new List<Snapshot>();
+        foreach (var scope in PlayerScopes)
+        {
+            if (!pinned.TryGetValue(scope, out var snapshot) || string.IsNullOrEmpty(snapshot.Id) || (snapshot.Region, snapshot.Locale) != scope)
+                throw new InvalidDataException($"Missing or mismatched player snapshot: {scope.Region}/{scope.Locale}");
+            snapshots.Add(snapshot);
+        }
+        Require(pinned.Count == snapshots.Count, "Unexpected player snapshot scope");
+        return [.. snapshots];
+    }
+
+    private static string PlayerDirectory(string variable)
+    {
+        var value = Environment.GetEnvironmentVariable(variable);
+        Require(!string.IsNullOrWhiteSpace(value) && Directory.Exists(value), $"Missing player directory: {variable}");
+        return Path.GetFullPath(value!);
+    }
+
+    // The updater already validates this sparse checkout against the live version document. Re-check every
+    // required raw table here and never fall back to an unpinned master endpoint.
+    internal static async Task<Dictionary<string, JsonArray>> ProductionMaster(string root, string region, CancellationToken token)
+    {
+        var path = Path.GetFullPath(root);
+        var index = JsonNode.Parse(await File.ReadAllBytesAsync(Path.Combine(path, "current_version.json"), token))?.AsObject()
+            ?? throw new InvalidDataException("Invalid local player master index");
+        var slug = region switch { "tw" => "hk-tw-mo", "en" => "en", "kr" => "kr", "jp" => "jp", _ => throw new InvalidDataException("Unknown player master region") };
+        var entry = index["regions"]?[slug]?.AsObject() ?? throw new InvalidDataException($"Missing local player master {slug}");
+        var folderName = (string?)entry["data_path"] ?? (string?)entry["snapshot_path"] ?? slug;
+        Require(!string.IsNullOrWhiteSpace(folderName) && !folderName.StartsWith('/') && !folderName.Contains('\\')
+            && folderName.Split('/').All(part => part is not ("" or "." or "..")), "Invalid local player master path");
+        var folder = Path.GetFullPath(Path.Combine(path, folderName.Replace('/', Path.DirectorySeparatorChar)));
+        Require(folder.StartsWith(path.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase),
+            "Player master path escapes clone");
+        var manifest = JsonNode.Parse(await File.ReadAllBytesAsync(Path.Combine(folder, "MasterManifest.json"), token))?.AsObject()
+            ?? throw new InvalidDataException($"Invalid local player master manifest {slug}");
+        var hashRows = manifest["files"]?.AsArray()
+            ?? throw new InvalidDataException($"Invalid local player master file index {slug}");
+        var hashes = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var node in hashRows)
+        {
+            if (node is not JsonObject row || row["name"] is not JsonValue nameNode ||
+                !nameNode.TryGetValue<string>(out var name) || row["hash"] is not JsonValue hashNode ||
+                !hashNode.TryGetValue<string>(out var hash) || hash.Length != 64 || !hash.All(char.IsAsciiHexDigit))
+                throw new InvalidDataException($"Invalid local player master file entry {slug}");
+            if (!hashes.TryAdd(name, hash.ToLowerInvariant()))
+                throw new InvalidDataException($"Duplicate local player master file entry {slug}");
+        }
+        var tables = new Dictionary<string, JsonArray>(StringComparer.Ordinal);
+        foreach (var name in MasterTables.Union(ModelSite.MasterTables, StringComparer.Ordinal).Union(ProductionStoryMasterTables, StringComparer.Ordinal))
+        {
+            var relative = name + ".json";
+            Require(hashes.TryGetValue(relative, out var expected) && expected.Length == 64,
+                $"Master manifest does not index {slug}/{relative}");
+            var file = new FileInfo(Path.Combine(folder, relative));
+            Require(file.Exists && !file.Attributes.HasFlag(FileAttributes.ReparsePoint) && file.Length is > 0 and <= (256 << 20),
+                $"Missing or invalid player master: {slug}/{relative}");
+            await using var stream = file.OpenRead();
+            var actual = Convert.ToHexStringLower(await SHA256.HashDataAsync(stream, token));
+            Require(actual == expected, $"Player master hash mismatch: {slug}/{relative}");
+            var rows = MasterRows(name, JsonNode.Parse(await File.ReadAllBytesAsync(file.FullName, token)));
+            Require(rows.Count > 0, $"Empty player master: {slug}/{relative}");
+            tables.Add(name, rows);
+        }
+        return tables;
+    }
+
+    internal sealed record PlayerApk(string Directory, string Sha256);
+
+    internal static PlayerApk ProductionApk(string directory)
+    {
+        var data = ApkData.Load(directory);
+        Require(data.Sha256.Length == 64 && data.Sha256.All(char.IsAsciiHexDigitLower), "Invalid player APK digest");
+        Require(data.Scripts.Count > 0 && data.Shaders.Count > 0, "Incomplete player APK data");
+        return new(directory, data.Sha256);
+    }
+
+    internal sealed record PlayerChart(ChartSource Source, ChartMaster.Chart Chart, ChartMaster.SongRows Song, string[] Regions);
+    internal sealed record PlayerModel(ChartSource Source, string Id, string Key, PlayerApk Apk, string[] Regions);
+
+    // A published master can list a song ahead of its bundles. Select one complete catalog per chart,
+    // never mix a score from one region with another region's sound or jacket. No retry on build errors.
+    internal static PlayerChart[] ProductionCharts(IReadOnlyList<ChartSource> sources)
+    {
+        var locale = sources[0].Snapshot.Locale;
+        var charts = sources.DistinctBy(s => s.Region).ToDictionary(s => s.Region, s => ChartMaster.Charts(s.Master, strict: true));
+        var songs = new Dictionary<(string Region, int MusicId), ChartMaster.SongRows>();
+        var available = new List<(string Region, List<ChartMaster.Chart> Charts)>();
+        foreach (var source in sources)
+        {
+            var keys = source.Catalog.Keys;
+            var candidates = new List<ChartMaster.Chart>();
+            foreach (var group in charts[source.Region].GroupBy(c => c.MusicId))
+            {
+                var key = (source.Region, group.Key);
+                if (!songs.TryGetValue(key, out var song)) songs[key] = song = ChartMaster.Song(source.Master, group.Key, locale);
+                if (keys.ContainsKey($"Image/Jacket/{song.Jacket}") && keys.ContainsKey($"Cri/Sound/{song.Sheet}"))
+                    candidates.AddRange(group.Where(c => keys.ContainsKey($"Live/MusicScore/{c.ScoreFile}")));
+            }
+            var scope = $"{source.Region}/{source.Snapshot.Locale}";
+            Require(candidates.Count > 0, $"No complete player charts in {scope}");
+            if (candidates.Count != charts[source.Region].Count)
+                Console.Error.WriteLine($"[player] {scope}: {charts[source.Region].Count - candidates.Count} charts lack catalog keys; checking other sources");
+            available.Add((source.Region, candidates));
+        }
+        var merged = ChartMaster.Merge(available);
+        var present = merged.Select(c => (c.Chart.MusicId, c.Chart.Difficulty)).ToHashSet();
+        foreach (var chart in charts.Values.SelectMany(c => c))
+            Require(present.Contains((chart.MusicId, chart.Difficulty)), $"Missing player chart {chart.MusicId}_{chart.Difficulty} across catalogs");
+        return [.. merged.Select(c => new PlayerChart(sources[c.Source], c.Chart,
+            songs[(sources[c.Source].Region, c.Chart.MusicId)], [.. c.Regions.Distinct(StringComparer.Ordinal)]))];
+    }
+
+    internal static PlayerModel[] ProductionModels(IReadOnlyList<ChartSource> sources, PlayerApk international, PlayerApk japan)
+    {
+        var models = sources.SelectMany(source =>
+        {
+            var catalog = ModelSite.Models(source.Catalog.Keys.Keys.Where(k => k.StartsWith(ModelSite.Live2DPrefix, StringComparison.Ordinal)));
+            Require(catalog.Count > 0, $"No Live2D models in {source.Region}/{source.Snapshot.Locale}");
+            return catalog.Select(p => (Source: source, Id: p.Key, Key: p.Value));
+        });
+        return [.. models.GroupBy(m => m.Id, StringComparer.Ordinal).OrderBy(g => g.Key, StringComparer.Ordinal).Select(group =>
+        {
+            var owner = group.First();
+            var apk = owner.Source.Region == "jp" ? japan : international;
+            return new PlayerModel(owner.Source, owner.Id, owner.Key, apk, [.. group.Select(m => m.Source.Region).Distinct(StringComparer.Ordinal)]);
+        })];
+    }
+
+    private static void PlayerOrigin(JsonObject facts, ChartSource source, string[] regions)
+    {
+        facts["sourceRegion"] = source.Region;
+        facts["sourceLocale"] = source.Snapshot.Locale;
+        facts["regions"] = new JsonArray([.. regions.Select(r => (JsonNode?)r)]);
+    }
+
+    // ModelSite copies the manifest's model fields into models.json. This root is private until the entire build succeeds.
+    internal static void RecordModelOrigin(string root, PlayerModel item)
+    {
+        var path = Path.Combine(root, ModelSite.ModelsDir, item.Id + ".json");
+        var manifest = JsonNode.Parse(File.ReadAllBytes(path))!.AsObject();
+        Require((string?)manifest["id"] == item.Id && (string?)manifest["key"] == item.Key && manifest["files"]?[Live2DModel.Index] != null,
+            $"Missing or mismatched Live2D model {item.Id}");
+        var model = manifest["model"]!.AsObject();
+        PlayerOrigin(model, item.Source, item.Regions);
+        model["apkSha256"] = item.Apk.Sha256;
+        File.WriteAllBytes(path, ChartSite.Minify(manifest));
+    }
+
+    private static SourceStageException PlayerFailure(ChartSource source, string item, Exception error)
+    {
+        var stage = $"player/{source.Region}/{source.Snapshot.Locale}/{item}";
+        return error is SourceStageException { InnerException: { } cause } nested
+            ? new($"{stage}/{nested.Stage}", cause) : new(stage, error);
+    }
+
+    private async Task<object> BuildProductionPlayer(IReadOnlyDictionary<(string Region, string Locale), Snapshot> pinned)
+    {
+        var snapshots = ProductionSnapshots(pinned);
+        var token = shutdown.Token;
+        await chartGate.WaitAsync(token);
+        try
+        {
+            Require(!Path.Exists(ChartSiteRoot), "Player build needs a fresh updater workspace");
+            var masterRoot = PlayerDirectory("MOENOTES_PLAYER_MASTER_ROOT");
+            var apkRoot = PlayerDirectory("MOENOTES_PLAYER_APK_DATA");
+            var international = ProductionApk(apkRoot);
+            var japan = ProductionApk(Path.Combine(apkRoot, "jp"));
+            var sources = new List<ChartSource>();
+            var masters = new Dictionary<string, Dictionary<string, JsonArray>>();
+            foreach (var snapshot in snapshots)
+            {
+                var (stored, catalog) = GetSnapshot(snapshot.Id, snapshot.Region, snapshot.Locale);
+                Require(stored == snapshot, $"Player snapshot changed: {snapshot.Region}/{snapshot.Locale}");
+                if (!masters.TryGetValue(snapshot.Region, out var master))
+                    masters[snapshot.Region] = master = await ProductionMaster(masterRoot, snapshot.Region, token);
+                sources.Add(new(snapshot.Region, snapshot, catalog, master));
+            }
+            var charts = ProductionCharts(sources);
+            var models = ProductionModels(sources, international, japan);
+            var storyPlans = ProductionStories(sources);
+            var names = sources.DistinctBy(s => s.Region).ToDictionary(s => s.Region, s => ModelSite.Names(s.Master, s.Snapshot.Locale));
+            Console.Error.WriteLine($"[player] planned {charts.Length} charts, {models.Length} models and {storyPlans.Length} story episodes");
+
+            var site = new ChartSite(ChartSiteRoot, await EnsureChartBase(token), HardLink.TryCreate);
+            if (site.IsPackage) site.ImportBase(); // Validate the package; a local site's charts are templates only.
+            var baseIdentity = Config.ChartBaseUrl.Length > 0 ? Config.ChartBaseSha256 : site.LocalBaseIdentity();
+            var locale = snapshots[0].Locale;
+            int builtCharts = 0, builtModels = 0;
+            foreach (var group in charts.GroupBy(c => (c.Source, c.Chart.MusicId)))
+            {
+                token.ThrowIfCancellationRequested();
+                var source = group.Key.Source;
+                try
+                {
+                    var song = group.First().Song;
+                    var selected = group.Select(c => c.Chart).ToList();
+                    var inputs = await ChartInputs(source.Snapshot, source.Catalog, source.Master, selected, baseIdentity, locale, token, song);
+                    foreach (var input in await SongInputs(source.Snapshot, source.Catalog, source.Master, selected, locale, token, song))
+                    {
+                        var id = ChartSite.ChartId(input.MusicId, input.Difficulty);
+                        PlayerOrigin(input.Facts, source, group.Single(c => c.Chart.Difficulty == input.Difficulty).Regions);
+                        site.Build(input with { Inputs = inputs[id] });
+                        if (++builtCharts % 20 == 0) Console.Error.WriteLine($"[player] charts {builtCharts}/{charts.Length}");
+                    }
+                }
+                catch (Exception error) when (!token.IsCancellationRequested) { throw PlayerFailure(source, $"music/{group.Key.MusicId}", error); }
+            }
+            await Parallel.ForEachAsync(models, new ParallelOptions { MaxDegreeOfParallelism = Config.Workers, CancellationToken = token }, async (item, ct) =>
+            {
+                var source = item.Source;
+                try
+                {
+                    var inputs = ModelSite.Inputs(item.Apk.Sha256, source.Catalog.Target(item.Key), ModelBundles(source.Catalog, item.Key));
+                    await BuildModel(source.Snapshot, source.Catalog, item.Id, item.Key, inputs, item.Apk.Directory, names[source.Region].GetValueOrDefault(item.Key), ct);
+                    RecordModelOrigin(ChartSiteRoot, item);
+                    var done = Interlocked.Increment(ref builtModels);
+                    if (done % 20 == 0) Console.Error.WriteLine($"[player] models {done}/{models.Length}");
+                }
+                catch (Exception error) when (!ct.IsCancellationRequested) { throw PlayerFailure(source, $"model/{item.Id}", error); }
+            });
+            var index = site.WriteIndex();
+            Require(charts.Length > 0 && (int)index["charts"]! == charts.Length, "Incomplete player chart index");
+            Require(models.Length > 0 && (int)index["models"]! == models.Length, "Incomplete player model index");
+            var transitions = new Dictionary<(string Region, string Locale), string?>();
+            foreach (var source in sources)
+                transitions[(source.Region, source.Snapshot.Locale)] = await ProductionDefaultTransition(source, token);
+            var storyDocuments = new List<PlayerStoryDocument>(storyPlans.Length);
+            await Parallel.ForEachAsync(storyPlans, new ParallelOptions { MaxDegreeOfParallelism = Config.Workers, CancellationToken = token }, async (plan, ct) =>
+            {
+                try
+                {
+                    var document = await BuildPlayerStoryDocument(plan, transitions[(plan.Source.Region, plan.Source.Snapshot.Locale)], ct);
+                    lock (storyDocuments) storyDocuments.Add(document);
+                }
+                catch (Exception error) when (!ct.IsCancellationRequested) { throw PlayerFailure(plan.Source, $"story/{plan.AdvId}", error); }
+            });
+            var stories = WriteProductionStories(ChartSiteRoot, storyDocuments, models);
+            VerifyNoRawPlayerApk(ChartSiteRoot, international.Sha256, japan.Sha256);
+            Console.Error.WriteLine($"[player] story index {stories.StoryCount} stories, {stories.StoryModels} model references");
+            return new { path = ChartSiteRoot, charts = charts.Length, models = models.Length, story_count = stories.StoryCount,
+                story_models = stories.StoryModels, apk_sha256 = international.Sha256, jp_apk_sha256 = japan.Sha256 };
+        }
+        finally { chartGate.Release(); }
+    }
+}

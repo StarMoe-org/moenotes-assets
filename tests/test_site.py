@@ -17,7 +17,8 @@ from updater.storage import Conflict, LocalStore
 
 
 def sample(language, key, name, data, converter="text"):
-    media = {"text": "application/json", "image": "image/png", "audio": "audio/mp4"}[converter]
+    media = {"text": "application/json", "image": "image/png", "audio": "audio/mp4",
+             "cri": "video/mp4"}[converter]
     ref = dict(sha256=digest(data), bytes=len(data), media_type=media)
     entry = dict(converter=converter, files={name: ref})
     return SimpleNamespace(collection="assets", languages={language: dict(entries={key: entry})})
@@ -29,16 +30,19 @@ class RouteTests(unittest.TestCase):
         pubs = []
         for language in site.SOURCES:
             for key, name, converter in [(script, "demo-Text.json", "text"), (SCORE, "0001_00.json", "text"),
-                                          (JACKET, "cover 1_0.png", "image"), ("Cri/Sound/song", "song.m4a", "audio")]:
+                                          (JACKET, "cover 1_0.png", "image"), ("Cri/Sound/song", "song.m4a", "audio"),
+                                          ("Cri/Video/song", "song.mp4", "cri")]:
                 pubs.append(sample(language, key, name, language.encode(), converter))
         paths = site.routes(reversed(pubs))
         for lang, prefix in [("zh-cn", "zh-Hans"), ("zh-tw", "zh-Hant"), ("ja-jp", "jp/ja"),
                              ("en-us", "en/en"), ("ko-kr", "kr/ko")]:
             for name in [f"{lang}/{JACKET}/cover 1_0.png", f"{prefix}/{script}/demo-Text.json",
-                         f"{prefix}/{SCORE}/0001_00.json", f"{prefix}/Cri/Sound/song/song.m4a"]:
+                         f"{prefix}/{SCORE}/0001_00.json", f"{prefix}/Cri/Sound/song/song.m4a",
+                         f"{prefix}/Cri/Video/song/song.mp4"]:
                 self.assertEqual(paths[name]["sha256"], digest(lang.encode()))
         self.assertEqual(paths[f"en/zh-Hans/{SCORE}/0001_00.json"], paths[f"en/en/{SCORE}/0001_00.json"])
         self.assertEqual(paths["kr/en/Cri/Sound/song/song.m4a"], paths["kr/ko/Cri/Sound/song/song.m4a"])
+        self.assertEqual(paths["kr/en/Cri/Video/song/song.mp4"], paths["kr/ko/Cri/Video/song/song.mp4"])
         self.assertNotIn(f"en/zh-Hans/{script}/demo-Text.json", paths)
         self.assertNotIn(f"en/{script}/demo-Text.json", paths)
         self.assertNotIn(f"ja-jp/{SCORE}/0001_00.json", paths)
@@ -286,6 +290,44 @@ class SiteTests(unittest.TestCase):
         self.assertEqual(json.loads((self.output / "build.json").read_bytes())["siteRoot"], marker["siteRoot"])
 
 
+    def test_apk_derived_data_is_verified_published_and_restorable_without_raw_apk(self):
+        folder, _ = self.player()
+        shader_dir = folder / "apk-data" / "shaders" / "Live2D_Cubism_Mask" / "gles3"
+        shader_dir.mkdir(parents=True)
+        parsed = folder / "apk-data" / "shaders" / "Live2D_Cubism_Mask.json"
+        variant = shader_dir / "s0p0_vertex_0.glsl"
+        parsed_bytes = b'{"name":"Live2D/Cubism/Mask"}'
+        parsed.write_bytes(parsed_bytes)
+        variant.write_bytes(b"void main() {}")
+        apk_doc = dict(format=1, apk=dict(sha256=digest(b"synthetic-base-apk"), bytes=2048, unityVersion="6000.3"),
+                       scripts=dict(file="shared.assets", classes=[[1, "Assembly", "Game", "Example"]]),
+                       resources={"cubismMask": {"shader": "Live2D/Cubism/Mask"}},
+                       shaders=[dict(name="Live2D/Cubism/Mask", source="globalgamemanagers",
+                                     parsed=parsed.name, variants=[dict(file="Live2D_Cubism_Mask/gles3/s0p0_vertex_0.glsl")])])
+        (folder / "apk-data" / "apk.json").write_text(json.dumps(apk_doc))
+        source_doc = dict(format=1, package="com.bilibili.sirius", versionCode=1, versionName="fixture",
+                          baseSha256=apk_doc["apk"]["sha256"], baseBytes=apk_doc["apk"]["bytes"],
+                          playSha256=apk_doc["apk"]["sha256"], manifestSha256=digest(b"play manifest"))
+        (folder / "apk-data" / "source.json").write_text(json.dumps(source_doc))
+
+        hashes, counts = player_site.verify(folder)
+        self.assertEqual(counts["apk_data"], 4)
+        self.assertIn("apk-data/apk.json", hashes)
+        (folder / "apk-data" / "base.apk").write_bytes(b"raw APK must not ship")
+        with self.assertRaisesRegex(IntegrityError, "unreferenced files"):
+            player_site.verify(folder)
+        (folder / "apk-data" / "base.apk").unlink()
+
+        release.publish(self.store, player=folder)
+        shutil.rmtree(folder)
+        marker = self.export()
+        self.assertEqual(marker["player"]["apk_data"], 4)
+        target = self.output / marker["siteRoot"] / "chart-site" / "apk-data"
+        self.assertEqual((target / "apk.json").read_bytes(), json.dumps(apk_doc).encode())
+        self.assertEqual(json.loads((target / "source.json").read_bytes()), source_doc)
+        self.assertEqual((target / "shaders" / "Live2D_Cubism_Mask.json").read_bytes(), parsed_bytes)
+        self.assertFalse((target / "base.apk").exists())
+
     def test_player_rejects_broken_parts_indices_and_swapped_manifests(self):
         folder, name = self.player()
         for path, old, new in [("models/m.json", '"b",', '"a",'), ("models/m.json", '"size": 15', '"size": 16'),
@@ -342,6 +384,31 @@ class SiteTests(unittest.TestCase):
                 self.assertEqual(marker.read_bytes(), before)
                 for path, text in originals.items():
                     path.write_text(text)
+
+    def test_companion_snapshot_exports_verified_files_and_game_ui_roots(self):
+        revision = "f" * 64
+        game_ui = f"game-ui/tw/{'a' * 64}/manifest.json"
+        contents = {
+            "recognition/current.json": b'{"format":"moenotes.recognition-pointer/1"}',
+            game_ui: b'{"schema":"moenotes.game-ui-library/1","region":"tw"}',
+        }
+        files = {path: digest(data) for path, data in contents.items()}
+        by_sha = {digest(data): data for data in contents.values()}
+        metadata = dict(roots=sorted(contents), game_ui={"tw": game_ui},
+                        counts={"recognition": 1, "recognition_member": 1, "recognition_snap": 0, "game_ui": 1},
+                        files=len(files), bytes=sum(map(len, contents.values())))
+        with patch.object(release.companions, "restore", return_value=(files, metadata)), \
+                patch.object(site.companions, "load", side_effect=lambda _store, sha: by_sha[sha]):
+            root = release.publish(self.store, companions_revision=revision)
+            marker = self.export()
+        self.assertEqual(root["collections"]["companions"], revision)
+        self.assertEqual(marker["companions"], dict(metadata, revision=revision))
+        target = self.output / marker["siteRoot"]
+        for path, content in contents.items():
+            self.assertEqual((target / path).read_bytes(), content)
+        index = json.loads((target / "index.json").read_bytes())
+        self.assertEqual(index["companions"]["game_ui"], {"tw": game_ui})
+        self.assertEqual({path: index["files"][path] for path in files}, files)
 
     def test_refuses_overlapping_or_unrelated_output(self):
         with self.assertRaises(ValueError):

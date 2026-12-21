@@ -29,7 +29,9 @@ public sealed record Manifest(string Id, string Snapshot, string Key, string Pro
 public sealed record WorkerInput(Location Location, string Path);
 // Mode "acb": the cue sheet's ACB bytes instead of its media (chart site sound definitions).
 // Mode "live2d": the files of a Live2D model site entry (Live2DModel.cs); ApkData is the APK data directory (ApkData.cs).
-public sealed record WorkerJob(Config Config, Location Target, WorkerInput[] Inputs, string Output, int ParentPid = 0, string? Mode = null, string? ApkData = null);
+// Mode "adv": an episode document from its Collection and explicitly selected sibling shards (AdvStory.WorkerContext).
+public sealed record WorkerJob(Config Config, Location Target, WorkerInput[] Inputs, string Output, int ParentPid = 0, string? Mode = null, string? ApkData = null,
+    AdvStory.WorkerContext? Adv = null);
 public sealed record WorkerResult(Artifact[] Files, string? Error, bool Unsupported = false);
 public sealed class ApiException(int status, string message) : Exception(message) { public int Status { get; } = status; }
 // A known unsupported feature found only after download; exports record it as skipped, not failed.
