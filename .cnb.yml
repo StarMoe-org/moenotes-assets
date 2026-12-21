@@ -35,7 +35,7 @@ main:
         MOENOTES_ASSET_MAX_BYTES: "161061273600"
         MOENOTES_UPDATER_PYTHON: /opt/moenotes-assets/venv/bin/python
         MOENOTES_PLAYER_REPOSITORY: https://github.com/empty-sekai/ournotes-player.git
-        MOENOTES_PLAYER_REF: 3774d8ac3987
+        MOENOTES_PLAYER_REF: 3774d8ac3987 # CNB mirror sync marker
         MOENOTES_SLIDEPUZZLE_REPOSITORY: https://github.com/luoxiadesu/moenotes_slidepuzzle.git
         MOENOTES_SLIDEPUZZLE_REF: e880243429d1eb295ebddf0ac586cf7255c6b7e3
       stages:
