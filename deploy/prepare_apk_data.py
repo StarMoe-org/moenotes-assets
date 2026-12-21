@@ -202,7 +202,8 @@ def prepare(playfetch, package, locale, assembly, output, cache, *, scripts_spli
                         return
                     except subprocess.CalledProcessError as error:
                         detail = safe_playfetch_diagnostic(error, credential_data)
-                        shutil.rmtree(downloads / package, ignore_errors=True)
+                        # Keep complete files: Playfetch re-hashes each existing APK against the fresh official
+                        # delivery digests before reusing it. Incomplete .part files are removed by Playfetch.
                         print(f"[apk-data] stage=playfetch status=failed attempt={attempt + 1} "
                               f"exit={error.returncode} detail={detail}", file=sys.stderr, flush=True)
                         if attempt == 2:

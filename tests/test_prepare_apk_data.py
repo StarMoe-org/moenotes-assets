@@ -77,6 +77,59 @@ class PrepareApkDataTests(unittest.TestCase):
             with self.assertRaises(ApkDataError):
                 verified_base(root, "com.bilibili.sirius")
 
+    def test_outer_retry_preserves_complete_apks_for_playfetch_hash_reuse(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            assembly = root / "MoenotesAssets.dll"
+            assembly.write_bytes(b"assembly")
+            cache = root / "cache"
+            output = root / "player-site" / "apk-data"
+            playfetch_calls = []
+            retained = {}
+
+            def run(command, **kwargs):
+                if command[0] == "playfetch":
+                    downloads = Path(command[command.index("-out-root") + 1])
+                    playfetch_calls.append(downloads)
+                    if len(playfetch_calls) == 1:
+                        base, manifest = self.fixture(downloads, include_scripts=False)
+                        split = self.write_apk(base.parent, "split.apk", [
+                            ("assets/aa/Android/shared_monoscripts.bundle", b"verified split")])
+                        split_sha = digest(split.read_bytes())
+                        manifest["files"].append(dict(role="split", name=split.name, size=split.stat().st_size,
+                                                      play_sha256=split_sha, local=dict(sha256=split_sha), verified=True))
+                        (base.parent / "manifest.json").write_text(json.dumps(manifest))
+                        retained["base"] = base
+                        retained["split"] = split
+                        raise subprocess.CalledProcessError(1, command, stderr="split download ended unexpectedly")
+                    self.assertEqual(playfetch_calls[-1], playfetch_calls[0])
+                    self.assertTrue(retained["base"].is_file())
+                    self.assertTrue(retained["split"].is_file())
+                    return None
+
+                base = Path(command[3])
+                target = Path(command[4])
+                scripts = Path(command[command.index("--scripts-apk") + 1])
+                target.mkdir(parents=True)
+                (target / "apk.json").write_text(json.dumps(dict(
+                    format=1, apk=dict(sha256=digest(base.read_bytes()), bytes=base.stat().st_size,
+                                       scriptsSha256=digest(scripts.read_bytes()),
+                                       bootSha256=digest(base.read_bytes()), unityVersion="6000.3"),
+                    scripts=dict(file="shared.assets", classes=[[1, "A", "N", "C"]]),
+                    resources={"cubismMask": {"shader": "Mask"}}, shaders=[])))
+                return None
+
+            flattened = dict(version="2", default="ci", accounts="[object Object]",
+                             accounts_0_name="ci", accounts_0_email="ci@example.invalid",
+                             accounts_0_aas_token="test-only", accounts_0_added_at="2026-12-16T00:00:00Z")
+            with patch.dict(os.environ, flattened, clear=True):
+                with patch("deploy.prepare_apk_data.subprocess.run", side_effect=run):
+                    provenance = prepare("playfetch", "com.bilibili.sirius", "ja_JP", assembly, output, cache)
+
+            self.assertEqual(len(playfetch_calls), 2)
+            self.assertEqual(provenance["versionCode"], 123)
+            self.assertTrue((output / "source.json").is_file())
+
     def test_prepare_uses_private_credentials_temporary_download_and_split(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
