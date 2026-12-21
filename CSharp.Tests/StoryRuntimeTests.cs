@@ -31,6 +31,9 @@ public sealed class StoryRuntimeTests
             Node("UIAdvWidget"),
             Node("UIAdvWidget/FrontCanvas"),
             Node("UIAdvWidget/FrontCanvas/Layer"),
+            Node("UIAdvWidget/FrontCanvas/UISafeArea"),
+            Node("UIAdvWidget/FrontCanvas/UISafeArea/UIContainer"),
+            Node("UIAdvWidget/FrontCanvas/UISafeArea/UIContainer/TalkView"),
         };
         if (includeLetterBox) nodes.Add(Node("UIAdvWidget/AdvLetterBoxCanvas"));
         return new PyObject
@@ -125,6 +128,12 @@ public sealed class StoryRuntimeTests
             ((IEnumerable<object?>)UnityTree.List(UnityTree.Obj(scene["shaders"])["cameraRenderers"]!)).Cast<string>());
         Assert.Equal("ournotes.story-fonts/1", fonts["format"]);
         Assert.Null(ui["chatWidget"]);
+        var uiPaths = UnityTree.List(ui["nodes"]!).Cast<PyObject>().Select(node => (string)node["path"]!).ToArray();
+        Assert.DoesNotContain("UIAdvWidget", uiPaths);
+        Assert.True(Array.IndexOf(uiPaths, "UIAdvWidget/FrontCanvas/UISafeArea/UIContainer/TalkView/UIDefaultTalkWindow") >
+            Array.IndexOf(uiPaths, "UIAdvWidget/FrontCanvas/UISafeArea/UIContainer/TalkView"));
+        Assert.True(Array.IndexOf(uiPaths, "UIAdvWidget/FrontCanvas/UISafeArea/UIContainer/TalkView/UIDefaultTalkWindow") <
+            Array.IndexOf(uiPaths, "UIAdvWidget/AdvLetterBoxCanvas"));
     }
 
     [Fact]

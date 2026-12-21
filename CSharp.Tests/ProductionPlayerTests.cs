@@ -123,6 +123,9 @@ public sealed class ProductionPlayerTests
             ["nodes"] = new List<object?>
             {
                 RuntimeNode("UIAdvWidget"), RuntimeNode("UIAdvWidget/FrontCanvas"),
+                RuntimeNode("UIAdvWidget/FrontCanvas/UISafeArea"),
+                RuntimeNode("UIAdvWidget/FrontCanvas/UISafeArea/UIContainer"),
+                RuntimeNode("UIAdvWidget/FrontCanvas/UISafeArea/UIContainer/TalkView"),
                 RuntimeNode("UIAdvWidget/AdvLetterBoxCanvas")
             }
         };

@@ -132,8 +132,16 @@ public static class StoryRuntime
             }
 
         var aggregate = new Dictionary<string, PyObject>(StringComparer.Ordinal);
+        var order = new List<string>();
         foreach (var node in widgetNodes)
-            AddNode(aggregate, CloneObject(node), NodePath(node));
+        {
+            var path = NodePath(node);
+            if (path == "UIAdvWidget") continue;
+            AddNode(aggregate, order, CloneObject(node), path);
+        }
+        var talkViewIndex = order.IndexOf(TalkWindowParent);
+        Require(talkViewIndex >= 0, $"UIAdvWidget is missing the real talk-view node {TalkWindowParent}");
+        var windowNodes = new List<(string Path, PyObject Node)>();
         foreach (var name in names)
         {
             var prefab = name == DefaultTalkWindow ? defaultTalkWindow! : talkWindows![name];
@@ -144,9 +152,14 @@ public static class StoryRuntime
                 var rebased = $"{TalkWindowParent}/{path}";
                 SafePath(rebased, $"talk window {name} node path");
                 copy["path"] = rebased;
-                AddNode(aggregate, copy, rebased);
+                windowNodes.Add((rebased, copy));
             }
         }
+        var seen = new HashSet<string>(order, StringComparer.Ordinal);
+        foreach (var (path, _) in windowNodes)
+            Require(seen.Add(path), $"duplicate aggregated ui node path {path}");
+        order.InsertRange(talkViewIndex + 1, windowNodes.Select(item => item.Path));
+        foreach (var (path, node) in windowNodes) aggregate.Add(path, node);
 
         var allPrefabs = new List<(string Name, PyObject Prefab)> { ("widget", widget!), ("default", defaultTalkWindow!) };
         allPrefabs.AddRange(talkWindows!.OrderBy(pair => pair.Key, StringComparer.Ordinal)
@@ -178,7 +191,7 @@ public static class StoryRuntime
         return new PyObject
         {
             ["format"] = UiFormat,
-            ["nodes"] = aggregate.OrderBy(pair => pair.Key, StringComparer.Ordinal).Select(pair => (object?)pair.Value).ToList(),
+            ["nodes"] = order.Select(path => (object?)aggregate[path]).ToList(),
             ["sprites"] = tables["sprites"],
             ["textures"] = tables["textures"],
             ["materials"] = tables["materials"],
@@ -428,9 +441,10 @@ public static class StoryRuntime
         return result;
     }
 
-    static void AddNode(Dictionary<string, PyObject> nodes, PyObject node, string path)
+    static void AddNode(Dictionary<string, PyObject> nodes, List<string> order, PyObject node, string path)
     {
         Require(nodes.TryAdd(path, node), $"duplicate aggregated ui node path {path}");
+        order.Add(path);
     }
 
     static PyObject MergeTables(IEnumerable<(string Name, PyObject Prefab)> prefabs, string field)
