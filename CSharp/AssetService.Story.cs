@@ -194,8 +194,11 @@ public sealed partial class AssetService
             try
             {
                 if (updaterSession != null) Interlocked.Increment(ref updaterSession.Extractions);
+                var sceneKind = resource.Kind is "stage" or "still" or "frame" or "effect" or "posteffect" or
+                    "timeline" or "chatwindow" or "chaticon" or "talkwindow" or "transition";
                 files = await Processes.Worker(new(Config.ForSnapshot(source.Snapshot), target,
-                    leases.Select(lease => lease.Value.Input).ToArray(), output), stage, token);
+                    leases.Select(lease => lease.Value.Input).ToArray(), output,
+                    Mode: sceneKind ? "adv-scene" : null), stage, token);
             }
             finally { workers.Release(); }
             Require(files.Length > 0, $"Story resource produced no artifacts {resource.Kind}/{resource.Address}");
@@ -444,13 +447,37 @@ public sealed partial class AssetService
         };
     }
 
+    private async Task<PlayerModel[]> BuildProductionJpStoryModels(IReadOnlyList<PlayerStoryDocument> documents,
+        PlayerApk japan, CancellationToken token)
+    {
+        var plans = documents.Where(document => document.Plan.Source.Region == "jp")
+            .SelectMany(document => document.Episode.Resources.Where(resource => resource.Kind == "live2d")
+                .Select(resource => (document.Plan.Source, Resource: resource)))
+            .GroupBy(item => item.Resource.Address, StringComparer.Ordinal)
+            .Select(group => group.First()).OrderBy(item => item.Resource.Address, StringComparer.Ordinal).ToArray();
+        if (plans.Length == 0) return [];
+        var siteRoot = Path.Combine(ChartSiteRoot, "jp");
+        Directory.CreateDirectory(siteRoot);
+        var output = new List<PlayerModel>(plans.Length);
+        foreach (var plan in plans)
+        {
+            var id = ModelSite.Id(plan.Resource.Address) ?? throw new InvalidDataException("Invalid JP story model key");
+            var inputs = ModelSite.Inputs(japan.Sha256, plan.Source.Catalog.Target(plan.Resource.Address),
+                ModelBundles(plan.Source.Catalog, plan.Resource.Address));
+            await BuildModel(plan.Source.Snapshot, plan.Source.Catalog, id, plan.Resource.Address, inputs, japan.Directory,
+                ModelSite.Names(plan.Source.Master, plan.Source.Snapshot.Locale).GetValueOrDefault(plan.Resource.Address), token,
+                siteRoot);
+            output.Add(new(plan.Source, id, plan.Resource.Address, japan, ["jp"]));
+        }
+        _ = ChartSite.WriteIndex(siteRoot);
+        return [.. output];
+    }
+
     internal static PlayerStorySiteResult WriteProductionStories(string root, IReadOnlyList<PlayerStoryDocument> documents,
-        IReadOnlyList<PlayerModel> models)
+        IReadOnlyList<PlayerModel> models, IReadOnlyList<PlayerModel>? japaneseStoryModels = null)
     {
         Require(documents.Count > 0, "No extracted production stories");
-        var writer = new AdvStory.SiteWriter(root);
-        var modelsByKey = models.ToDictionary(model => model.Key, StringComparer.Ordinal);
-        var indexRows = new List<(string Path, PyObject Row)>();
+        var allIndexRows = 0;
         var storyModels = new HashSet<string>(StringComparer.Ordinal);
         foreach (var (region, regional) in new[]
         {
@@ -458,6 +485,25 @@ public sealed partial class AssetService
             ("jp", documents.Where(document => document.Plan.Source.Region == "jp").ToArray())
         })
         {
+            if (regional.Length == 0) continue;
+            var siteRoot = region == "jp" ? Path.Combine(root, "jp") : root;
+            Directory.CreateDirectory(siteRoot);
+            if (region == "jp")
+            {
+                if (!File.Exists(Path.Combine(siteRoot, ModelSite.IndexFile))) CopyModelSiteProjection(root, siteRoot);
+                File.WriteAllBytes(Path.Combine(siteRoot, "charts.json"), ChartSite.Minify(new JsonObject
+                {
+                    ["format"] = ChartSite.Format, ["charts"] = new JsonArray()
+                }));
+            }
+            var writer = new AdvStory.SiteWriter(siteRoot);
+            var regionModels = region == "jp"
+                ? models.Where(model => model.Source.Region == "jp").Concat(japaneseStoryModels ?? [])
+                : models.Where(model => model.Source.Region != "jp");
+            var modelsByKey = regionModels.GroupBy(model => model.Key, StringComparer.Ordinal)
+                .ToDictionary(group => group.Key, group => group.First(), StringComparer.Ordinal);
+            var regionStoryModels = new HashSet<string>(StringComparer.Ordinal);
+            var indexRows = new List<(string Path, PyObject Row)>();
             foreach (var group in regional.GroupBy(document => document.Plan.AdvId).OrderBy(group => group.Key))
             {
                 var available = group.OrderBy(document => document.Plan.Source.Snapshot.Locale, StringComparer.Ordinal).ToArray();
@@ -506,38 +552,127 @@ public sealed partial class AssetService
                 {
                     if (resource.Kind != "live2d") continue;
                     Require(modelsByKey.TryGetValue(resource.Address, out var model), $"Story {advId} references a missing Live2D model {resource.Address}");
-                    var modelPath = Path.Combine(root, ModelSite.ModelsDir, model!.Id + ".json");
+                    var modelPath = Path.Combine(siteRoot, ModelSite.ModelsDir, model!.Id + ".json");
                     Require(File.Exists(modelPath), $"Story {advId} references an unbuilt Live2D model {model.Id}");
                     var modelManifest = JsonNode.Parse(File.ReadAllBytes(modelPath))?.AsObject() ?? throw new InvalidDataException("Invalid story model manifest");
                     Require((string?)modelManifest["id"] == model.Id && (string?)modelManifest["key"] == resource.Address && modelManifest["files"]?[Live2DModel.Index] != null,
                         $"Story {advId} references a mismatched Live2D model {resource.Address}");
                     modelRefs[model.Id] = $"models/{model.Id}.json";
-                    storyModels.Add(model.Id);
+                    regionStoryModels.Add(model.Id);
+                    storyModels.Add(region + ":" + model.Id);
                 }
                 var languages = ProductionStoryLanguages;
                 var facts = AdvStory.StoryFacts(primary.Episode, primary.Plan.Source.Snapshot.Locale, languages,
                     StoryGroupFacts(available));
-                var storyRegion = region == "jp" ? "jp" : null;
-                var manifestPath = region == "jp" ? $"stories/jp/{advId}.json" : $"stories/{advId}.json";
+                var manifestPath = $"stories/{advId}.json";
                 _ = writer.WriteManifest(advId, facts, common, languageGroups, modelRefs,
-                    new AdvStory.ManifestOptions(primary.Plan.Source.Snapshot.Locale, Region: storyRegion));
-                indexRows.Add((manifestPath, new PyObject
+                    new AdvStory.ManifestOptions(primary.Plan.Source.Snapshot.Locale));
+                var titles = UnityTree.Obj(facts["titles"]);
+                var commonBytes = common.Sum(pair => UnityTree.Long(UnityTree.Obj(pair.Value)["size"]));
+                var languageSizes = new PyObject();
+                foreach (var language in ProductionStoryLanguages)
+                    languageSizes[language] = UnityTree.Obj(languageGroups[language])["files"] is PyObject languageFiles
+                        ? languageFiles.Sum(pair => UnityTree.Long(UnityTree.Obj(pair.Value)["size"])) : 0L;
+                var regions = available.Select(document => document.Plan.Source.Region).Distinct(StringComparer.Ordinal).ToArray();
+                var row = new PyObject
                 {
-                    ["id"] = advId.ToString(System.Globalization.CultureInfo.InvariantCulture), ["advId"] = advId, ["manifest"] = manifestPath
-                }));
+                    ["id"] = advId.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                    ["advId"] = advId,
+                    ["manifest"] = manifestPath,
+                    ["titles"] = titles,
+                    ["languages"] = ProductionStoryLanguages,
+                    ["language"] = primary.Plan.Source.Snapshot.Locale,
+                    ["playbackMode"] = primary.Plan.Master["_playbackMode"] is { } playback ? UnityTree.Long(playback) : 0L,
+                    ["audio"] = available.Any(document => document.Episode.Resources.Any(resource => resource.Kind == "audio")),
+                    ["size"] = new PyObject { ["common"] = commonBytes, ["languages"] = languageSizes },
+                    ["regions"] = regions
+                };
+                indexRows.Add((manifestPath, row));
             }
+            Require(indexRows.Count > 0, $"No production {region} story manifests");
+            indexRows.Sort((left, right) => StringComparer.Ordinal.Compare(left.Path, right.Path));
+            var index = new PyObject
+            {
+                ["format"] = "ournotes.stories/1",
+                ["stories"] = indexRows.Select(pair => (object?)pair.Row).ToArray()
+            };
+            File.WriteAllBytes(Path.Combine(siteRoot, "stories.json"), AdvStory.CanonicalJson(index));
+            VerifyProductionStorySite(siteRoot, writer, indexRows, regionStoryModels);
+            allIndexRows += indexRows.Count;
         }
-        Require(indexRows.Count > 0, "No production story manifests");
-        indexRows.Sort((left, right) => StringComparer.Ordinal.Compare(left.Path, right.Path));
-        var index = new PyObject
+        Require(allIndexRows > 0, "No production story manifests");
+        return new(allIndexRows, storyModels.Count);
+    }
+
+    private static void CopyModelSiteProjection(string source, string destination)
+    {
+        var sourceIndexPath = Path.Combine(source, ModelSite.IndexFile);
+        if (!File.Exists(sourceIndexPath))
         {
-            ["format"] = "ournotes.stories/1",
-            ["stories"] = indexRows.Select(pair => (object?)pair.Row).ToArray()
-        };
-        Directory.CreateDirectory(root);
-        File.WriteAllBytes(Path.Combine(root, "stories.json"), AdvStory.CanonicalJson(index));
-        VerifyProductionStorySite(root, writer, indexRows, storyModels);
-        return new(indexRows.Count, storyModels.Count);
+            var empty = new JsonObject { ["format"] = ModelSite.Format, ["models"] = new JsonArray() };
+            Directory.CreateDirectory(destination);
+            File.WriteAllBytes(Path.Combine(destination, ModelSite.IndexFile), ChartSite.Minify(empty));
+            return;
+        }
+        var sourceIndex = JsonNode.Parse(File.ReadAllBytes(sourceIndexPath))?.AsObject()
+            ?? throw new InvalidDataException("Invalid C# model site index");
+        Require((int?)sourceIndex["format"] == ModelSite.Format && sourceIndex["models"] is JsonArray,
+            "Unsupported C# model site index");
+        Directory.CreateDirectory(Path.Combine(destination, ModelSite.ModelsDir));
+        var copied = new JsonArray();
+        foreach (var rowNode in sourceIndex["models"]!.AsArray())
+        {
+            var row = rowNode?.AsObject() ?? throw new InvalidDataException("Invalid C# model index row");
+            var id = (string?)row["id"] ?? throw new InvalidDataException("Model index row has no id");
+            Require(id.Length > 0 && id.All(IsProjectedModelIdChar), "Invalid projected model id");
+            var relative = (string?)row["manifest"] ?? "";
+            Require(relative == $"models/{id}.json", "Invalid projected model manifest path");
+            var sourceManifestPath = Path.Combine(source, relative.Replace('/', Path.DirectorySeparatorChar));
+            var manifest = JsonNode.Parse(File.ReadAllBytes(sourceManifestPath))?.AsObject()
+                ?? throw new InvalidDataException("Invalid projected model manifest");
+            Require((string?)manifest["id"] == id && manifest["files"] is JsonObject,
+                "Projected model manifest identity differs");
+            var targetManifestPath = Path.Combine(destination, relative.Replace('/', Path.DirectorySeparatorChar));
+            Directory.CreateDirectory(Path.GetDirectoryName(targetManifestPath)!);
+            File.Copy(sourceManifestPath, targetManifestPath, true);
+            foreach (var fileEntry in manifest["files"]!.AsObject().Select(pair => pair.Value?.AsObject()
+                ?? throw new InvalidDataException("Invalid projected model file entry")))
+            {
+                if (fileEntry["asset"] is JsonValue assetNode && assetNode.TryGetValue<string>(out var asset))
+                    CopyModelAsset(source, destination, asset);
+                else if (fileEntry["parts"] is JsonArray parts)
+                    foreach (var partNode in parts)
+                    {
+                        var part = partNode?.AsArray() ?? throw new InvalidDataException("Invalid projected model JSON part");
+                        Require(part.Count == 3 && part[1] is JsonValue value && value.TryGetValue<string>(out _),
+                            "Invalid projected model part identity");
+                        CopyModelAsset(source, destination, part[1]!.GetValue<string>());
+                    }
+                else throw new InvalidDataException("Projected model file descriptor has no asset closure");
+            }
+            copied.Add(row.DeepClone());
+        }
+        var targetIndex = new JsonObject { ["format"] = ModelSite.Format, ["models"] = copied };
+        File.WriteAllBytes(Path.Combine(destination, ModelSite.IndexFile), ChartSite.Minify(targetIndex));
+    }
+
+    private static bool IsProjectedModelIdChar(char value) => char.IsAsciiLetterLower(value) || char.IsAsciiDigit(value) || value == '_';
+
+    private static void CopyModelAsset(string source, string destination, string asset)
+    {
+        Require(asset.StartsWith("assets/", StringComparison.Ordinal) && !asset.Contains('\\') &&
+            !asset.Split('/').Any(part => part is "" or "." or ".."), "Unsafe projected model asset path");
+        var sourcePath = Path.Combine(source, asset.Replace('/', Path.DirectorySeparatorChar));
+        Require(File.Exists(sourcePath) && !File.GetAttributes(sourcePath).HasFlag(FileAttributes.ReparsePoint),
+            "Projected model asset is missing or unsafe");
+        var targetPath = Path.Combine(destination, asset.Replace('/', Path.DirectorySeparatorChar));
+        Directory.CreateDirectory(Path.GetDirectoryName(targetPath)!);
+        if (File.Exists(targetPath))
+        {
+            var sourceHash = Crypto.Sha256(File.ReadAllBytes(sourcePath));
+            Require(Crypto.Sha256(File.ReadAllBytes(targetPath)) == sourceHash, "Projected model asset collision");
+        }
+        else File.Copy(sourcePath, targetPath);
     }
 
     private static PyObject ProductionStoryLanguage(AdvStory.Episode episode, string language, string sourceLocale)

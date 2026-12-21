@@ -92,7 +92,7 @@ public sealed partial class AssetService
         return [.. locations.Except(local)];
     }
 
-    private async Task BuildModel(Snapshot snapshot, Catalog catalog, string id, string key, string inputs, string apkData, JsonObject? names, CancellationToken token)
+    private async Task BuildModel(Snapshot snapshot, Catalog catalog, string id, string key, string inputs, string apkData, JsonObject? names, CancellationToken token, string? siteRoot = null)
     {
         var target = catalog.Target(key); var locations = ModelBundles(catalog, key);
         var inputBytes = locations.Sum(l => l.Options!.Size);
@@ -111,7 +111,7 @@ public sealed partial class AssetService
                 files = await Processes.Worker(new(Config.ForSnapshot(snapshot), target, leases.Select(l => l.Value.Input).ToArray(), output, Mode: "live2d", ApkData: apkData), stage, token);
             }
             finally { workers.Release(); }
-            ModelSite.Ingest(ChartSiteRoot, id, key, output, files.Select(f => f.Name), names, inputs);
+            ModelSite.Ingest(siteRoot ?? ChartSiteRoot, id, key, output, files.Select(f => f.Name), names, inputs);
         }
         finally
         {

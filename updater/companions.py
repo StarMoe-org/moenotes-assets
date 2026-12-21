@@ -745,7 +745,7 @@ class _Closure:
             _object(model_doc, "model manifest", ("format", "id", "key", "files"))
             if set(model_doc) - {"format", "id", "key", "files", "model"}:
                 raise CompanionError("Unknown model manifest fields")
-            if (model_doc.get("format") != 3 or model_doc.get("id") != model_id or model_doc.get("key") != row["key"]):
+            if (model_doc.get("format") not in (2, 3) or model_doc.get("id") != model_id or model_doc.get("key") != row["key"]):
                 raise CompanionError("Model manifest identity differs from its index")
             files = self._site_manifest_files(model_doc, used_assets, "model", prefix)
             expected_bytes = sum(_integer(entry.get("size"), "model logical file size", 0, MAX_FILE_BYTES)

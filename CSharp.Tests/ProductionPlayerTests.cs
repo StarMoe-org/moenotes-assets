@@ -285,7 +285,18 @@ public sealed class ProductionPlayerTests
         Assert.Equal(new PlayerStorySiteResult(2, 0), result);
         var paths = JsonNode.Parse(File.ReadAllBytes(Path.Combine(dir.Path, "stories.json")))!["stories"]!.AsArray()
             .Select(row => (string?)row!["manifest"]).Order(StringComparer.Ordinal).ToArray();
-        Assert.Equal(new[] { "stories/1.json", "stories/jp/1.json" }, paths);
+        Assert.Equal(new[] { "stories/1.json" }, paths);
+        var intlRow = JsonNode.Parse(File.ReadAllBytes(Path.Combine(dir.Path, "stories.json")))!["stories"]![0]!;
+        Assert.Equal("zh-Hant", (string?)intlRow["language"]);
+        Assert.Equal(new[] { "ja", "en", "zh-Hant", "zh-Hans", "ko" }, intlRow["languages"]!.AsArray().Select(node => (string?)node));
+        Assert.Equal("stories/1.json", (string?)intlRow["manifest"]);
+        var jpRoot = Path.Combine(dir.Path, "jp");
+        Assert.True(File.Exists(Path.Combine(jpRoot, "charts.json")));
+        var jpPaths = JsonNode.Parse(File.ReadAllBytes(Path.Combine(jpRoot, "stories.json")))!["stories"]!.AsArray()
+            .Select(row => (string?)row!["manifest"]).ToArray();
+        Assert.Equal(new[] { "stories/1.json" }, jpPaths);
+        Assert.Equal("jp", (string?)JsonNode.Parse(File.ReadAllBytes(Path.Combine(jpRoot, "stories.json")))!["stories"]![0]!["regions"]![0]);
+        Assert.Equal("../", (string?)JsonNode.Parse(File.ReadAllBytes(Path.Combine(jpRoot, "stories/1.json")))!["root"]);
     }
 
     [Fact]

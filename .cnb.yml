@@ -112,6 +112,8 @@ main:
                   --root "$PRODUCERS" \
                   --player-repository "$MOENOTES_PLAYER_REPOSITORY" \
                   --player-ref "$MOENOTES_PLAYER_REF" > "$CACHE/producers.json"
+                export MOENOTES_PLAYER_SOURCE="$PRODUCERS/player"
+                export MOENOTES_PLAYER_COMMIT="$("$PYTHON" -B -c 'import json,sys; print(json.load(open(sys.argv[1]))["player_commit"])' "$CACHE/producers.json")"
                 export MOENOTES_UPDATER_DEBUG=1
                 attempt=1
                 while :; do

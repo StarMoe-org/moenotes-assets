@@ -43,49 +43,124 @@ def _manifest_refs(root, relative, assets):
 
 
 def _story_companion_source(root):
-    required = {"stories.json", "models.json", "charts.json"}
-    if not required <= {p.name for p in root.iterdir() if p.is_file()}:
-        raise PlayerBuildError("C# player output is missing story/model indexes")
-    stories = json.loads((root / "stories.json").read_bytes())
-    models = json.loads((root / "models.json").read_bytes())
-    if stories.get("format") != "ournotes.stories/1" or models.get("format") != 2:
-        raise PlayerBuildError("C# story/model index format mismatch")
-    names = set(required)
-    assets = set()
-    model_rows = models.get("models")
-    story_rows = stories.get("stories")
-    if not isinstance(model_rows, list) or not isinstance(story_rows, list) or not story_rows:
-        raise PlayerBuildError("C# player has no story rows")
-    for row in model_rows:
-        rel = row.get("manifest") if isinstance(row, dict) else None
-        if not isinstance(rel, str) or not rel.startswith("models/"):
-            raise PlayerBuildError("C# models index has an unsafe manifest")
-        names.add(rel)
-        _manifest_refs(root, rel, assets)
-    for row in story_rows:
-        rel = row.get("manifest") if isinstance(row, dict) else None
-        if not isinstance(rel, str) or not rel.startswith("stories/"):
-            raise PlayerBuildError("C# stories index has an unsafe manifest")
-        names.add(rel)
-        _manifest_refs(root, rel, assets)
-    # Player pages and bundles are part of the story consumer closure; songs are checked by companions when present.
-    for prefix in ("story", "live2d"):
-        directory = root / prefix
-        if not directory.is_dir():
-            raise PlayerBuildError(f"C# player output is missing {prefix} page")
-        names.update(path.relative_to(root).as_posix() for path in directory.rglob("*") if path.is_file())
-    for bundle in companions._PLAYER_BUNDLES:
-        if not (root / bundle).is_file():
-            raise PlayerBuildError(f"C# player output is missing {bundle}")
-        names.add(bundle)
-        map_path = root / (bundle + ".map")
-        if map_path.is_file():
-            names.add(map_path.relative_to(root).as_posix())
-    for asset in assets:
-        if not isinstance(asset, str) or not asset.startswith("assets/"):
-            raise PlayerBuildError("Story closure contains an unsafe asset reference")
-        names.add(asset)
+    names = {"build.json"}
+    all_story_models = set()
+    for prefix in ("", "jp/"):
+        stories_path = root / f"{prefix}stories.json"
+        if not stories_path.is_file():
+            continue
+        site_required = {f"{prefix}stories.json", f"{prefix}models.json", f"{prefix}charts.json"}
+        if not all((root / path).is_file() for path in site_required):
+            raise PlayerBuildError(f"C# story root {prefix or 'intl'} is missing an index")
+        stories = json.loads(stories_path.read_bytes())
+        models = json.loads((root / f"{prefix}models.json").read_bytes())
+        if stories.get("format") != "ournotes.stories/1" or models.get("format") != 2:
+            raise PlayerBuildError("C# story/model index format mismatch")
+        model_rows, story_rows = models.get("models"), stories.get("stories")
+        if not isinstance(model_rows, list) or not isinstance(story_rows, list) or not story_rows:
+            raise PlayerBuildError("C# player has no story rows")
+        names.update(site_required)
+        assets = set()
+        for row in model_rows:
+            rel = row.get("manifest") if isinstance(row, dict) else None
+            if not isinstance(rel, str) or not rel.startswith("models/"):
+                raise PlayerBuildError("C# models index has an unsafe manifest")
+            names.add(prefix + rel)
+            _manifest_refs(root, prefix + rel, assets)
+        for row in story_rows:
+            rel = row.get("manifest") if isinstance(row, dict) else None
+            if not isinstance(rel, str) or not rel.startswith("stories/"):
+                raise PlayerBuildError("C# stories index has an unsafe manifest")
+            names.add(prefix + rel)
+            document = _manifest_refs(root, prefix + rel, assets)
+            model_refs = document.get("models", {})
+            if not isinstance(model_refs, dict):
+                raise PlayerBuildError("C# story model refs are invalid")
+            for model_id, model_path in model_refs.items():
+                if model_path != f"models/{model_id}.json":
+                    raise PlayerBuildError("C# story model ref escapes its regional site")
+                all_story_models.add(prefix + model_path)
+        page_found = False
+        for directory in ("story", "live2d"):
+            page = root / prefix / directory
+            if not page.is_dir():
+                raise PlayerBuildError(f"C# player output is missing {prefix}{directory} page")
+            for path in page.rglob("*"):
+                if path.is_symlink():
+                    raise PlayerBuildError("C# player page contains a symlink")
+                if path.is_file():
+                    names.add(path.relative_to(root).as_posix())
+                    page_found = True
+        if not page_found:
+            raise PlayerBuildError(f"C# player root {prefix or 'intl'} has no story page files")
+        for bundle in companions._PLAYER_BUNDLES:
+            name = prefix + bundle
+            if not (root / name).is_file():
+                raise PlayerBuildError(f"C# player output is missing {name}")
+            names.add(name)
+            source_map = root / (name + ".map")
+            if source_map.is_file():
+                names.add(name + ".map")
+        for asset in assets:
+            if not isinstance(asset, str) or not asset.startswith("assets/"):
+                raise PlayerBuildError("Story closure contains an unsafe asset reference")
+            names.add(prefix + asset)
+    if not any(name.endswith("songs/index.html") for name in names):
+        raise PlayerBuildError("Pinned player output has no songs page")
+    if not all_story_models:
+        raise PlayerBuildError("Story roots have no Live2D model references")
     return names
+
+
+def _copy_player_pages(root, player_source, player_commit):
+    source = Path(player_source).absolute()
+    if source.is_symlink() or not source.is_dir():
+        raise PlayerBuildError("Pinned ournotes-player source checkout is unavailable")
+    try:
+        import subprocess
+        head = subprocess.run(["git", "-C", str(source), "rev-parse", "HEAD"], check=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                              stdin=subprocess.DEVNULL, timeout=30).stdout.strip().lower()
+    except (OSError, subprocess.SubprocessError):
+        raise PlayerBuildError("Cannot verify pinned player checkout") from None
+    if head != player_commit:
+        raise PlayerBuildError("Pinned player checkout commit differs from build provenance")
+
+    def copy_tree(origin, destination):
+        if origin.is_symlink() or not origin.is_dir():
+            raise PlayerBuildError("Pinned player page is missing or unsafe")
+        for path in origin.rglob("*"):
+            if path.is_symlink():
+                raise PlayerBuildError("Pinned player page contains a symlink")
+            if not path.is_file():
+                continue
+            target = destination / path.relative_to(origin)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            # The pinned player commit, not the static-base package, owns these consumer pages.
+            shutil.copyfile(path, target)
+
+    copy_tree(source / "examples/story-list", root / "story")
+    copy_tree(source / "examples/live2d", root / "live2d")
+    copy_tree(source / "examples/songs", root / "songs")
+    # Story consumers use independent regional site roots. Reuse the same immutable player
+    # build in JP while preserving each page's relative asset root.
+    copy_tree(source / "examples/story-list", root / "jp" / "story")
+    copy_tree(source / "examples/live2d", root / "jp" / "live2d")
+    for bundle_name in companions._PLAYER_BUNDLES:
+        origin = source / "dist" / bundle_name
+        if origin.is_symlink() or not origin.is_file():
+            raise PlayerBuildError(f"Pinned player bundle is missing: {bundle_name}")
+        shutil.copyfile(origin, root / bundle_name)
+        shutil.copyfile(origin, root / "jp" / bundle_name)
+        map_file = source / "dist" / (bundle_name + ".map")
+        if map_file.is_file():
+            if map_file.is_symlink():
+                raise PlayerBuildError("Pinned player source map is a symlink")
+            shutil.copyfile(map_file, root / map_file.name)
+            shutil.copyfile(map_file, root / "jp" / map_file.name)
+    manifest = root / "build.json"
+    data = {"format": "moenotes.player-build/1", "player_commit": player_commit}
+    manifest.write_text(json.dumps(data, sort_keys=True, separators=(",", ":")), encoding="utf-8")
 
 
 def _stage_story_companions(backend, root, previous=None):
@@ -93,19 +168,22 @@ def _stage_story_companions(backend, root, previous=None):
     with tempfile.TemporaryDirectory(prefix="player-story-companions-") as temp_name:
         staging = Path(temp_name)
         for name in sorted(names):
+            destination = staging / name
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            if name in {"charts.json", "jp/charts.json"}:
+                destination.write_text(json.dumps({"format": 2, "charts": []}, separators=(",", ":")), encoding="utf-8")
+                continue
             source = root / name
             if source.is_symlink() or not source.is_file():
                 raise PlayerBuildError(f"Story companion file is missing or unsafe: {name}")
-            destination = staging / name
-            destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source, destination)
         revision = companions.stage(backend, staging, previous)
     companions.restore(backend, revision)
     return revision
 
 
-def build(source, store, apk_data):
-    """Build charts/models/ADV stories from pinned C# catalogs and APK-derived inputs."""
+def build(source, store, apk_data, player_source, player_commit):
+    """Build charts/models/ADV stories from C# inputs and a full-commit player checkout."""
     output = source.build_player()
     root = Path(output["path"])
     if root.is_symlink() or not root.is_dir():
@@ -117,6 +195,7 @@ def build(source, store, apk_data):
     if destination.exists():
         raise PlayerBuildError("C# player output already contains APK data")
     shutil.copytree(apks, destination, symlinks=False)
+    _copy_player_pages(root, player_source, player_commit)
 
     files, counts = player_site.verify(root)
     if counts.get("charts", 0) <= 0 or counts.get("models", 0) <= 0 or counts.get("apk_data", 0) <= 0:

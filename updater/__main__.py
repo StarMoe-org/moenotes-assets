@@ -105,8 +105,12 @@ def main():
             master_root = os.environ.get("MOENOTES_PLAYER_MASTER_ROOT")
             if not master_root or not Path(master_root).is_dir():
                 parser.error("--scope all requires verified MOENOTES_PLAYER_MASTER_ROOT")
+            player_source = os.environ.get("MOENOTES_PLAYER_SOURCE")
+            player_commit = os.environ.get("MOENOTES_PLAYER_COMMIT")
+            if not player_source or not Path(player_source).is_dir() or not player_commit:
+                parser.error("--scope all requires pinned MOENOTES_PLAYER_SOURCE and MOENOTES_PLAYER_COMMIT")
             def after_prepare(source):
-                player = build_player(source, store, apk_data)
+                player = build_player(source, store, apk_data, player_source, player_commit)
                 return dict(player_revision=player["revision"], companions_revision=player["companions_revision"],
                             player_charts=player["charts"], player_models=player["models"], player_apk_data=player["apk_data"],
                             player_stories=player["stories"], player_story_models=player["story_models"])

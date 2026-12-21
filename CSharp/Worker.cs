@@ -47,6 +47,7 @@ public static class Worker
         if (job.Mode == "acb") return CueSheet(job, output);
         if (job.Mode == "live2d") return Live2DModel.Build(job);
         if (job.Mode == "adv") return AdvStory.BuildWorker(job);
+        if (job.Mode == "adv-scene") return AdvScene.Export(job, job.Target.Internal);
         if (job.Target.Provider == Catalog.Cri || (job.Target.ResourceType.StartsWith("CriWare.", StringComparison.Ordinal) && job.Inputs.Any(i => i.Location.Provider == Catalog.Cri)))
         {
             var inputs = job.Inputs.Where(i => i.Location.Provider == Catalog.Cri).ToArray();
