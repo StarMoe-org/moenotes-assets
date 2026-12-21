@@ -1,16 +1,33 @@
 import json
 import os
+import subprocess
 import tempfile
 import unittest
 import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
-from deploy.prepare_apk_data import ApkDataError, prepare, verified_base
+from deploy.prepare_apk_data import ApkDataError, prepare, safe_playfetch_diagnostic, verified_base
 from updater.publication import digest
 
 
 class PrepareApkDataTests(unittest.TestCase):
+    def test_playfetch_diagnostic_redacts_credentials_urls_and_emails(self):
+        credential = json.dumps({"accounts": [{"name": "ci-account", "email": "private@example.test",
+                                               "aas_token": "aas-secret-value"}]}).encode()
+        error = subprocess.CalledProcessError(
+            1, ["playfetch"], stderr="HTTP 403 https://play.example.test/download?token=hidden "
+            "aas_token=aas-secret-value account=ci-account private@example.test")
+
+        detail = safe_playfetch_diagnostic(error, credential)
+
+        self.assertIn("HTTP 403", detail)
+        self.assertIn("[url]", detail)
+        self.assertNotIn("hidden", detail)
+        self.assertNotIn("aas-secret-value", detail)
+        self.assertNotIn("ci-account", detail)
+        self.assertNotIn("private@example.test", detail)
+
     @staticmethod
     def write_apk(directory, name, entries):
         directory.mkdir(parents=True, exist_ok=True)

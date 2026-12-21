@@ -15,6 +15,10 @@ from pathlib import Path
 
 _HASH = re.compile(r"[0-9a-f]{64}\Z")
 _ACCOUNT_FIELD = re.compile(r"accounts_(\d+)_(name|email|aas_token|region|currency|added_at)\Z", re.IGNORECASE)
+_ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_URL = re.compile(r"https?://[^\s\"'<>]+", re.IGNORECASE)
+_EMAIL = re.compile(r"[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}", re.IGNORECASE)
+_SECRET_FIELD = re.compile(r"(?i)\b(token|authorization|password|credential|aas_token)\b([\"']?\s*[:=]\s*[\"']?)[^\s,;\"']+")
 
 
 class ApkDataError(RuntimeError):
@@ -23,6 +27,29 @@ class ApkDataError(RuntimeError):
 
 def sha256(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def safe_playfetch_diagnostic(error, credential_data):
+    raw = error.stderr or error.stdout or ""
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8", "replace")
+    text = _ANSI.sub("", str(raw)).replace("\r", " ")
+    try:
+        document = json.loads(credential_data)
+        for account in document.get("accounts", []):
+            if isinstance(account, dict):
+                for field in ("aas_token", "email", "name"):
+                    secret = account.get(field)
+                    if isinstance(secret, str) and secret:
+                        text = text.replace(secret, "[redacted]")
+    except (TypeError, ValueError):
+        pass
+    text = _URL.sub("[url]", text)
+    text = _EMAIL.sub("[email]", text)
+    text = _SECRET_FIELD.sub(lambda match: f"{match.group(1)}=[redacted]", text)
+    lines = [" ".join(line.split()) for line in text.splitlines() if line.strip()]
+    detail = " | ".join(lines[-6:])[:1200]
+    return detail or "no diagnostic output"
 
 
 def credentials_bytes(env):
@@ -173,8 +200,11 @@ def prepare(playfetch, package, locale, assembly, output, cache, *, scripts_spli
                         subprocess.run(command, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                        env=env, text=True, timeout=900)
                         return
-                    except subprocess.CalledProcessError:
+                    except subprocess.CalledProcessError as error:
+                        detail = safe_playfetch_diagnostic(error, credential_data)
                         shutil.rmtree(downloads / package, ignore_errors=True)
+                        print(f"[apk-data] stage=playfetch status=failed attempt={attempt + 1} "
+                              f"exit={error.returncode} detail={detail}", file=sys.stderr, flush=True)
                         if attempt == 2:
                             raise
                         print(f"[apk-data] stage=playfetch retry={attempt + 1}", file=sys.stderr, flush=True)
