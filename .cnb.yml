@@ -95,7 +95,6 @@ main:
                 "$PYTHON" -B -m deploy.prepare_masterdata --root "$MASTER" --include-stories
                 export MOENOTES_PLAYER_MASTER_ROOT="$MASTER"
                 export MOENOTES_PLAYER_APK_DATA="$PLAYER_SITE/apk-data"
-                mkdir -p "$MOENOTES_PLAYER_APK_DATA"
                 export MOENOTES_PLAYER_RAW_APK="$PLAYER_SITE/raw-apk"
                 mkdir -p "$MOENOTES_PLAYER_RAW_APK"
                 "$PYTHON" -B -m deploy.prepare_apk_data --mihomo \
