@@ -61,6 +61,7 @@ main:
                 command -v ssh >/dev/null
                 nproc
                 free -h
+                df -h "$PWD" "${TMPDIR:-/tmp}"
                 "$MOENOTES_UPDATER_PYTHON" --version
                 mkdir -p "$PWD/.cnb-cache/moenotes-assets"
                 dotnet restore MoenotesAssets.slnx --locked-mode
@@ -88,24 +89,22 @@ main:
                 PYTHON="$MOENOTES_UPDATER_PYTHON"
                 STORE="$CACHE/store"
                 MASTER="$CACHE/masterdata-$CNB_BUILD_ID"
-                PLAYER_SITE="$CACHE/player-site"
+                PLAYER_SITE="$CACHE/player-site-$CNB_BUILD_ID"
                 PRODUCERS="$CACHE/producers"
                 rm -rf "$PRODUCERS"
                 mkdir -p "$STORE" "$PLAYER_SITE"
-                "$PYTHON" -B -m deploy.prepare_masterdata --root "$MASTER" --include-stories
+                "$PYTHON" -B -m deploy.prepare_masterdata --root "$MASTER"
                 export MOENOTES_PLAYER_MASTER_ROOT="$MASTER"
                 export MOENOTES_PLAYER_APK_DATA="$PLAYER_SITE/apk-data"
-                export MOENOTES_PLAYER_RAW_APK="$PLAYER_SITE/raw-apk"
-                mkdir -p "$MOENOTES_PLAYER_RAW_APK"
                 "$PYTHON" -B -m deploy.prepare_apk_data --mihomo \
                   --package com.bilibili.sirius --locale zh_TW \
                   --assembly CSharp/bin/Release/net10.0/MoenotesAssets.dll \
-                  --output "$MOENOTES_PLAYER_APK_DATA" --raw-output "$MOENOTES_PLAYER_RAW_APK/intl" \
+                  --output "$MOENOTES_PLAYER_APK_DATA" \
                   --cache "$CACHE/playfetch-intl"
                 "$PYTHON" -B -m deploy.prepare_apk_data --mihomo \
                   --package com.bushiroad.sirius --locale ja_JP \
                   --assembly CSharp/bin/Release/net10.0/MoenotesAssets.dll \
-                  --output "$MOENOTES_PLAYER_APK_DATA/jp" --raw-output "$MOENOTES_PLAYER_RAW_APK/jp" \
+                  --output "$MOENOTES_PLAYER_APK_DATA/jp" \
                   --cache "$CACHE/playfetch-jp"
                 "$PYTHON" -B -m deploy.prepare_producers --player-only \
                   --root "$PRODUCERS" \
@@ -114,22 +113,75 @@ main:
                 export MOENOTES_PLAYER_SOURCE="$PRODUCERS/player"
                 export MOENOTES_PLAYER_COMMIT="$("$PYTHON" -B -c 'import json,sys; print(json.load(open(sys.argv[1]))["player_commit"])' "$CACHE/producers.json")"
                 export MOENOTES_UPDATER_DEBUG=1
-                attempt=1
-                while :; do
-                  if "$PYTHON" -B -m updater --scope all --replay --verify \
-                    --config config.runner.toml --store "$STORE" \
-                    --master-root "$MASTER" > "$CACHE/updater-report.json"; then
-                    break
-                  else
-                    code=$?
-                  fi
-                  if [ "$code" -ne 75 ] || [ "$attempt" -ge 2 ]; then exit "$code"; fi
-                  echo "Updater detected a transient MasterData/source change; retrying once. Integrity failures are not retried."
-                  attempt=$((attempt + 1))
-                done
-                "$PYTHON" -B -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["player_revision"])' \
+                export MOENOTES_ASSET_WORKERS=8
+                "$PYTHON" -B -m updater --scope all --language zh-cn --replay --verify \
+                  --skip-stories --skip-player --config config.runner.toml \
+                  --store "$STORE" --master-root "$MASTER"
+        - name: Build TW traditional data
+          jobs:
+            - name: updater
+              timeout: 150m
+              script: |
+                set -eu
+                CACHE="$PWD/.cnb-cache/moenotes-assets"
+                export MOENOTES_UPDATER_DEBUG=1 MOENOTES_ASSET_WORKERS=8
+                "$MOENOTES_UPDATER_PYTHON" -B -m updater --scope all --language zh-tw --replay --verify \
+                  --skip-stories --skip-player --config config.runner.toml \
+                  --store "$CACHE/store" --master-root "$CACHE/masterdata-$CNB_BUILD_ID"
+        - name: Build EN data
+          jobs:
+            - name: updater
+              timeout: 150m
+              script: |
+                set -eu
+                CACHE="$PWD/.cnb-cache/moenotes-assets"
+                export MOENOTES_UPDATER_DEBUG=1 MOENOTES_ASSET_WORKERS=8
+                "$MOENOTES_UPDATER_PYTHON" -B -m updater --scope all --language en-us --replay --verify \
+                  --skip-stories --skip-player --config config.runner.toml \
+                  --store "$CACHE/store" --master-root "$CACHE/masterdata-$CNB_BUILD_ID"
+        - name: Build KR data
+          jobs:
+            - name: updater
+              timeout: 150m
+              script: |
+                set -eu
+                CACHE="$PWD/.cnb-cache/moenotes-assets"
+                export MOENOTES_UPDATER_DEBUG=1 MOENOTES_ASSET_WORKERS=8
+                "$MOENOTES_UPDATER_PYTHON" -B -m updater --scope all --language ko-kr --replay --verify \
+                  --skip-stories --skip-player --config config.runner.toml \
+                  --store "$CACHE/store" --master-root "$CACHE/masterdata-$CNB_BUILD_ID"
+        - name: Build JP data
+          jobs:
+            - name: updater
+              timeout: 150m
+              script: |
+                set -eu
+                CACHE="$PWD/.cnb-cache/moenotes-assets"
+                export MOENOTES_UPDATER_DEBUG=1 MOENOTES_ASSET_WORKERS=8
+                "$MOENOTES_UPDATER_PYTHON" -B -m updater --scope all --language ja-jp --replay --verify \
+                  --skip-stories --skip-player --config config.runner.toml \
+                  --store "$CACHE/store" --master-root "$CACHE/masterdata-$CNB_BUILD_ID"
+        - name: Build combined player from verified languages
+          jobs:
+            - name: player
+              timeout: 150m
+              script: |
+                set -eu
+                CACHE="$PWD/.cnb-cache/moenotes-assets"
+                STORE="$CACHE/store"
+                MASTER="$CACHE/masterdata-$CNB_BUILD_ID"
+                PLAYER_SITE="$CACHE/player-site-$CNB_BUILD_ID"
+                PRODUCERS="$CACHE/producers"
+                export MOENOTES_PLAYER_MASTER_ROOT="$MASTER"
+                export MOENOTES_PLAYER_APK_DATA="$PLAYER_SITE/apk-data"
+                export MOENOTES_PLAYER_SOURCE="$PRODUCERS/player"
+                export MOENOTES_PLAYER_COMMIT="$("$MOENOTES_UPDATER_PYTHON" -B -c 'import json,sys; print(json.load(open(sys.argv[1]))["player_commit"])' "$CACHE/producers.json")"
+                export MOENOTES_UPDATER_DEBUG=1 MOENOTES_ASSET_WORKERS=8
+                "$MOENOTES_UPDATER_PYTHON" -B -m updater --scope all --replay --verify --skip-stories \
+                  --config config.runner.toml --store "$STORE" --master-root "$MASTER" > "$CACHE/updater-report.json"
+                "$MOENOTES_UPDATER_PYTHON" -B -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["player_revision"])' \
                   "$CACHE/updater-report.json" > "$CACHE/player-revision"
-                "$PYTHON" -B -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["companions_revision"])' \
+                "$MOENOTES_UPDATER_PYTHON" -B -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["companions_revision"])' \
                   "$CACHE/updater-report.json" > "$CACHE/companions-revision"
         - name: Verify root and export combined site
           jobs:
@@ -148,30 +200,6 @@ main:
                 "$PYTHON" -B -m deploy.client prepare --input "$COMBINED" \
                   --source "cnb:$CNB_COMMIT" --max-files 100000 \
                   --max-bytes "$MOENOTES_ASSET_MAX_BYTES"
-        - name: Resumable upload and atomic publication
-          jobs:
-            - name: publish
-              timeout: 35m
-              script: |
-                set -eu
-                CACHE="$PWD/.cnb-cache/moenotes-assets"
-                KEY="$CACHE/deploy_ed25519"
-                KNOWN_HOSTS="$CACHE/known_hosts"
-                install -d -m 0700 "$CACHE/ssh"
-                printf '%s' "$MOENOTES_ASSET_DEPLOY_KEY_B64" | base64 -d > "$KEY"
-                printf '%s\n' "$MOENOTES_ASSET_DEPLOY_KNOWN_HOSTS" > "$KNOWN_HOSTS"
-                chmod 0600 "$KEY" "$KNOWN_HOSTS"
-                "$MOENOTES_UPDATER_PYTHON" -B -m deploy.client publish \
-                  --input "$CACHE/combined" \
-                  --source "cnb:$CNB_COMMIT" \
-                  --host "$MOENOTES_ASSET_DEPLOY_HOST" \
-                  --user moenotes-assets-deploy \
-                  --identity "$KEY" \
-                  --known-hosts "$KNOWN_HOSTS" \
-                  --remote-root "$MOENOTES_ASSET_DEPLOY_ROOT" \
-                  --keep 3 --max-files 100000 \
-                  --max-bytes "$MOENOTES_ASSET_MAX_BYTES"
-                rm -f "$KEY" "$KNOWN_HOSTS"
 
 $:
   api_trigger_assets_release: *assets_release

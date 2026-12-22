@@ -12,6 +12,8 @@
 
 `--scope` 默认值为 `jackets`。`--scope all` 合并 `jackets`、`scores` 和五个规范来源 Catalog 中所有可转换的通用资源；曲绘和谱面键由专用管线负责，不重复导出。每个唯一 Catalog 键都会进入已发布、专用管线委派或按原因跳过的清单；未映射的 C# 支持类型会阻断构建。普通组卡统计还需 `--deck`，激奏适性还需 `--gekisou-aptitude`。`--stats-cache` 指定模型本地缓存，与发布存储中的检查点分开管理。
 
+CNB 发布使用 `--skip-stories`：已识别的剧情专属资源记为 `story_deferred`，不转码；仍构建普通音视频、3D 谱面、Live2D 和歌曲页。通用资源的缓存未命中项每批最多 8 个，由同一个 C# 进程按 worker、下载和临时空间预算并行处理。单语构建可在独立存储用 `--scope all --language zh-cn --skip-stories --skip-player --replay --verify`，不构建五语播放器，也不切换对外发布指针。
+
 | 资源或场景 | 已有实现 | 距离统一发布还缺什么 |
 | --- | --- | --- |
 | 曲绘 | `Image/Jacket/`、PNG/WebP、音乐缩略图、跨语言复用 | 本地路径已验证，线上挂载待验收 |

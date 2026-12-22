@@ -55,23 +55,40 @@ class CatalogMedia:
         self.probe = digest(b"catalog-probe")
         self.mismatch = False
         self.work = []
+        self.errors = {}
+        self.batches = []
 
-    def plan_catalog(self, region, locale, known):
+    story = "Adv/Episode/demo/demo-Text"
+
+    def plan_catalog(self, region, locale, known, *, skip_stories=False):
         metadata_region = "hk-tw-mo" if region == "tw" else region
-        if known == self.probe:
+        probe = digest(encode([self.probe, skip_stories]))
+        if known == probe:
             return dict(unchanged=True, metadata_region=metadata_region)
-        data = self.content[self.key]
-        sha = digest(data)
-        item = dict(key=self.key, converter="text", profile="text-profile",
-                    identity=digest(encode([self.key, sha])), dependencies=[sha])
-        inventory = dict(catalog_keys=3 if self.mismatch else 2, assets=1,
-                         converters={"text": 1}, delegated={"jackets": 0, "scores": 1}, skipped={},
-                         delegated_keys={"jackets": [], "scores": [self.score]}, skipped_keys={},
-                         types={self.key: "UnityEngine.TextAsset", self.score: "UnityEngine.TextAsset"})
+        items = []
+        for key, data in self.content.items():
+            sha = digest(data)
+            items.append(dict(key=key, converter="text", profile="text-profile",
+                              identity=digest(encode([key, sha])), dependencies=[sha]))
+        deferred = {"story_deferred": [self.story]} if skip_stories else {}
+        skipped = {reason: len(keys) for reason, keys in deferred.items()}
+        total = len(items) + 1 + sum(skipped.values())
+        types = dict.fromkeys([*self.content, self.score, *(key for keys in deferred.values() for key in keys)],
+                              "UnityEngine.TextAsset")
+        inventory = dict(catalog_keys=total + self.mismatch, assets=len(items), converters={"text": len(items)},
+                         delegated={"jackets": 0, "scores": 1}, skipped=skipped,
+                         delegated_keys={"jackets": [], "scores": [self.score]}, skipped_keys=deferred, types=types)
         return dict(source=dict(region=region, locale=locale, metadata_region=metadata_region,
-                                catalog_sha256=digest(b"catalog"), snapshot="catalog", probe=self.probe),
-                    catalog_keys=2, inventory=inventory,
-                    groups=[dict(converter="text", items=[item])])
+                                catalog_sha256=digest(b"catalog"), snapshot="catalog", probe=probe),
+                    catalog_keys=total, inventory=inventory, groups=[dict(converter="text", items=items)])
+
+    def extract_many(self, keys):
+        self.batches.append(keys)
+        for key in keys:
+            if key in self.errors:
+                yield key, self.errors[key]
+            else:
+                yield key, self.extract(key)
 
     def extract(self, key):
         self.work.append(key)
@@ -176,6 +193,44 @@ class AssetTests(unittest.TestCase):
         with self.assertRaisesRegex(IntegrityError, "does not account for every catalog key"):
             CatalogAssetUpdater(self.store).run(source, ["zh-cn"])
         self.assertIsNone(self.store.read(AssetPublication.current))
+
+    def test_single_language_deferred_story_and_batch_retry(self):
+        source = CatalogMedia()
+        source.content.update({f"Text/catalog{i}": str(i).encode() for i in range(9)})
+        broken, unsupported = "Text/catalog0", "Text/catalog1"
+        source.errors.update({broken: SourceError("InvalidDataException"),
+                              unsupported: SourceError("UnsupportedInputException")})
+
+        def run():
+            return CatalogAssetUpdater(self.store, verify=True, skip_stories=True).run(source, ["zh-cn"])
+
+        with self.assertRaisesRegex(IntegrityError, "Full catalog extraction failed"):
+            run()
+        self.assertIsNone(self.store.read(AssetPublication.current))
+        self.assertEqual([len(batch) for batch in source.batches], [8])
+        self.assertIn("Text/catalog6", source.work)  # successful work after a failed key was checkpointed
+        source.batches.clear()
+        del source.errors[broken]
+        report = run()
+        self.assertEqual(source.batches, [[broken, unsupported, "Text/catalog7", "Text/catalog8"]])
+        self.assertEqual(report["catalog_skip_story_deferred"], 1)
+        self.assertEqual(report["catalog_skip_unsupported_input"], 1)
+        publication = AssetPublication(self.store)
+        self.assertEqual(set(publication.languages), {"zh-cn"})
+        scope = publication.languages["zh-cn"]
+        self.assertEqual(set(scope["entries"]), source.content.keys() - {unsupported})
+        self.assertEqual(scope["inventory"]["skipped_keys"]["story_deferred"], [source.story])
+        self.assertEqual(run()["catalog_batches"], 0)
+
+    def test_rejects_ordinary_audio_marked_as_deferred_story(self):
+        source = CatalogMedia()
+        plan = source.plan_catalog("tw", "zh-Hans", None, skip_stories=True)
+        inventory = plan["inventory"]
+        inventory["skipped_keys"]["story_deferred"] = ["Cri/Sound/Bgm"]
+        inventory["types"].pop(source.story)
+        inventory["types"]["Cri/Sound/Bgm"] = "CriWare.Assets.CriAtomAcbAsset"
+        with self.assertRaisesRegex(IntegrityError, "Unexpected key in deferred story inventory"):
+            CatalogAssetUpdater.check_plan(plan, skip_stories=True)
 
     def test_strict_selection(self):
         for rows in ([], ROWS * 2, [("other", "X/", "X/a")], [("text", "X/", "X/../b")], [("text", "X/", "Y/b")]):

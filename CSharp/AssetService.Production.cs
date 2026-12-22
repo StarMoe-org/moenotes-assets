@@ -31,7 +31,7 @@ public sealed partial class AssetService
 
     // The updater already validates this sparse checkout against the live version document. Re-check every
     // required raw table here and never fall back to an unpinned master endpoint.
-    internal static async Task<Dictionary<string, JsonArray>> ProductionMaster(string root, string region, CancellationToken token)
+    internal static async Task<Dictionary<string, JsonArray>> ProductionMaster(string root, string region, CancellationToken token, bool skipStories = false)
     {
         var path = Path.GetFullPath(root);
         var index = JsonNode.Parse(await File.ReadAllBytesAsync(Path.Combine(path, "current_version.json"), token))?.AsObject()
@@ -59,7 +59,9 @@ public sealed partial class AssetService
                 throw new InvalidDataException($"Duplicate local player master file entry {slug}");
         }
         var tables = new Dictionary<string, JsonArray>(StringComparer.Ordinal);
-        foreach (var name in MasterTables.Union(ModelSite.MasterTables, StringComparer.Ordinal).Union(ProductionStoryMasterTables, StringComparer.Ordinal))
+        var requiredTables = MasterTables.Union(ModelSite.MasterTables, StringComparer.Ordinal);
+        if (!skipStories) requiredTables = requiredTables.Union(ProductionStoryMasterTables, StringComparer.Ordinal);
+        foreach (var name in requiredTables)
         {
             var relative = name + ".json";
             Require(hashes.TryGetValue(relative, out var expected) && expected.Length == 64,
@@ -166,7 +168,7 @@ public sealed partial class AssetService
             ? new($"{stage}/{nested.Stage}", cause) : new(stage, error);
     }
 
-    private async Task<object> BuildProductionPlayer(IReadOnlyDictionary<(string Region, string Locale), Snapshot> pinned)
+    private async Task<object> BuildProductionPlayer(IReadOnlyDictionary<(string Region, string Locale), Snapshot> pinned, bool skipStories)
     {
         var snapshots = ProductionSnapshots(pinned);
         var token = shutdown.Token;
@@ -185,14 +187,14 @@ public sealed partial class AssetService
                 var (stored, catalog) = GetSnapshot(snapshot.Id, snapshot.Region, snapshot.Locale);
                 Require(stored == snapshot, $"Player snapshot changed: {snapshot.Region}/{snapshot.Locale}");
                 if (!masters.TryGetValue(snapshot.Region, out var master))
-                    masters[snapshot.Region] = master = await ProductionMaster(masterRoot, snapshot.Region, token);
+                    masters[snapshot.Region] = master = await ProductionMaster(masterRoot, snapshot.Region, token, skipStories);
                 sources.Add(new(snapshot.Region, snapshot, catalog, master));
             }
             var charts = ProductionCharts(sources);
             var models = ProductionModels(sources, international, japan);
-            var storyPlans = ProductionStories(sources);
+            PlayerStoryPlan[] storyPlans = skipStories ? [] : ProductionStories(sources);
             var names = sources.DistinctBy(s => s.Region).ToDictionary(s => s.Region, s => ModelSite.Names(s.Master, s.Snapshot.Locale));
-            Console.Error.WriteLine($"[player] planned {charts.Length} charts, {models.Length} models and {storyPlans.Length} story episodes");
+            Console.Error.WriteLine($"[player] planned {charts.Length} charts, {models.Length} models and {storyPlans.Length} story episodes (skip_stories={skipStories})");
 
             var site = new ChartSite(ChartSiteRoot, await EnsureChartBase(token), HardLink.TryCreate);
             if (site.IsPackage) site.ImportBase(); // Validate the package; a local site's charts are templates only.
@@ -234,6 +236,20 @@ public sealed partial class AssetService
             var index = site.WriteIndex();
             Require(charts.Length > 0 && (int)index["charts"]! == charts.Length, "Incomplete player chart index");
             Require(models.Length > 0 && (int)index["models"]! == models.Length, "Incomplete player model index");
+            if (skipStories)
+            {
+                VerifyNoRawPlayerApk(ChartSiteRoot, international.Sha256, japan.Sha256);
+                return new
+                {
+                    path = ChartSiteRoot,
+                    charts = charts.Length,
+                    models = models.Length,
+                    story_count = 0,
+                    story_models = 0,
+                    apk_sha256 = international.Sha256,
+                    jp_apk_sha256 = japan.Sha256
+                };
+            }
             var transitions = new Dictionary<(string Region, string Locale), string?>();
             foreach (var source in sources)
                 transitions[(source.Region, source.Snapshot.Locale)] = await ProductionDefaultTransition(source, token);

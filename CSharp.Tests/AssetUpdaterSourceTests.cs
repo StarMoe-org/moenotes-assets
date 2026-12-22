@@ -19,6 +19,9 @@ public class AssetUpdaterSourceTests
     private static string Plan(string[]? keys, string? prefix = Prefix, string? converter = "text", string? known = null) =>
         Json.Write(new { action = "plan", scope = "assets", region = "tw", locale = "zh-Hans", prefix, converter, keys, known });
     private static string Extract(string key) => Json.Write(new { action = "extract", key });
+    private static string CatalogPlan(bool skipStories = false, string? known = null) =>
+        Json.Write(new { action = "plan", scope = "catalog", region = "tw", locale = "zh-Hans", skip_stories = skipStories, known });
+    private static string Batch(params string[] keys) => Json.Write(new { action = "extract_batch", keys });
 
     private sealed class Replies : StringWriter
     {
@@ -26,6 +29,16 @@ public class AssetUpdaterSourceTests
         public override Task WriteLineAsync(string? line)
         {
             var reply = JsonNode.Parse(line!)!;
+            CheckFiles(reply);
+            if (reply["items"] is JsonArray items)
+                foreach (var item in items)
+                    if (item?["result"] is { } result) CheckFiles(result);
+            Messages.Add(reply);
+            return Task.CompletedTask;
+        }
+
+        private static void CheckFiles(JsonNode reply)
+        {
             if (reply["files"] is JsonArray files)
             {
                 foreach (var file in files)
@@ -35,8 +48,6 @@ public class AssetUpdaterSourceTests
                     Assert.Equal(Crypto.Sha256(bytes), (string?)file["sha256"]);
                 }
             }
-            Messages.Add(reply);
-            return Task.CompletedTask;
         }
     }
 
@@ -49,7 +60,8 @@ public class AssetUpdaterSourceTests
         return output.Messages;
     }
 
-    private static async Task WithCatalog(byte[] catalog, byte[] bundle, Func<Config, Task> test)
+    private static async Task WithCatalog(byte[] catalog, byte[] bundle, Func<Config, Task> test,
+        Func<string, Task<IResult>>? getBundle = null)
     {
         var builder = WebApplication.CreateBuilder(); builder.Logging.ClearProviders(); builder.WebHost.UseUrls("http://127.0.0.1:0");
         await using var app = builder.Build();
@@ -58,10 +70,11 @@ public class AssetUpdaterSourceTests
         {
             regions = new Dictionary<string, object> { ["hk-tw-mo"] = new { resource_version = "v1", server = new { cdnRoot = root } } }
         }));
-        app.MapGet("/asset/Android/{file}", (string file) =>
+        app.MapGet("/asset/Android/{file}", async (string file) =>
         {
             if (file.EndsWith(".hash")) return Results.Text(Crypto.Sha256(catalog));
             if (file.EndsWith(".bin")) return Results.Bytes(catalog);
+            if (getBundle != null) return await getBundle(file);
             return file == "fixture.bundle" ? Results.Bytes(bundle) : Results.NotFound();
         });
         await app.StartAsync();
@@ -127,6 +140,77 @@ public class AssetUpdaterSourceTests
         });
     }
 
+    [Fact]
+    public async Task CatalogBatchOverlapsDownloadsAndReturnsResultsInRequestedOrder()
+    {
+        const string one = "Text/one", two = "Text/two", broken = "Text/broken";
+        const string text = "UnityEngine.TextAsset", voice = "Cri/Sound/adv_voice_eventstory_fixture";
+        var serialized = Fixture.Serialized();
+        var bundle = Fixture.Bundle(serialized);
+        var catalog = Fixture.CatalogAssets(bundle.Length, ~BinaryTools.Crc32(serialized),
+            (one, "first.bundle", text), (two, "second.bundle", text), (broken, "broken.bundle", text),
+            (voice, "voice.bundle", "CriWare.Assets.CriAtomAcbAsset"));
+        var firstPair = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var requested = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        var started = 0;
+        await WithCatalog(catalog, bundle, async config =>
+        {
+            var replies = await Run(config with { MaxKeys = 8, Workers = 2, Downloads = 2 },
+                Batch(one), CatalogPlan(skipStories: true), Batch(one, voice), Batch(one, one), Batch([]),
+                Batch([.. Enumerable.Range(0, 9).Select(i => $"Text/{i}")]), Batch(two, one, broken));
+            Assert.All(new[] { 0, 2, 3, 4, 5 }, i => Denied(replies[i]));
+            var inventory = replies[1]["inventory"]!;
+            Assert.Equal(voice, (string?)Assert.Single(inventory["skipped_keys"]!["story_deferred"]!.AsArray()));
+            var rows = replies[6]["items"]!.AsArray();
+            Assert.Equal(new[] { two, one, broken }, rows.Select(row => (string?)row!["key"]));
+            foreach (var row in rows.Take(2))
+                Assert.Equal(Crypto.Sha256(Fixture.Body), (string?)row!["result"]!["files"]![0]!["sha256"]);
+            Denied(rows[2]!);
+            Assert.Equal(3, (int)replies[^1]["downloads"]!);
+            Assert.Equal(1, (int)replies[^1]["extractions"]!); // identical plaintext retains conversion reuse
+            Assert.Equal(new[] { "broken.bundle", "first.bundle", "second.bundle" }, requested.Order(StringComparer.Ordinal));
+        }, async file =>
+        {
+            requested.Enqueue(file);
+            if (file == "broken.bundle") return Results.NotFound();
+            if (Interlocked.Increment(ref started) == 2) firstPair.TrySetResult();
+            await firstPair.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            return Results.Bytes(bundle);
+        });
+    }
+
+    [Fact]
+    public async Task CatalogStoryPolicyDoesNotReuseUnfilteredProbeOrDisableExplicitSelection()
+    {
+        const string key = "Cri/Sound/adv_voice_example";
+        var catalog = Fixture.Catalog(1, 1, Catalog.Plain, "CriWare.Assets.CriAtomAcbAsset", assetKey: key);
+        await WithCatalog(catalog, [], async config =>
+        {
+            var full = (await Run(config, CatalogPlan()))[0];
+            var preview = await Run(config, CatalogPlan(skipStories: true, known: Probe(full)),
+                Plan([key], prefix: "Cri/Sound/", converter: "audio"));
+            Assert.NotEqual(Probe(full), Probe(preview[0]));
+            Assert.Empty(preview[0]["groups"]!.AsArray());
+            Assert.Equal(key, (string?)preview[1]["items"]![0]!["key"]);
+            Assert.Equal(0, (int)preview[^1]["downloads"]!);
+        });
+    }
+
+    [Fact]
+    public async Task CatalogBatchSkipsAnEmptyTextAssetAsUnsupportedInput()
+    {
+        const string key = "Text/empty";
+        var serialized = Fixture.Serialized(body: []);
+        var bundle = Fixture.Bundle(serialized);
+        var catalog = Fixture.CatalogAssets(bundle.Length, ~BinaryTools.Crc32(serialized),
+            (key, "fixture.bundle", "UnityEngine.TextAsset"));
+        await WithCatalog(catalog, bundle, async config =>
+        {
+            var replies = await Run(config with { MaxKeys = 8 }, CatalogPlan(), Batch(key));
+            Assert.Equal("UnsupportedInputException", (string?)replies[1]["items"]![0]!["error"]);
+        });
+    }
+
     [Theory]
     [InlineData("UnityEngine.TextAsset", "text", "fixture.txt")]
     [InlineData("UnityEngine.Sprite", "image", null)]
@@ -183,6 +267,27 @@ public class AssetUpdaterSourceTests
         Assert.Equal(new[] { Fixture.Key }, inventory.DelegatedKeys["scores"]);
         foreach (var (scope, keys) in inventory.DelegatedKeys)
             Assert.Equal(keys, AssetService.SpecializedKeys(catalog, scope));
+    }
+
+    [Fact]
+    public async Task OfflineStoryDeferralKeepsOrdinaryMusicModelsAndCatalogAudit()
+    {
+        const string audio = "CriWare.Assets.CriAtomAcbAsset", movie = "CriWare.Assets.CriManaUsmAsset";
+        const string text = "UnityEngine.TextAsset", image = "UnityEngine.Texture2D";
+        string[] deferred = ["Adv/Episode/demo/demo-Text", "Cri/Sound/adv_voice_demo", "Cri/Sound/Adv_Script_anotherstory",
+            "Cri/Video/adv/clip/movie", "UI/Prefab/Parts/Adv/Talk/image", "EmbCommon/Adv/image", "EmbUI/Prefab/Parts/Adv/Talk/image",
+            "cri_assets_cri/sound/adv_voice_demo_digest", "cri_assets_cri/video/adv/clip_digest"];
+        string[] retained = ["Cri/Sound/Bgm", "Cri/Sound/Se", "Cri/Video/live/movie", "Character/Live2D/character/texture",
+            "cri_assets_cri/sound/bgm_digest", "cri_assets_cri/video/live/clip_digest"];
+        string[] types = [text, audio, audio, movie, image, image, image, audio, movie, audio, audio, movie, image, audio, movie];
+        var catalog = Catalog.Parse(Fixture.CatalogAssets(1, 1,
+            deferred.Concat(retained).Select((key, i) => (key, $"input{i}.bundle", types[i])).ToArray()));
+        using var dir = new TempDirectory();
+        await using var service = new AssetService(new Config { DataDir = dir.Path, CdnRoot = Sample.CdnRoot });
+        var (inventory, groups) = service.DescribeCatalogAssets(Sample, catalog, skipStories: true);
+        Assert.Equal(deferred.Order(StringComparer.Ordinal), inventory.SkippedKeys["story_deferred"]);
+        Assert.Equal(retained.Order(StringComparer.Ordinal), groups.SelectMany(g => g.Items).Select(item => item.Key).Order(StringComparer.Ordinal));
+        Assert.Equal(deferred.Length + retained.Length, inventory.CatalogKeys);
     }
 
     [Fact]

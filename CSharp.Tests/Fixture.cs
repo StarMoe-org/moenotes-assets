@@ -71,6 +71,44 @@ internal static class Fixture
         }
         var keys = b.Array(entries.ToArray()); var bytes = b.Bytes(); BinaryPrimitives.WriteUInt32LittleEndian(bytes, 0x0de38942); BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(4), 2); BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(8), keys); return bytes;
     }
+    public static byte[] CatalogAssets(int size, uint crc, params (string Key, string Bundle, string Type)[] assets) =>
+        CatalogAssets(assets.Select(asset => (asset.Key, asset.Bundle, asset.Type, size, crc)));
+
+    public static byte[] CatalogAssets(IEnumerable<(string Key, string Bundle, string Type, int Size, uint Crc)> assets)
+    {
+        var b = new Bin();
+        var hash = b.Put(Enumerable.Repeat((byte)1, 16).ToArray());
+        var common = b.Words(0, 0);
+        var optionType = b.Type("UnityEngine.ResourceManagement.ResourceProviders.AssetBundleRequestOptions");
+        var bundleProvider = b.String(MoenotesAssets.Catalog.Plain);
+        var bundleType = b.Type("UnityEngine.ResourceManagement.ResourceProviders.IAssetBundleResource");
+        var assetProvider = b.String("UnityEngine.ResourceManagement.ResourceProviders.BundledAssetProvider");
+        var stringType = b.Type("System.String");
+        var entries = new List<uint>();
+        var bundles = new Dictionary<string, uint>(StringComparer.Ordinal);
+        foreach (var (assetKey, bundleName, type, size, crc) in assets)
+        {
+            if (!bundles.TryGetValue(bundleName, out var bundle))
+            {
+                var name = b.String(bundleName);
+                var extra = b.Words(optionType, b.Words(hash, name, crc, (uint)size, common));
+                bundle = b.Words(name, b.String($"https://dummy.net/asset/Android/{bundleName}"), bundleProvider,
+                    uint.MaxValue, 0, extra, bundleType);
+                bundles.Add(bundleName, bundle);
+            }
+            var key = b.String(assetKey);
+            var target = b.Words(key, b.String(Internal), assetProvider, b.Array(bundle), 0, uint.MaxValue, b.Type(type));
+            entries.Add(b.Words(stringType, b.Words(key, 0)));
+            entries.Add(b.Array(target));
+        }
+        var keys = b.Array(entries.ToArray());
+        var bytes = b.Bytes();
+        BinaryPrimitives.WriteUInt32LittleEndian(bytes, 0x0de38942);
+        BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(4), 2);
+        BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(8), keys);
+        return bytes;
+    }
+
     private sealed class Bin
     {
         private readonly MemoryStream stream = new(); public Bin() => stream.Write(new byte[32]);

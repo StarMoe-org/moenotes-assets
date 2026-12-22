@@ -328,6 +328,35 @@ class SiteTests(unittest.TestCase):
         self.assertEqual((target / "shaders" / "Live2D_Cubism_Mask.json").read_bytes(), parsed_bytes)
         self.assertFalse((target / "base.apk").exists())
 
+    def test_player_packages_and_restores_both_apk_regions(self):
+        folder, _ = self.player()
+        for prefix, package in (("apk-data", "com.bilibili.sirius"), ("apk-data/jp", "com.bushiroad.sirius")):
+            root = folder / prefix
+            (root / "shaders").mkdir(parents=True)
+            apk_sha = digest(package.encode())
+            apk = dict(sha256=apk_sha, bytes=2048, unityVersion="6000.3")
+            source = dict(format=1, package=package, versionCode=1, versionName="fixture", baseSha256=apk_sha,
+                          baseBytes=apk["bytes"], playSha256=apk_sha, manifestSha256=digest(b"manifest"))
+            if prefix.endswith("/jp"):
+                apk.update(scriptsSha256=digest(b"scripts split"), bootSha256=apk_sha)
+                source.update(scriptsSha256=apk["scriptsSha256"])
+            document = dict(format=1, apk=apk, resources={},
+                            scripts=dict(file="shared.assets", classes=[[1, "Assembly", "Game", "Example"]]),
+                            shaders=[dict(name="Mask", parsed="mask.json", variants=[])])
+            (root / "apk.json").write_text(json.dumps(document))
+            (root / "source.json").write_text(json.dumps(source))
+            (root / "shaders" / "mask.json").write_text(json.dumps({"region": package}))
+
+        hashes, counts = player_site.verify(folder)
+        self.assertEqual(counts["apk_data"], 6)
+        self.assertIn("apk-data/jp/shaders/mask.json", hashes)
+        revision = player_site.stage(self.store, folder)
+        self.assertEqual(player_site.restore(self.store, revision), (hashes, counts))
+        with (folder / "apk-data/jp/base.apk").open("wb") as handle:
+            handle.write(b"must not ship")
+        with self.assertRaisesRegex(IntegrityError, "unreferenced files"):
+            player_site.verify(folder)
+
     def test_player_rejects_broken_parts_indices_and_swapped_manifests(self):
         folder, name = self.player()
         for path, old, new in [("models/m.json", '"b",', '"a",'), ("models/m.json", '"size": 15', '"size": 16'),
