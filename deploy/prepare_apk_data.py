@@ -245,8 +245,14 @@ def prepare(playfetch, package, locale, assembly, output, cache, *, scripts_spli
             args = ["dotnet", str(assembly), "apk-data", str(base), str(output)]
             if scripts_split and script is not None:
                 args.extend(("--scripts-apk", str(script)))
-            subprocess.run(args, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
-                           text=True, timeout=7200)
+            try:
+                subprocess.run(args, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
+                               text=True, timeout=7200)
+            except subprocess.CalledProcessError as error:
+                detail = safe_playfetch_diagnostic(error, credential_data)
+                print(f"[apk-data] stage=extract status=failed package={package} exit={error.returncode} detail={detail}",
+                      file=sys.stderr, flush=True)
+                raise ApkDataError(f"C# apk-data extraction failed for {package} (exit={error.returncode}): {detail}") from error
 
         document = json.loads((output / "apk.json").read_bytes())
         derived = document.get("apk", {})
@@ -288,7 +294,7 @@ def main():
         prepare(args.playfetch, args.package, args.locale, args.assembly, args.output, args.cache,
                 scripts_split=not args.no_scripts_split, mihomo=args.mihomo, raw_output=args.raw_output)
     except Exception as error:
-        print(f"APK-derived data preparation aborted ({type(error).__name__})", file=sys.stderr)
+        print(f"APK-derived data preparation aborted ({type(error).__name__}): {error}", file=sys.stderr)
         return 2
     return 0
 

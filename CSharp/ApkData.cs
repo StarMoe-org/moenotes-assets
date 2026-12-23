@@ -254,13 +254,7 @@ public sealed class ApkData
                 Require((string?)dotweenScriptTree["m_ClassName"] == "DOTweenSettings" &&
                     (string?)dotweenScriptTree["m_Namespace"] == "DG.Tweening.Core",
                     "Resources path DOTweenSettings resolved to a different component");
-                var dotweenDocument = new PyObject();
-                foreach (var key in new[] { "defaultEaseType", "defaultUpdateType", "defaultTimeScaleIndependent", "timeScale",
-                             "defaultEaseOvershootOrAmplitude", "defaultEasePeriod" })
-                {
-                    Require(dotweenTree.ContainsKey(key), $"DOTweenSettings is missing serialized {key}");
-                    dotweenDocument[key] = dotweenTree[key];
-                }
+                var dotweenDocument = ReadDotweenSettings(dotween, dotweenTree);
                 runtimeSettings["dotweenSettings"] = dotweenDocument;
             }
 
@@ -305,6 +299,58 @@ public sealed class ApkData
             };
         }
         finally { manager.UnloadAll(true); }
+    }
+
+    private static PyObject ReadDotweenSettings(AssetExternal dotween, PyObject dotweenTree)
+    {
+        var keys = new[] { "defaultEaseType", "defaultUpdateType", "defaultTimeScaleIndependent", "timeScale",
+            "defaultEaseOvershootOrAmplitude", "defaultEasePeriod" };
+        if (keys.All(dotweenTree.ContainsKey))
+        {
+            var document = new PyObject();
+            foreach (var key in keys) document[key] = dotweenTree[key];
+            return document;
+        }
+        // Built Android APKs strip MonoBehaviour TypeTrees; parse the fixed DOTweenSettings binary payload directly.
+        var reader = dotween.file.file.Reader;
+        var start = dotween.info.GetAbsoluteByteOffset(dotween.file.file);
+        var size = checked((int)dotween.info.ByteSize);
+        reader.Position = start;
+        var bytes = reader.ReadBytes(size);
+        Require(bytes.Length == size, "Truncated DOTweenSettings payload");
+        var bigEndian = dotween.file.file.Header.Endianness;
+        int ReadInt32(int offset) => bigEndian
+            ? System.Buffers.Binary.BinaryPrimitives.ReadInt32BigEndian(bytes.AsSpan(offset, 4))
+            : System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(offset, 4));
+        float ReadSingle(int offset) => bigEndian
+            ? System.Buffers.Binary.BinaryPrimitives.ReadSingleBigEndian(bytes.AsSpan(offset, 4))
+            : System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian(bytes.AsSpan(offset, 4));
+        // MonoBehaviour base header: m_GameObject (4+8=12), m_Enabled (1+3pad=4), m_Script (4+8=12), m_Name (len+bytes+pad4)
+        Require(size >= 32, $"DOTweenSettings payload too small: {size}");
+        var nameLen = ReadInt32(28);
+        Require(nameLen >= 0 && nameLen <= size - 32, $"Invalid DOTweenSettings m_Name length: {nameLen}");
+        var bodyOffset = 32 + ((nameLen + 3) & ~3);
+        var bodyLen = size - bodyOffset;
+        // Minimum layout through defaultEasePeriod is 18 * 4 = 72 bytes (full DOTween 1.2.x layout is 140 bytes).
+        Require(bodyLen >= 72 && (bodyLen % 4) == 0, $"Unexpected DOTweenSettings body length: {bodyLen}");
+        var timeScale = ReadSingle(bodyOffset + 3 * 4);
+        var defaultUpdateType = ReadInt32(bodyOffset + 13 * 4);
+        var defaultTimeScaleIndependent = bytes[bodyOffset + 14 * 4] != 0;
+        var defaultEaseType = ReadInt32(bodyOffset + 15 * 4);
+        var defaultEaseOvershootOrAmplitude = ReadSingle(bodyOffset + 16 * 4);
+        var defaultEasePeriod = ReadSingle(bodyOffset + 17 * 4);
+        Require(float.IsFinite(timeScale) && timeScale > 0 && timeScale <= 1000, $"Implausible DOTweenSettings timeScale: {timeScale}");
+        Require(defaultEaseType >= 0 && defaultEaseType <= 64, $"Implausible DOTweenSettings defaultEaseType: {defaultEaseType}");
+        Require(defaultUpdateType >= 0 && defaultUpdateType <= 16, $"Implausible DOTweenSettings defaultUpdateType: {defaultUpdateType}");
+        return new PyObject
+        {
+            ["defaultEaseType"] = (long)defaultEaseType,
+            ["defaultUpdateType"] = (long)defaultUpdateType,
+            ["defaultTimeScaleIndependent"] = defaultTimeScaleIndependent,
+            ["timeScale"] = (double)timeScale,
+            ["defaultEaseOvershootOrAmplitude"] = (double)defaultEaseOvershootOrAmplitude,
+            ["defaultEasePeriod"] = (double)defaultEasePeriod,
+        };
     }
 
     static string FileSha256(Stream stream) => Convert.ToHexStringLower(SHA256.HashData(stream));
