@@ -364,33 +364,47 @@ public sealed partial class AssetService : IAsyncDisposable
                 uri = snapshot.Assets.AssetUri(JpAssetSource.Placeholder + relative["Android/".Length..]);
             }
             else uri = snapshot.Assets?.AssetUri(location.Internal) ?? (Config with { CdnRoot = snapshot.CdnRoot }).AssetUri(location.Internal);
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token); timeout.CancelAfter(TimeSpan.FromSeconds(Config.DownloadTimeoutSecs));
-            if (updaterSession != null) Interlocked.Increment(ref updaterSession.Downloads);
-            using var response = await SendAsset(uri, snapshot.Assets, false, timeout.Token);
-            Require(response.StatusCode == HttpStatusCode.OK, $"CDN HTTP {(int)response.StatusCode}");
-            Require(response.Content.Headers.ContentLength is null || response.Content.Headers.ContentLength == options.Size, "Content-Length mismatch");
-            await using var source = await response.Content.ReadAsStreamAsync(timeout.Token);
-            await using var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536, true);
-            using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-            using var plainHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-            var buffer = new byte[65536]; long received = 0; int n;
-            var name = location.Internal.Split('/').Last();
-            var encrypted = location.Provider == Catalog.Crypt && !Crypto.Builtin(name);
-            while ((n = received == 0 ? await source.ReadAtLeastAsync(buffer, (int)Math.Min(8, options.Size), false, timeout.Token) : await source.ReadAsync(buffer, timeout.Token)) > 0)
+            for (var attempt = 1; ; attempt++)
             {
-                if (updaterSession != null) Interlocked.Add(ref updaterSession.DownloadBytes, n);
-                Require(received + n <= options.Size, "Download exceeds catalog size");
-                hash.AppendData(buffer, 0, n);
-                if (received == 0 && buffer.AsSpan(0, n).StartsWith("UnityFS\0"u8)) encrypted = false;
-                if (encrypted) Crypto.Decrypt(buffer.AsSpan(0, n), name, received);
-                plainHash.AppendData(buffer, 0, n);
-                await output.WriteAsync(buffer.AsMemory(0, n), timeout.Token); received += n;
+                try
+                {
+                    if (File.Exists(path)) File.Delete(path);
+                    using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token); timeout.CancelAfter(TimeSpan.FromSeconds(Config.DownloadTimeoutSecs));
+                    if (updaterSession != null) Interlocked.Increment(ref updaterSession.Downloads);
+                    using var response = await SendAsset(uri, snapshot.Assets, false, timeout.Token);
+                    if ((int)response.StatusCode is 429 or >= 500) throw new HttpRequestException($"CDN HTTP {(int)response.StatusCode}", null, response.StatusCode);
+                    Require(response.StatusCode == HttpStatusCode.OK, $"CDN HTTP {(int)response.StatusCode}");
+                    Require(response.Content.Headers.ContentLength is null || response.Content.Headers.ContentLength == options.Size, "Content-Length mismatch");
+                    await using var source = await response.Content.ReadAsStreamAsync(timeout.Token);
+                    await using var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536, true);
+                    using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                    using var plainHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                    var buffer = new byte[65536]; long received = 0; int n;
+                    var name = location.Internal.Split('/').Last();
+                    var encrypted = location.Provider == Catalog.Crypt && !Crypto.Builtin(name);
+                    while ((n = received == 0 ? await source.ReadAtLeastAsync(buffer, (int)Math.Min(8, options.Size), false, timeout.Token) : await source.ReadAsync(buffer, timeout.Token)) > 0)
+                    {
+                        if (updaterSession != null) Interlocked.Add(ref updaterSession.DownloadBytes, n);
+                        Require(received + n <= options.Size, "Download exceeds catalog size");
+                        hash.AppendData(buffer, 0, n);
+                        if (received == 0 && buffer.AsSpan(0, n).StartsWith("UnityFS\0"u8)) encrypted = false;
+                        if (encrypted) Crypto.Decrypt(buffer.AsSpan(0, n), name, received);
+                        plainHash.AppendData(buffer, 0, n);
+                        await output.WriteAsync(buffer.AsMemory(0, n), timeout.Token); received += n;
+                    }
+                    if (received != options.Size) throw new IOException($"Truncated download ({received}/{options.Size})");
+                    await output.FlushAsync(timeout.Token);
+                    var rawDigest = Convert.ToHexStringLower(hash.GetHashAndReset()); var plainDigest = Convert.ToHexStringLower(plainHash.GetHashAndReset());
+                    Store.Observe(snapshot.Id, location, rawDigest, plainDigest);
+                    return new(new(location, path), rawDigest, plainDigest, directory);
+                }
+                catch (Exception error) when (attempt < 3 && !token.IsCancellationRequested &&
+                    (error is TaskCanceledException or HttpRequestException or IOException))
+                {
+                    if (File.Exists(path)) File.Delete(path);
+                    await Task.Delay(TimeSpan.FromSeconds(attempt == 1 ? 2 : 5), token);
+                }
             }
-            Require(received == options.Size, "Truncated download");
-            await output.FlushAsync(timeout.Token);
-            var rawDigest = Convert.ToHexStringLower(hash.GetHashAndReset()); var plainDigest = Convert.ToHexStringLower(plainHash.GetHashAndReset());
-            Store.Observe(snapshot.Id, location, rawDigest, plainDigest);
-            return new(new(location, path), rawDigest, plainDigest, directory);
         }
         catch { if (directory != null) RemoveTree(directory); throw; }
         finally { downloads.Release(); }
