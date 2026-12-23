@@ -8,9 +8,6 @@ on:
         required: false
         default: false
         type: boolean
-  schedule:
-    # Daily check at 04:15 UTC; skips upload when APK versions have not changed.
-    - cron: "15 4 * * *"
 
 permissions:
   contents: write
