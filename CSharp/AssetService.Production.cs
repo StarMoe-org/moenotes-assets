@@ -44,7 +44,16 @@ public sealed partial class AssetService
         var folder = Path.GetFullPath(Path.Combine(path, folderName.Replace('/', Path.DirectorySeparatorChar)));
         Require(folder.StartsWith(path.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase),
             "Player master path escapes clone");
-        var manifest = JsonNode.Parse(await File.ReadAllBytesAsync(Path.Combine(folder, "MasterManifest.json"), token))?.AsObject()
+        var manifestBytes = await File.ReadAllBytesAsync(Path.Combine(folder, "MasterManifest.json"), token);
+        if (entry["manifest_sha256"] is JsonValue manifestHashNode && manifestHashNode.TryGetValue<string>(out var expectedManifestHash))
+        {
+            Require(expectedManifestHash.Length == 64 && expectedManifestHash.All(char.IsAsciiHexDigit),
+                $"Invalid local player master manifest digest {slug}");
+            var actualManifestHash = Convert.ToHexStringLower(SHA256.HashData(manifestBytes));
+            Require(actualManifestHash == expectedManifestHash.ToLowerInvariant(),
+                $"Local player master manifest hash mismatch {slug}");
+        }
+        var manifest = JsonNode.Parse(manifestBytes)?.AsObject()
             ?? throw new InvalidDataException($"Invalid local player master manifest {slug}");
         var hashRows = manifest["files"]?.AsArray()
             ?? throw new InvalidDataException($"Invalid local player master file index {slug}");
@@ -64,14 +73,20 @@ public sealed partial class AssetService
         foreach (var name in requiredTables)
         {
             var relative = name + ".json";
-            Require(hashes.TryGetValue(relative, out var expected) && expected.Length == 64,
+            var binRelative = name + ".bin";
+            var hasJsonHash = hashes.TryGetValue(relative, out var expected) && expected.Length == 64;
+            var hasBinHash = hashes.TryGetValue(binRelative, out var binExpected) && binExpected.Length == 64;
+            Require(hasJsonHash || hasBinHash,
                 $"Master manifest does not index {slug}/{relative}");
             var file = new FileInfo(Path.Combine(folder, relative));
             Require(file.Exists && !file.Attributes.HasFlag(FileAttributes.ReparsePoint) && file.Length is > 0 and <= (256 << 20),
                 $"Missing or invalid player master: {slug}/{relative}");
-            await using var stream = file.OpenRead();
-            var actual = Convert.ToHexStringLower(await SHA256.HashDataAsync(stream, token));
-            Require(actual == expected, $"Player master hash mismatch: {slug}/{relative}");
+            if (hasJsonHash)
+            {
+                await using var stream = file.OpenRead();
+                var actual = Convert.ToHexStringLower(await SHA256.HashDataAsync(stream, token));
+                Require(actual == expected, $"Player master hash mismatch: {slug}/{relative}");
+            }
             var rows = MasterRows(name, JsonNode.Parse(await File.ReadAllBytesAsync(file.FullName, token)));
             Require(rows.Count > 0, $"Empty player master: {slug}/{relative}");
             tables.Add(name, rows);

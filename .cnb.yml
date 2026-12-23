@@ -123,9 +123,25 @@ main:
                 export MOENOTES_PLAYER_COMMIT="$("$PYTHON" -B -c 'import json,sys; print(json.load(open(sys.argv[1]))["player_commit"])' "$CACHE/producers.json")"
                 export MOENOTES_UPDATER_DEBUG=1
                 export MOENOTES_ASSET_WORKERS=16
+                KEY="$CACHE/deploy_ed25519"
+                KNOWN_HOSTS="$CACHE/known_hosts"
+                printf '%s' "$MOENOTES_ASSET_DEPLOY_KEY_B64" | base64 -d > "$KEY"
+                printf '%s\n' "$MOENOTES_ASSET_DEPLOY_KNOWN_HOSTS" > "$KNOWN_HOSTS"
+                chmod 0600 "$KEY" "$KNOWN_HOSTS"
+                "$PYTHON" -B -m deploy.store_cache pull --store "$STORE" \
+                  --host "$MOENOTES_ASSET_DEPLOY_HOST" --user moenotes-assets-deploy \
+                  --identity "$KEY" --known-hosts "$KNOWN_HOSTS"
+                rm -f "$KEY" "$KNOWN_HOSTS"
                 "$PYTHON" -B -m updater --scope all --language zh-cn --replay --verify \
                   --skip-stories --skip-player --config config.runner.toml \
                   --store "$STORE" --master-root "$MASTER"
+                printf '%s' "$MOENOTES_ASSET_DEPLOY_KEY_B64" | base64 -d > "$KEY"
+                printf '%s\n' "$MOENOTES_ASSET_DEPLOY_KNOWN_HOSTS" > "$KNOWN_HOSTS"
+                chmod 0600 "$KEY" "$KNOWN_HOSTS"
+                "$PYTHON" -B -m deploy.store_cache push --store "$STORE" \
+                  --host "$MOENOTES_ASSET_DEPLOY_HOST" --user moenotes-assets-deploy \
+                  --identity "$KEY" --known-hosts "$KNOWN_HOSTS"
+                rm -f "$KEY" "$KNOWN_HOSTS"
         - name: Build TW traditional data
           jobs:
             - name: updater
@@ -137,6 +153,15 @@ main:
                 "$MOENOTES_UPDATER_PYTHON" -B -m updater --scope all --language zh-tw --replay --verify \
                   --skip-stories --skip-player --config config.runner.toml \
                   --store "$CACHE/store" --master-root "$CACHE/masterdata-$CNB_BUILD_ID"
+                KEY="$CACHE/deploy_ed25519"
+                KNOWN_HOSTS="$CACHE/known_hosts"
+                printf '%s' "$MOENOTES_ASSET_DEPLOY_KEY_B64" | base64 -d > "$KEY"
+                printf '%s\n' "$MOENOTES_ASSET_DEPLOY_KNOWN_HOSTS" > "$KNOWN_HOSTS"
+                chmod 0600 "$KEY" "$KNOWN_HOSTS"
+                "$MOENOTES_UPDATER_PYTHON" -B -m deploy.store_cache push --store "$CACHE/store" \
+                  --host "$MOENOTES_ASSET_DEPLOY_HOST" --user moenotes-assets-deploy \
+                  --identity "$KEY" --known-hosts "$KNOWN_HOSTS"
+                rm -f "$KEY" "$KNOWN_HOSTS"
         - name: Build EN data
           jobs:
             - name: updater
@@ -148,6 +173,15 @@ main:
                 "$MOENOTES_UPDATER_PYTHON" -B -m updater --scope all --language en-us --replay --verify \
                   --skip-stories --skip-player --config config.runner.toml \
                   --store "$CACHE/store" --master-root "$CACHE/masterdata-$CNB_BUILD_ID"
+                KEY="$CACHE/deploy_ed25519"
+                KNOWN_HOSTS="$CACHE/known_hosts"
+                printf '%s' "$MOENOTES_ASSET_DEPLOY_KEY_B64" | base64 -d > "$KEY"
+                printf '%s\n' "$MOENOTES_ASSET_DEPLOY_KNOWN_HOSTS" > "$KNOWN_HOSTS"
+                chmod 0600 "$KEY" "$KNOWN_HOSTS"
+                "$MOENOTES_UPDATER_PYTHON" -B -m deploy.store_cache push --store "$CACHE/store" \
+                  --host "$MOENOTES_ASSET_DEPLOY_HOST" --user moenotes-assets-deploy \
+                  --identity "$KEY" --known-hosts "$KNOWN_HOSTS"
+                rm -f "$KEY" "$KNOWN_HOSTS"
         - name: Build KR data
           jobs:
             - name: updater
@@ -159,6 +193,15 @@ main:
                 "$MOENOTES_UPDATER_PYTHON" -B -m updater --scope all --language ko-kr --replay --verify \
                   --skip-stories --skip-player --config config.runner.toml \
                   --store "$CACHE/store" --master-root "$CACHE/masterdata-$CNB_BUILD_ID"
+                KEY="$CACHE/deploy_ed25519"
+                KNOWN_HOSTS="$CACHE/known_hosts"
+                printf '%s' "$MOENOTES_ASSET_DEPLOY_KEY_B64" | base64 -d > "$KEY"
+                printf '%s\n' "$MOENOTES_ASSET_DEPLOY_KNOWN_HOSTS" > "$KNOWN_HOSTS"
+                chmod 0600 "$KEY" "$KNOWN_HOSTS"
+                "$MOENOTES_UPDATER_PYTHON" -B -m deploy.store_cache push --store "$CACHE/store" \
+                  --host "$MOENOTES_ASSET_DEPLOY_HOST" --user moenotes-assets-deploy \
+                  --identity "$KEY" --known-hosts "$KNOWN_HOSTS"
+                rm -f "$KEY" "$KNOWN_HOSTS"
         - name: Build JP data
           jobs:
             - name: updater
@@ -170,6 +213,15 @@ main:
                 "$MOENOTES_UPDATER_PYTHON" -B -m updater --scope all --language ja-jp --replay --verify \
                   --skip-stories --skip-player --config config.runner.toml \
                   --store "$CACHE/store" --master-root "$CACHE/masterdata-$CNB_BUILD_ID"
+                KEY="$CACHE/deploy_ed25519"
+                KNOWN_HOSTS="$CACHE/known_hosts"
+                printf '%s' "$MOENOTES_ASSET_DEPLOY_KEY_B64" | base64 -d > "$KEY"
+                printf '%s\n' "$MOENOTES_ASSET_DEPLOY_KNOWN_HOSTS" > "$KNOWN_HOSTS"
+                chmod 0600 "$KEY" "$KNOWN_HOSTS"
+                "$MOENOTES_UPDATER_PYTHON" -B -m deploy.store_cache push --store "$CACHE/store" \
+                  --host "$MOENOTES_ASSET_DEPLOY_HOST" --user moenotes-assets-deploy \
+                  --identity "$KEY" --known-hosts "$KNOWN_HOSTS"
+                rm -f "$KEY" "$KNOWN_HOSTS"
         - name: Build combined player from verified languages
           jobs:
             - name: player

@@ -156,6 +156,41 @@ public sealed partial class ProductionPlayerTests
         await Assert.ThrowsAsync<InvalidDataException>(() => ProductionMaster(dir.Path, "jp", CancellationToken.None));
     }
 
+    [Fact]
+    public async Task LocalMasterAcceptsUpstreamBinIndexedManifestWithVerifiedManifestHash()
+    {
+        using var dir = new TempDirectory();
+        var path = Directory.CreateDirectory(Path.Combine(dir.Path, "hk-tw-mo")).FullName;
+        var names = new JsonArray();
+        foreach (var (name, rows) in Master())
+        {
+            var bytes = JsonSerializer.SerializeToUtf8Bytes(name == "MasterText" ? rows : (JsonNode)new JsonObject { ["_allData"] = rows });
+            File.WriteAllBytes(Path.Combine(path, name + ".json"), bytes);
+            // Real moenotes-masterdata manifests record the upstream .bin SHA-256 alongside decoded .json files.
+            names.Add(new JsonObject { ["name"] = name + ".bin", ["hash"] = new string('a', 64), ["size"] = 128 });
+        }
+        var manifestBytes = JsonSerializer.SerializeToUtf8Bytes(new JsonObject { ["version"] = "master-tw", ["files"] = names });
+        File.WriteAllBytes(Path.Combine(path, "MasterManifest.json"), manifestBytes);
+        var manifestSha = Convert.ToHexStringLower(SHA256.HashData(manifestBytes));
+        File.WriteAllText(Path.Combine(dir.Path, "current_version.json"), new JsonObject
+        {
+            ["schema_version"] = 1,
+            ["regions"] = new JsonObject
+            {
+                ["hk-tw-mo"] = new JsonObject
+                {
+                    ["version"] = "master-tw",
+                    ["resource_version"] = "1.3.0.200",
+                    ["data_path"] = "hk-tw-mo",
+                    ["manifest_sha256"] = manifestSha
+                }
+            }
+        }.ToJsonString());
+        var tables = await ProductionMaster(dir.Path, "tw", CancellationToken.None, skipStories: true);
+        Assert.Equal(8, tables.Count);
+        Assert.Equal(3, ChartMaster.Charts(tables).Count);
+    }
+
     private static PlayerApk WriteApkData(string path, char digest)
     {
         Directory.CreateDirectory(Path.Combine(path, "shaders"));
