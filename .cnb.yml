@@ -96,16 +96,25 @@ main:
                 "$PYTHON" -B -m deploy.prepare_masterdata --root "$MASTER"
                 export MOENOTES_PLAYER_MASTER_ROOT="$MASTER"
                 export MOENOTES_PLAYER_APK_DATA="$PLAYER_SITE/apk-data"
-                "$PYTHON" -B -m deploy.prepare_apk_data --mihomo \
-                  --package com.bilibili.sirius --locale zh_TW \
-                  --assembly CSharp/bin/Release/net10.0/MoenotesAssets.dll \
-                  --output "$MOENOTES_PLAYER_APK_DATA" \
-                  --cache "$CACHE/playfetch-intl"
-                "$PYTHON" -B -m deploy.prepare_apk_data --mihomo \
-                  --package com.bushiroad.sirius --locale ja_JP \
-                  --assembly CSharp/bin/Release/net10.0/MoenotesAssets.dll \
-                  --output "$MOENOTES_PLAYER_APK_DATA/jp" \
-                  --cache "$CACHE/playfetch-jp"
+                if "$PYTHON" -B -m deploy.fetch_apk_data fetch \
+                  --repo StarMoe-org/moenotes-assets \
+                  --tag "${MOENOTES_APK_DATA_TAG:-apk-data-latest}" \
+                  --output "$MOENOTES_PLAYER_APK_DATA"; then
+                  echo "[apk-data] Using verified prebuilt apk-data bundle from GitHub Releases"
+                else
+                  echo "[apk-data] Prebuilt bundle unavailable; falling back to live Playfetch via Mihomo url-test"
+                  rm -rf "$MOENOTES_PLAYER_APK_DATA"
+                  "$PYTHON" -B -m deploy.prepare_apk_data --mihomo \
+                    --package com.bilibili.sirius --locale zh_TW \
+                    --assembly CSharp/bin/Release/net10.0/MoenotesAssets.dll \
+                    --output "$MOENOTES_PLAYER_APK_DATA" \
+                    --cache "$CACHE/playfetch-intl"
+                  "$PYTHON" -B -m deploy.prepare_apk_data --mihomo \
+                    --package com.bushiroad.sirius --locale ja_JP \
+                    --assembly CSharp/bin/Release/net10.0/MoenotesAssets.dll \
+                    --output "$MOENOTES_PLAYER_APK_DATA/jp" \
+                    --cache "$CACHE/playfetch-jp"
+                fi
                 "$PYTHON" -B -m deploy.prepare_producers --player-only \
                   --root "$PRODUCERS" \
                   --player-repository "$MOENOTES_PLAYER_REPOSITORY" \

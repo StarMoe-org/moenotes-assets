@@ -47,12 +47,33 @@ def subscription(url):
 
 def configuration(port):
     # Only the node provider is data from the subscription. Do not run its listeners, DNS or rules.
-    provider = {'type': 'file', 'path': './nodes.yaml', 'exclude-type': 'direct|reject|pass|dns',
-                'exclude-filter': '剩余|到期|重置|流量|官网|订阅', 'override': {'skip-cert-verify': False}}
+    provider = {
+        'type': 'file',
+        'path': './nodes.yaml',
+        'exclude-type': 'direct|reject|pass|dns',
+        'exclude-filter': '剩余|到期|重置|流量|官网|订阅|套餐|群组|通知|公告|地址',
+        'override': {'skip-cert-verify': False},
+        'health-check': {
+            'enable': True,
+            'url': 'https://www.gstatic.com/generate_204',
+            'interval': 300,
+            'timeout': 5000,
+        },
+    }
+    egress = {
+        'name': 'egress',
+        'type': 'url-test',
+        'use': ['sub'],
+        'url': 'https://www.gstatic.com/generate_204',
+        'interval': 300,
+        'timeout': 5000,
+        'tolerance': 50,
+        'lazy': False,
+    }
     return {'port': port, 'allow-lan': False, 'bind-address': '127.0.0.1', 'mode': 'rule',
             'log-level': 'silent', 'ipv6': False, 'geo-auto-update': False,
             'proxy-providers': {'sub': provider},
-            'proxy-groups': [{'name': 'egress', 'type': 'select', 'use': ['sub']}],
+            'proxy-groups': [egress],
             'rules': [f'DOMAIN-SUFFIX,{domain},egress' for domain in PLAY_DOMAINS] + ['MATCH,REJECT']}
 
 
@@ -89,18 +110,26 @@ def wait_for_play(process, port, stderr_path=None):
         except OSError:
             time.sleep(0.1)
     # HTTPSConnection verifies the Google certificate after CONNECT. The root normally returns 404.
-    conn = http.client.HTTPSConnection('127.0.0.1', port, timeout=15)
-    try:
-        conn.set_tunnel(PLAY_HOST, 443)
-        conn.request('HEAD', '/')
-        status = conn.getresponse().status
-        if status not in (200, 204, 404, 405):
-            raise NetworkError(f'Unexpected Google Play HTTPS status: {status}')
-        print(f'[apk-data] stage=play.tls status=verified http={status}', flush=True)
-    except (OSError, http.client.HTTPException) as error:
-        raise NetworkError(f'Google Play HTTPS connection via Mihomo failed ({type(error).__name__}: {error})') from None
-    finally:
-        conn.close()
+    # Retry briefly while url-test finishes probing and electing the fastest healthy egress node.
+    last_error = None
+    probe_deadline = time.monotonic() + 25
+    while True:
+        conn = http.client.HTTPSConnection('127.0.0.1', port, timeout=15)
+        try:
+            conn.set_tunnel(PLAY_HOST, 443)
+            conn.request('HEAD', '/')
+            status = conn.getresponse().status
+            if status not in (200, 204, 404, 405):
+                raise NetworkError(f'Unexpected Google Play HTTPS status: {status}')
+            print(f'[apk-data] stage=play.tls status=verified http={status}', flush=True)
+            return
+        except (OSError, http.client.HTTPException) as error:
+            last_error = error
+            if process.poll() is not None or time.monotonic() >= probe_deadline:
+                raise NetworkError(f'Google Play HTTPS connection via Mihomo failed ({type(error).__name__}: {error})') from None
+            time.sleep(1.0)
+        finally:
+            conn.close()
 
 
 @contextmanager
