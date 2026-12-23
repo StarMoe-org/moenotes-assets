@@ -3,7 +3,7 @@ main:
     - name: Build and publish static assets
       runner:
         tags: cnb:arch:amd64
-        cpus: 16
+        cpus: 8
       docker:
         build:
           dockerfile: deploy/CNB.Dockerfile
