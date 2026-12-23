@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from deploy import client, remote
-from deploy.protocol import (CURRENT_NAME, MANIFEST_NAME, ManifestError, build_manifest, digest, encode,
+from deploy.protocol import (CURRENT_NAME, MANIFEST_NAME, ManifestError, _safe_path, build_manifest, digest, encode,
                              read_current, validate_release, write_manifest)
 
 
@@ -70,10 +70,18 @@ class ManifestTests(unittest.TestCase):
         with self.assertRaises(ManifestError):
             build_manifest(self.root)
         (self.root / "link").unlink()
-        for path in ("../escape", "a//b", "a\\b", "/root/file", "CON.txt"):
+        for path in ("../escape", "a//b", "a\\b", "/root/file", "CON.txt", "a/%2e%2e/b", "a/leading "):
             with self.subTest(path=path), self.assertRaises(ManifestError):
-                from deploy.protocol import _safe_path
                 _safe_path(path)
+
+    def test_release_paths_accept_real_unicode_and_catalog_punctuation(self):
+        for path in (
+            "zh-Hans/GachaAnimation/flare_08/flare_08 (1)_0.png",
+            "zh-Hans/Image/Option/軽量モード背景_0.webp",
+            "zh-Hans/Stamp/illust/uika&mutsumi_001.png",
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(_safe_path(path), path)
 
 
 class RemotePublicationTests(unittest.TestCase):

@@ -15,13 +15,16 @@ public sealed class StoryAudioSiteTests
         foreach (var (id, name) in sheets)
             cueRows[id.ToString(System.Globalization.CultureInfo.InvariantCulture)] = new PyObject
             {
-                ["_id"] = id, ["_cueSheetName"] = name
+                ["_id"] = id,
+                ["_cueSheetName"] = name
             };
         var soundRows = new PyObject();
         foreach (var (id, sheetId, cue) in sounds)
             soundRows[id.ToString(System.Globalization.CultureInfo.InvariantCulture)] = new PyObject
             {
-                ["_id"] = id, ["_soundCueSheetID"] = sheetId, ["_cueName"] = cue
+                ["_id"] = id,
+                ["_soundCueSheetID"] = sheetId,
+                ["_cueName"] = cue
             };
         var resources = sheets.Select(sheet => new AdvStory.Resource("audio", "Cri/Sound/" + sheet.Name, true)).ToArray();
         return new(1, "episode", [], new PyObject(), soundRows, cueRows, new PyObject(), resources, new PyObject(), null);
@@ -35,9 +38,9 @@ public sealed class StoryAudioSiteTests
 
     private static PlayerStoryArtifact Artifact(string[] cues, byte marker = 1, JsonObject? probe = null, string? name = null)
     {
-        var bytes = new byte[] { 0x4d, 0x34, 0x41, marker };
+        var bytes = new byte[] { 0, 0, 0, 16, 0x66, 0x74, 0x79, 0x70, 0x4d, 0x34, 0x41, 0x20, 0, 0, 0, marker };
         var cueNames = new JsonArray();
-        foreach (var cue in cues) cueNames.Add(cue);
+        foreach (var cue in cues) cueNames.Add(new JsonObject { ["id"] = cueNames.Count, ["name"] = cue });
         var metadata = new JsonObject { ["cues"] = cueNames, ["probe"] = probe ?? Probe() };
         using var document = JsonDocument.Parse(metadata.ToJsonString());
         var artifact = new Artifact(name ?? "worker-" + marker.ToString(System.Globalization.CultureInfo.InvariantCulture) + ".m4a",
@@ -50,8 +53,12 @@ public sealed class StoryAudioSiteTests
     {
         ["streams"] = new JsonArray(new JsonObject
         {
-            ["codec_type"] = "audio", ["codec_name"] = "aac", ["sample_rate"] = "48000", ["channels"] = 2,
-            ["time_base"] = "1/48000", ["duration_ts"] = valid ? 24000 : null
+            ["codec_type"] = "audio",
+            ["codec_name"] = "aac",
+            ["sample_rate"] = "48000",
+            ["channels"] = 2,
+            ["time_base"] = "1/48000",
+            ["duration_ts"] = valid ? 24000 : null
         })
     };
 
@@ -69,13 +76,35 @@ public sealed class StoryAudioSiteTests
             result.Files.Keys.Order(StringComparer.Ordinal).ToArray());
         var mediaDescriptor = UnityTree.Obj(result.Files["audio/voice_sheet/voice_main.m4a"]);
         Assert.StartsWith("assets/", (string)mediaDescriptor["asset"]!);
-        Assert.Equal(4L, mediaDescriptor["size"]);
+        Assert.Equal(16L, mediaDescriptor["size"]);
         var cueDescriptor = UnityTree.Obj(result.Files["audio/voice_sheet/cues.json"]);
         var cues = JsonNode.Parse(new AdvStory.SiteWriter(temp.Path).Read(cueDescriptor))!;
-        Assert.Equal("audio/voice_sheet/voice_main.m4a", (string?)cues["voice_main"]!["file"]);
+        Assert.Equal("voice_main.m4a", (string?)cues["voice_main"]!["file"]);
+        Assert.True(result.Files.ContainsKey($"{result.Audio["voice_sheet"]}/{cues["voice_main"]!["file"]}"));
         Assert.Equal(48000, (int?)cues["voice_main"]!["sampleRate"]);
         Assert.Equal(2, (int?)cues["voice_main"]!["channels"]);
         Assert.Equal(24000, (long?)cues["voice_main"]!["samples"]);
+    }
+
+    [Fact]
+    public async Task ProjectsOrdinaryAacUsingWorkerSerializedMetadataAndExactProbeTiming()
+    {
+        using var temp = new TempDirectory();
+        var config = new Config();
+        var path = Path.Combine(temp.Path, "00000.m4a");
+        await Processes.Run(config.Ffmpeg, ["-nostdin", "-v", "error", "-f", "lavfi", "-i",
+            "sine=frequency=440:sample_rate=48000:duration=0.5", "-c:a", "aac", "-movflags", "+faststart", path], CancellationToken.None);
+        var probe = JsonNode.Parse(await Processes.Run(config.Ffprobe,
+            ["-v", "error", "-count_frames", "-show_streams", "-show_format", "-of", "json", path], CancellationToken.None));
+        var bytes = await File.ReadAllBytesAsync(path);
+        var artifact = Json.Read<Artifact>(Json.Write(new Artifact("00000.m4a", "voice_main", "audio/mp4", bytes.LongLength,
+            Convert.ToHexStringLower(SHA256.HashData(bytes)), new { cues = new[] { new { Id = 0L, Name = "voice_main" } }, probe })));
+        var writer = new AdvStory.SiteWriter(temp.Path);
+        var result = BuildStoryAudioProjection(OneCue(), [Export("voice_sheet", new PlayerStoryArtifact(artifact, bytes))], writer);
+        var cue = JsonNode.Parse(writer.Read(UnityTree.Obj(result.Files["audio/voice_sheet/cues.json"])))!["voice_main"]!;
+        Assert.Equal(24000, (int?)cue["samples"]);
+        Assert.Equal(48000, (int?)cue["sampleRate"]);
+        Assert.Equal(bytes, writer.Read(UnityTree.Obj(result.Files[$"audio/voice_sheet/{cue["file"]}"])));
     }
 
     [Fact]
@@ -120,6 +149,31 @@ public sealed class StoryAudioSiteTests
         Assert.Throws<InvalidDataException>(() => BuildStoryAudioProjection(OneCue(),
             [Export("voice_sheet", Artifact(["voice_main"], name: "../escape.m4a"))],
             new AdvStory.SiteWriter(temp.Path)));
+    }
+
+    [Fact]
+    public void RejectsForgedHeaderEvenWhenDigestMatchesAndRequiresCueName()
+    {
+        using var temp = new TempDirectory();
+        var writer = new AdvStory.SiteWriter(temp.Path);
+        var item = Artifact(["voice_main"]);
+        var bytes = item.Bytes.ToArray();
+        bytes[4] = 0;
+        var corrupt = item with { Artifact = item.Artifact with { Sha256 = Convert.ToHexStringLower(SHA256.HashData(bytes)) }, Bytes = bytes };
+        var unnamed = item with { Artifact = item.Artifact with { Metadata = new { cues = new[] { new { id = 1 } }, probe = Probe() } } };
+        foreach (var invalid in new[] { corrupt, unnamed })
+            Assert.Throws<InvalidDataException>(() => BuildStoryAudioProjection(OneCue(), [Export("voice_sheet", invalid)], writer));
+    }
+
+    [Fact]
+    public void AcceptsWorkerCueAliasesSharingOneWaveform()
+    {
+        using var temp = new TempDirectory();
+        var episode = Episode([(21, "voice_sheet")], [(11, 21, "a"), (12, 21, "b")]);
+        var projection = BuildStoryAudioProjection(episode, [Export("voice_sheet", Artifact(["a", "b"]))], new AdvStory.SiteWriter(temp.Path));
+        Assert.Equal(3, projection.Files.Count);
+        Assert.Equal(UnityTree.Obj(projection.Files["audio/voice_sheet/a.m4a"])["asset"],
+            UnityTree.Obj(projection.Files["audio/voice_sheet/b.m4a"])["asset"]);
     }
 
     [Fact]

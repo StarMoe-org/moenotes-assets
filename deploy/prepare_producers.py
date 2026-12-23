@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -52,12 +53,26 @@ def checkout(repository: str, ref: str, destination: Path, label: str) -> tuple[
     return destination, commit
 
 
+def npm_command(*arguments: str) -> list[str]:
+    executable = shutil.which("npm")
+    if executable is None:
+        raise ProducerError("npm is not installed")
+    path = Path(executable)
+    if os.name == "nt" and path.suffix.lower() in {".cmd", ".bat"}:
+        node = shutil.which("node")
+        cli = path.parent / "node_modules" / "npm" / "bin" / "npm-cli.js"
+        if node is None or not cli.is_file():
+            raise ProducerError("Node.js npm CLI is unavailable")
+        return [node, str(cli), *arguments]
+    return [executable, *arguments]
+
+
 def build_player(player: Path) -> None:
     required = player / "package.json"
     if not required.is_file():
         raise ProducerError("ournotes-player checkout has no package.json")
-    run(["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"], cwd=player, timeout=1800)
-    run(["npm", "run", "build"], cwd=player, timeout=1800)
+    run(npm_command("ci", "--ignore-scripts", "--no-audit", "--no-fund"), cwd=player, timeout=1800)
+    run(npm_command("run", "build"), cwd=player, timeout=1800)
     for name in ("ournotes-player.element.min.js", "ournotes-player.story.element.min.js",
                  "ournotes-player.live2d.element.min.js"):
         if not (player / "dist" / name).is_file():

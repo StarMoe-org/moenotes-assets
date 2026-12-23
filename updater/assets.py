@@ -1,11 +1,13 @@
 import re
+import time
 from collections import Counter, defaultdict
+from itertools import batched
 from pathlib import PurePosixPath
 
 from .diagnostics import emit
 from .pipeline import SOURCES, Pipeline, check_file, check_inputs
 from .publication import IntegrityError, Snapshot, checked_hash
-from .source import SourceError
+from .source import CATALOG_BATCH_SIZE, SourceError
 
 
 FORMATS = {
@@ -45,6 +47,15 @@ def check_output(converter, name, ref):
 _SUMMARY = {"catalog_keys", "assets", "converters", "delegated", "skipped"}
 _AUDIT = {"delegated_keys", "skipped_keys", "types"}
 _SKIP_REASONS = {"ambiguous_key", "unsafe_key", "local_dependency", "unsupported_type", "unsupported_input"}
+_STORY_DEFERRED = "story_deferred"
+
+
+def _story_key(key):
+    return (key.startswith(("Adv/", "UI/Prefab/Parts/Adv/Talk/", "EmbUI/Prefab/Parts/Adv/Talk/", "EmbCommon/Adv/"))
+            or key.lower().startswith(("cri/sound/adv_", "cri/video/adv/", "cri_assets_cri/sound/adv_",
+                                       "cri_assets_cri/video/adv/")))
+
+
 _SPECIALISTS = {
     "jackets": ("Image/Jacket/", {"UnityEngine.Texture2D", "UnityEngine.Sprite"}),
     "scores": ("Live/MusicScore/", {"UnityEngine.TextAsset"}),
@@ -77,7 +88,7 @@ def check_inventory(inventory, asset_count, *, expected=None, require_audit=Fals
         raise IntegrityError("Invalid or missing catalog inventory fields")
     delegated, skipped, converters = (inventory[name] for name in ("delegated", "skipped", "converters"))
     counts = [inventory["catalog_keys"], inventory["assets"], *delegated.values(), *skipped.values(), *converters.values()]
-    reasons = _SKIP_REASONS if audited else _SKIP_REASONS | {"unsupported_dependency"}
+    reasons = _SKIP_REASONS | ({_STORY_DEFERRED} if audited else {"unsupported_dependency"})
     if (any(type(value) is not int or value < 0 for value in counts)
             or not inventory["catalog_keys"] or delegated.keys() != _SPECIALISTS.keys()
             or converters.keys() - FORMATS.keys() or skipped.keys() - reasons
@@ -107,6 +118,8 @@ def check_inventory(inventory, asset_count, *, expected=None, require_audit=Fals
                     raise IntegrityError("Invalid catalog specialist assignment")
                 if category == "unsafe_key" and not re.fullmatch("redacted-[0-9a-f]{64}", key):
                     raise IntegrityError("Unredacted unsafe catalog key")
+                if category == _STORY_DEFERRED and not _story_key(key):
+                    raise IntegrityError("Unexpected key in deferred story inventory")
     if expected is not None and remaining != expected.keys():
         raise IntegrityError("Catalog inventory does not match asset keys")
     for key in remaining:
@@ -190,7 +203,7 @@ class AssetUpdater(Pipeline):
         self.metrics.update(asset_hits=0, assets=0)
         self.assets = {asset["identity"]: asset for scope in self.pub.languages.values() for asset in scope["entries"].values()}
 
-    def extract(self, source, item, converter, *, audit=False):
+    def cached_asset(self, item, converter):
         if item.get("error"):
             raise IntegrityError("Unsupported asset in selection")
         identity = checked_hash(item["identity"])
@@ -199,8 +212,13 @@ class AssetUpdater(Pipeline):
             if (asset["key"], asset["converter"], asset["profile"]) != (item["key"], converter, item["profile"]):
                 raise IntegrityError("Asset checkpoint does not match the request")
             check_inputs(item, asset)
-            return asset
-        result = source.extract(item["key"])
+        return asset
+
+    def extract(self, source, item, converter):
+        return self.cached_asset(item, converter) or self.save_asset(item, converter, source.extract(item["key"]))
+
+    def save_asset(self, item, converter, result, *, audit=False):
+        identity = checked_hash(item["identity"])
         inputs = check_inputs(item, result)
         files = {}
         for output in result["files"]:
@@ -279,10 +297,11 @@ class AssetUpdater(Pipeline):
 class CatalogAssetUpdater(AssetUpdater):
     """Publish every generally exportable key from each selected catalog."""
 
-    def __init__(self, store, *, verify=False):
+    def __init__(self, store, *, verify=False, skip_stories=False):
         super().__init__(store, [], verify=verify)
+        self.skip_stories = skip_stories
         self.metrics.update(catalog_keys=0, catalog_assets=0, catalog_delegated_jackets=0,
-                           catalog_delegated_scores=0, catalog_skipped=0)
+                           catalog_delegated_scores=0, catalog_skipped=0, catalog_batches=0)
 
     def record_inventory(self, inventory):
         self.metrics["catalog_keys"] += inventory["catalog_keys"]
@@ -294,7 +313,7 @@ class CatalogAssetUpdater(AssetUpdater):
             self.metrics[f"catalog_skip_{reason}"] += count
 
     @staticmethod
-    def check_plan(plan):
+    def check_plan(plan, *, skip_stories=False):
         if not isinstance(plan.get("groups"), list):
             raise IntegrityError("Missing catalog asset groups")
         expected, converters = {}, set()
@@ -310,8 +329,74 @@ class CatalogAssetUpdater(AssetUpdater):
                 expected[key] = converter
         inventory = plan.get("inventory")
         check_inventory(inventory, len(expected), expected=expected, require_audit=True)
+        CatalogAssetUpdater.check_story_policy(inventory, expected, skip_stories)
         if type(plan.get("catalog_keys")) is not int or plan["catalog_keys"] != inventory["catalog_keys"]:
             raise IntegrityError("Catalog key count mismatch")
+
+    @staticmethod
+    def check_story_policy(inventory, entries, skip_stories):
+        if skip_stories and any(_story_key(key) for key in entries):
+            raise IntegrityError("Story key in non-story catalog plan")
+        if not skip_stories and inventory["skipped"].get(_STORY_DEFERRED):
+            raise IntegrityError("Unexpected story deferral in full catalog plan")
+
+    def extract_group(self, source, converter, items, entries, unsupported, context):
+        total = len(items)
+        completed = 0
+        next_progress = 100
+
+        def pending():
+            nonlocal completed
+            for item in items:
+                key = item["key"]
+                try:
+                    cached = self.cached_asset(item, converter)
+                except IntegrityError:
+                    emit("item.failed", **context, key=key, error_type="IntegrityError")
+                    raise
+                if cached is None:
+                    yield item
+                else:
+                    entries[key] = cached
+                    completed += 1
+
+        for number, batch in enumerate(batched(pending(), CATALOG_BATCH_SIZE), 1):
+            started = time.monotonic()
+            self.metrics["catalog_batches"] += 1
+            failure = None
+            keys = [item["key"] for item in batch]
+            if number == 1:
+                emit("batch.start", **context, count=len(keys), current=completed, total=total)
+            try:
+                for item, (key, result) in zip(batch, source.extract_many(keys), strict=True):
+                    if key != item["key"]:
+                        raise IntegrityError("Catalog batch reply is bound to the wrong key")
+                    if isinstance(result, SourceError):
+                        if result.args == ("UnsupportedInputException",):
+                            unsupported.append(key)
+                            emit("item.skipped", **context, key=key, reason="unsupported_input")
+                        else:
+                            emit("item.failed", **context, key=key, error_type=type(result).__name__)
+                            failure = result if failure is None else failure
+                    else:
+                        try:
+                            entries[key] = self.save_asset(item, converter, result, audit=True)
+                        except IntegrityError as error:
+                            emit("item.failed", **context, key=key, error_type=type(error).__name__)
+                            failure = error if failure is None else failure
+                    completed += 1
+                    del result
+            except SourceError as error:
+                failure = error
+            if failure is not None:
+                raise IntegrityError("Full catalog extraction failed before publication") from failure
+            if number == 1 or completed >= next_progress or completed == total:
+                emit("batch.done", **context, count=len(batch), current=completed, total=total,
+                     elapsed_ms=int((time.monotonic() - started) * 1000))
+                next_progress = (completed // 100 + 1) * 100
+
+        emit("progress", **context, current=completed, total=total)
+        return [item["key"] for item in items if item["key"] in entries]
 
     def language(self, source, language, previous):
         region, locale = SOURCES[language]
@@ -325,7 +410,7 @@ class CatalogAssetUpdater(AssetUpdater):
                 checked_hash(known)
         emit("plan.start", **context, stage="catalog.inventory")
         try:
-            plan = source.plan_catalog(region, locale, known)
+            plan = source.plan_catalog(region, locale, known, skip_stories=self.skip_stories)
         except SourceError as error:
             # Pipeline.prepare otherwise retains this language and publishes the others.
             emit("plan.failed", **context, stage="catalog.inventory", error_type=type(error).__name__)
@@ -335,6 +420,7 @@ class CatalogAssetUpdater(AssetUpdater):
                 raise IntegrityError("Missing or mismatched prior catalog inventory")
             self.pub.validate({language: previous}, verify=False, changed=False, require_audit=True)
             inventory = previous["inventory"]
+            self.check_story_policy(inventory, previous["entries"], self.skip_stories)
             self.metrics["asset_hits"] += inventory["assets"]
             self.record_inventory(inventory)
             self.planned.add(plan["metadata_region"])
@@ -344,32 +430,15 @@ class CatalogAssetUpdater(AssetUpdater):
 
         origin = plan.get("source")
         _check_origin(origin, region, locale)
-        self.check_plan(plan)
+        self.check_plan(plan, skip_stories=self.skip_stories)
         inventory = plan["inventory"]
         groups, entries, unsupported = [], {}, []
-        emit("plan.ready", **context, stage="catalog.inventory", total=inventory["catalog_keys"])
+        emit("plan.ready", **context, stage="catalog.inventory", total=inventory["catalog_keys"],
+             skipped=inventory["skipped"].get(_STORY_DEFERRED, 0))
         for group in plan["groups"]:
-            converter, items, keys = group["converter"], group["items"], []
-            for index, item in enumerate(items, 1):
-                key = item["key"]
-                try:
-                    entries[key] = self.extract(source, item, converter, audit=True)
-                    keys.append(key)
-                except SourceError as error:
-                    # This exact error type is the worker's explicit non-exportable signal
-                    # (e.g. an empty atlas). InvalidDataException and all other errors are fatal.
-                    if error.args != ("UnsupportedInputException",):
-                        emit("item.failed", **context, stage="extract", converter=converter, key=key,
-                             error_type=type(error).__name__)
-                        raise IntegrityError("Full catalog extraction failed before publication") from error
-                    unsupported.append(key)
-                    emit("item.skipped", **context, stage="extract", converter=converter, key=key, reason="unsupported_input")
-                except Exception as error:
-                    emit("item.failed", **context, stage="extract", converter=converter, key=key,
-                         error_type=type(error).__name__)
-                    raise
-                if index % 100 == 0 or index == len(items):
-                    emit("progress", **context, stage="extract", converter=converter, current=index, total=len(items))
+            converter = group["converter"]
+            keys = self.extract_group(source, converter, group["items"], entries, unsupported,
+                                      dict(context, stage="extract", converter=converter))
             if keys:
                 groups.append(dict(converter=converter, prefix="*", keys=keys))
 

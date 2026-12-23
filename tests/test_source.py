@@ -1,8 +1,10 @@
 import io
 import json
+import tempfile
 import threading
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
 from unittest.mock import patch
 
 from updater.source import AssetSource, SourceError
@@ -51,6 +53,26 @@ class AssetSourceDiagnosticsTests(unittest.TestCase):
         self.assertIn("source.request.wait", stderr.getvalue())
         self.assertIn("key=Cri/Sound/sheet", stderr.getvalue())
         self.assertIn("source.request.slow", stderr.getvalue())
+
+    def test_batch_validates_key_binding_before_lazily_reading_each_payload(self):
+        keys = ["Text/one", "Text/two", "Text/three"]
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp, "payload.json")
+            path.write_bytes(b"fixture")
+            file = {"path": str(path)}
+            rows = [{"key": keys[0], "result": {"files": [file]}},
+                    {"key": keys[1], "error": "UnsupportedInputException"},
+                    {"key": keys[2], "result": {"files": [file]}}]
+            process = Process(io.StringIO(json.dumps({"items": rows}) + "\n"))
+            responses = AssetSource(process).extract_many(keys)
+            self.assertEqual(next(responses), (keys[0], {"files": [{"data": b"fixture"}]}))
+            path.unlink()
+            self.assertEqual(next(responses)[1].args, ("UnsupportedInputException",))
+            self.assertIsInstance(next(responses)[1], SourceError)
+            self.assertEqual(json.loads(process.stdin.getvalue()), {"action": "extract_batch", "keys": keys})
+            reordered = Process(io.StringIO(json.dumps({"items": rows[::-1]}) + "\n"))
+            with self.assertRaisesRegex(SourceError, "does not match requested keys"):
+                list(AssetSource(reordered).extract_many(keys))
 
     def test_source_failure_logs_exception_type_not_message(self):
         process = Process(io.StringIO(json.dumps({"error": "private upstream response"}) + "\n"))

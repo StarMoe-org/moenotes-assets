@@ -329,6 +329,88 @@ public class UpdaterSourceTests(ITestOutputHelper log)
         Assert.Null(chart["deck"]);
     }
 
+    [PythonFact]
+    public async Task NonStorySingleLanguageBuildUsesEightCatalogWorkers()
+    {
+        using var dir = new TempDirectory();
+        WriteMusicMaster(dir.Path);
+        const string text = "UnityEngine.TextAsset", image = "UnityEngine.Texture2D";
+        var sources = Enumerable.Range(0, 8).Select(i => ($"Text/fixture{i}", $"generic{i}.bundle", text,
+            Fixture.Serialized(body: System.Text.Encoding.UTF8.GetBytes($$"""{"id":{{i}}}""")))).ToList();
+        sources.Add(("Live/MusicScore/fixture", "score.bundle", text, Fixture.Serialized(body: """
+            {"meta":{"version":100},"score":{"events":{"bpm":[{"t":0,"bpm":120.0}],"sig":[{"t":0,"sig":[4,4]}]},"notes":[{"t":480,"pos":5,"size":4},{"t":1440,"pos":3,"size":6}]}}
+            """u8.ToArray())));
+        sources.Add((Key, "jacket.bundle", image, TextureTests.CheckerTexture()));
+        sources.Add(("Cri/Sound/adv_voice_fixture", "story.bundle", "CriWare.Assets.CriAtomAcbAsset", Fixture.Serialized()));
+        var bundles = sources.ToDictionary(item => item.Item2, item => Fixture.Bundle(item.Item4));
+        var catalog = Fixture.CatalogAssets(sources.Select(item =>
+            (item.Item1, item.Item2, item.Item3, bundles[item.Item2].Length, ~BinaryTools.Crc32(item.Item4))));
+        var started = 0;
+        var allDownloads = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var builder = WebApplication.CreateBuilder(); builder.Logging.ClearProviders(); builder.WebHost.UseUrls("http://127.0.0.1:0");
+        await using var app = builder.Build();
+        string root = "";
+        app.MapGet("/metadata", () => Results.Json(new
+        {
+            regions = new Dictionary<string, object> { ["hk-tw-mo"] = new { version = "v1", resource_version = "1.3.0.102", server = new { cdnRoot = root } } }
+        }));
+        app.MapGet("/asset/Android/{file}", async (string file) =>
+        {
+            if (file == "catalog_1.3.0.102_zh-Hans.hash") return Results.Text(Crypto.Sha256(catalog));
+            if (file == "catalog_1.3.0.102_zh-Hans.bin") return Results.Bytes(catalog);
+            if (file == "story.bundle" || !bundles.TryGetValue(file, out var bytes)) return Results.NotFound();
+            if (file.StartsWith("generic", StringComparison.Ordinal))
+            {
+                if (Interlocked.Increment(ref started) == 8) allDownloads.TrySetResult();
+                await allDownloads.Task.WaitAsync(TimeSpan.FromSeconds(12));
+            }
+            return Results.Bytes(bytes);
+        });
+        await app.StartAsync();
+        root = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single();
+        var workspace = Path.GetFullPath("../../../..", AppContext.BaseDirectory);
+        var config = Path.Combine(dir.Path, "source.toml");
+        var runner = File.ReadAllLines(Path.Combine(workspace, "config.runner.toml"));
+        var budgets = runner.TakeWhile(line => !line.StartsWith("[[", StringComparison.Ordinal))
+            .Where(line => new[] { "downloads", "workers", "temp_bytes", "input_bytes", "output_bytes", "expanded_bytes", "worker_memory_bytes" }
+                .Any(name => line.StartsWith(name + " =", StringComparison.Ordinal)));
+        File.WriteAllLines(config, [.. budgets, "region = 'tw'", "metadata_region = 'hk-tw-mo'", "locale = 'zh-Hans'",
+            $"cdn_root = '{root}'", $"version_url = '{root}/metadata'", "allow_loopback_http = true"]);
+        var store = Path.Combine(dir.Path, "store");
+        var start = new ProcessStartInfo(Environment.GetEnvironmentVariable("MOENOTES_UPDATER_PYTHON")!)
+        {
+            WorkingDirectory = workspace,
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true
+        };
+        start.Environment["MOENOTES_ASSET_WORKERS"] = "8";
+        foreach (var key in new[] { "MOENOTES_JP_VERSION_BROKER_URL", "MOENOTES_JP_VERSION_BROKER_TOKEN" }) start.Environment.Remove(key);
+        foreach (var arg in new[] { "-B", "-m", "updater", "--assembly", typeof(AssetService).Assembly.Location,
+            "--config", config, "--store", store, "--master-root", dir.Path, "--language", "zh-cn", "--scope", "all",
+            "--skip-stories", "--skip-player", "--verify" }) start.ArgumentList.Add(arg);
+        using var process = Process.Start(start)!;
+        var stdout = process.StandardOutput.ReadToEndAsync();
+        var stderr = process.StandardError.ReadToEndAsync();
+        try { await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(90)); }
+        catch (TimeoutException) { process.Kill(true); throw; }
+        var reportText = await stdout;
+        log.WriteLine(reportText);
+        Assert.True(process.ExitCode == 0, reportText + await stderr);
+        var report = JsonNode.Parse(reportText)!;
+        var collections = report["collections"]!;
+        Assert.Equal(8, started);
+        Assert.Equal(10, (int)report["downloads"]!);
+        Assert.Equal(10, (int)report["extractions"]!);
+        Assert.Equal(8, (int)collections["assets"]!["assets"]!);
+        Assert.Equal(1, (int)collections["assets"]!["catalog_batches"]!);
+        Assert.Equal(1, (int)collections["assets"]!["catalog_skip_story_deferred"]!);
+        Assert.Empty(report["failures"]!.AsArray());
+        foreach (var collection in new[] { "jackets", "assets", "scores" })
+            Assert.True(File.Exists(Path.Combine(store, "published", collection, "current.json")));
+        Assert.False(File.Exists(Path.Combine(store, "published", "root", "current.json")));
+    }
+
     [Theory]
     [InlineData("#TITLE \"test\"\r\n#ARTIST \"artist\"\r\n", "sus", "text/plain; charset=utf-8")]
     [InlineData("{\"score\":{}}", "json", "application/json")]

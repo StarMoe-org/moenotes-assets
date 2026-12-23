@@ -12,6 +12,7 @@ from .diagnostics import emit
 
 REQUEST_HEARTBEAT_SECS = 30
 SLOW_REQUEST_MS = 20000
+CATALOG_BATCH_SIZE = 16
 
 
 class SourceError(RuntimeError):
@@ -70,7 +71,7 @@ class AssetSource:
                 count = sum(len(group.get("items", [])) for group in reply.get("groups", []))
             emit("source.plan.done", **context, count=count,
                  status="unchanged" if reply.get("unchanged") else "planned", elapsed_ms=elapsed_ms)
-        elif action == "extract" and elapsed_ms >= SLOW_REQUEST_MS:
+        elif action in ("extract", "extract_batch") and elapsed_ms >= SLOW_REQUEST_MS:
             emit("source.request.slow", **context, elapsed_ms=elapsed_ms)
         return reply
 
@@ -84,25 +85,52 @@ class AssetSource:
         return self.request("plan", scope="assets", region=region, locale=locale, converter=converter,
                             prefix=prefix, keys=keys, known=known)
 
-    def plan_catalog(self, region, locale, known=None):
-        return self.request("plan", scope="catalog", region=region, locale=locale, known=known)
+    def plan_catalog(self, region, locale, known=None, *, skip_stories=False):
+        return self.request("plan", scope="catalog", region=region, locale=locale, known=known, skip_stories=skip_stories)
 
     def plan_bgm(self, region, locale, keys, known=None):
         return self.request("plan", scope="bgm", region=region, locale=locale, keys=keys, known=known)
 
-    def build_player(self):
-        result = self.request("player")
+    def build_player(self, *, skip_stories=False):
+        result = self.request("player", skip_stories=skip_stories)
         if not isinstance(result.get("path"), str):
             raise SourceError("Player builder returned no local output")
         return result
 
-    def extract(self, key):
-        result = self.request("extract", key=key)
+    @staticmethod
+    def _read_files(result):
         files = list(result["files"])
         files.extend(result[k] for k in ("astc", "raw") if result.get(k))
         for file in files:
             file["data"] = Path(file.pop("path")).read_bytes()
         return result
+
+    def extract(self, key):
+        return self._read_files(self.request("extract", key=key))
+
+    def extract_many(self, keys):
+        # The response carries descriptors, not payloads. Validate all key bindings first,
+        # then read one resource at a time so large media do not accumulate in Python.
+        keys = list(keys)
+        if not 1 <= len(keys) <= CATALOG_BATCH_SIZE or len(set(keys)) != len(keys):
+            raise ValueError("Invalid catalog batch size or duplicate key")
+        rows = self.request("extract_batch", keys=keys).get("items")
+        if (not isinstance(rows, list) or len(rows) != len(keys)
+                or any(not isinstance(row, dict) or row.get("key") != key
+                       or not ((isinstance(row.get("result"), dict) and row.get("error") is None)
+                               or (row.get("result") is None and isinstance(row.get("error"), str) and row["error"]))
+                       for key, row in zip(keys, rows))):
+            raise SourceError("Catalog batch response does not match requested keys")
+        for row in rows:
+            if row.get("error") is not None:
+                result = SourceError(row["error"])
+            else:
+                try:
+                    result = self._read_files(row.pop("result"))
+                except (OSError, KeyError, TypeError, ValueError):
+                    result = SourceError("Invalid catalog asset file response")
+            yield row["key"], result
+            del result
 
     def finish(self):
         result = self.request("finish")

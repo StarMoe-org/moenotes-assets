@@ -13,7 +13,7 @@ from updater import music_site, player_site, release, site
 from updater.assets import AssetPublication
 from updater.publication import ROOT, IntegrityError, Publication, digest
 from updater.scores import ScorePublication
-from updater.storage import Conflict, LocalStore
+from updater.storage import Conflict, LocalStore, _validate_key
 
 
 def sample(language, key, name, data, converter="text"):
@@ -62,6 +62,19 @@ class RouteTests(unittest.TestCase):
             with self.subTest(name=name), self.assertRaises((IntegrityError, ValueError)):
                 site.routes([one, sample(LANGUAGE, SCORE, name, b"b")])
 
+    def test_accepts_real_unicode_and_punctuation_in_catalog_filenames(self):
+        for key in (
+            "zh-Hans/GachaAnimation/2_Screen/Texture/LensFlare/flare_08/flare_08 (1)_0.png",
+            "zh-Hans/Image/Option/軽量モード背景_0.webp",
+            "zh-Hans/Stamp/illust/stamp_uika&mutsumi_001/stamp_uika&mutsumi_001.png",
+        ):
+            _validate_key(key)
+
+    def test_rejects_windows_path_syntax_and_trailing_names(self):
+        for key in ("a\\b", "a:b", "a?.json", "a/.", "a/..", "a/file. ", "CON/file.json"):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                _validate_key(key)
+
 
 class SiteTests(unittest.TestCase):
     def setUp(self):
@@ -77,6 +90,34 @@ class SiteTests(unittest.TestCase):
 
     def export(self):
         return site.publish(self.root, self.output)
+
+    def test_exports_static_browser_source_and_catalog_indexes(self):
+        key = "Adv/Episode/demo/demo-Text"
+        pub = AssetPublication(self.store)
+        ref = pub.blob(b"[]", "application/json")
+        entry = dict(key=key, converter="text", profile="fixture", identity="a" * 64,
+                     inputs=[dict(id="bundle/one", plain_sha256="b" * 64, download_sha256="c" * 64)],
+                     files={"demo-Text.json": ref})
+        scope = dict(source=self.jackets["source"], entries={key: entry},
+                     groups=[dict(converter="text", prefix="Adv/", keys=[key])])
+        self.stage(pub, scope)
+        release.publish(self.store)
+        marker = self.export()
+        root = self.output / marker["siteRoot"]
+        index = json.loads((root / "browser/index.json").read_bytes())
+        self.assertEqual(index["format"], "moenotes.browser/1")
+        source = self.asserted_source(index["sources"], "zh-tw")
+        self.assertEqual(source["path"], "browser/zh-tw.json")
+        catalog = json.loads((root / source["path"]).read_bytes())
+        row = next(item for item in catalog["entries"] if item["key"] == key)
+        self.assertEqual(row["dependencies"], ["bundle/one"])
+        self.assertEqual(row["files"][0]["path"], f"zh-Hant/{key}/demo-Text.json")
+        self.assertEqual(row["files"][0]["sha256"], ref["sha256"])
+        self.assertIn("browser/index.json", json.loads((root / "index.json").read_bytes())["files"])
+
+    @staticmethod
+    def asserted_source(sources, language):
+        return next(source for source in sources if source["language"] == language)
 
     def change(self):
         pub = AssetPublication(self.store)
@@ -327,6 +368,35 @@ class SiteTests(unittest.TestCase):
         self.assertEqual(json.loads((target / "source.json").read_bytes()), source_doc)
         self.assertEqual((target / "shaders" / "Live2D_Cubism_Mask.json").read_bytes(), parsed_bytes)
         self.assertFalse((target / "base.apk").exists())
+
+    def test_player_packages_and_restores_both_apk_regions(self):
+        folder, _ = self.player()
+        for prefix, package in (("apk-data", "com.bilibili.sirius"), ("apk-data/jp", "com.bushiroad.sirius")):
+            root = folder / prefix
+            (root / "shaders").mkdir(parents=True)
+            apk_sha = digest(package.encode())
+            apk = dict(sha256=apk_sha, bytes=2048, unityVersion="6000.3")
+            source = dict(format=1, package=package, versionCode=1, versionName="fixture", baseSha256=apk_sha,
+                          baseBytes=apk["bytes"], playSha256=apk_sha, manifestSha256=digest(b"manifest"))
+            if prefix.endswith("/jp"):
+                apk.update(scriptsSha256=digest(b"scripts split"), bootSha256=apk_sha)
+                source.update(scriptsSha256=apk["scriptsSha256"])
+            document = dict(format=1, apk=apk, resources={},
+                            scripts=dict(file="shared.assets", classes=[[1, "Assembly", "Game", "Example"]]),
+                            shaders=[dict(name="Mask", parsed="mask.json", variants=[])])
+            (root / "apk.json").write_text(json.dumps(document))
+            (root / "source.json").write_text(json.dumps(source))
+            (root / "shaders" / "mask.json").write_text(json.dumps({"region": package}))
+
+        hashes, counts = player_site.verify(folder)
+        self.assertEqual(counts["apk_data"], 6)
+        self.assertIn("apk-data/jp/shaders/mask.json", hashes)
+        revision = player_site.stage(self.store, folder)
+        self.assertEqual(player_site.restore(self.store, revision), (hashes, counts))
+        with (folder / "apk-data/jp/base.apk").open("wb") as handle:
+            handle.write(b"must not ship")
+        with self.assertRaisesRegex(IntegrityError, "unreferenced files"):
+            player_site.verify(folder)
 
     def test_player_rejects_broken_parts_indices_and_swapped_manifests(self):
         folder, name = self.player()

@@ -70,11 +70,19 @@ def child_env(root):
     return env
 
 
-def wait_for_play(process, port):
+def wait_for_play(process, port, stderr_path=None):
     deadline = time.monotonic() + 10
     while True:
         if process.poll() is not None or time.monotonic() >= deadline:
-            raise NetworkError('Mihomo failed to start')
+            detail = ''
+            if stderr_path is not None:
+                try:
+                    raw = Path(stderr_path).read_text(encoding='utf-8', errors='replace').strip()
+                    if raw:
+                        detail = ': ' + ' | '.join(line.strip() for line in raw.splitlines()[-6:] if line.strip())[:400]
+                except OSError:
+                    pass
+            raise NetworkError(f'Mihomo failed to start (rc={process.poll()}){detail}')
         try:
             with socket.create_connection(('127.0.0.1', port), timeout=0.3):
                 break
@@ -89,8 +97,8 @@ def wait_for_play(process, port):
         if status not in (200, 204, 404, 405):
             raise NetworkError(f'Unexpected Google Play HTTPS status: {status}')
         print(f'[apk-data] stage=play.tls status=verified http={status}', flush=True)
-    except (OSError, http.client.HTTPException):
-        raise NetworkError('Google Play HTTPS connection via Mihomo failed') from None
+    except (OSError, http.client.HTTPException) as error:
+        raise NetworkError(f'Google Play HTTPS connection via Mihomo failed ({type(error).__name__}: {error})') from None
     finally:
         conn.close()
 
@@ -108,10 +116,12 @@ def play_proxy(executable='mihomo'):
             sock.bind(('127.0.0.1', 0))
             port = sock.getsockname()[1]
         private_file(root / 'config.yaml', json.dumps(configuration(port)).encode())
-        proc = subprocess.Popen([str(Path(tool).absolute()), '-d', str(root)], cwd=root, env=child_env(root),
-                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        stderr_path = root / 'mihomo.stderr.log'
+        with open(stderr_path, 'wb') as stderr_file:
+            proc = subprocess.Popen([str(Path(tool).absolute()), '-d', str(root)], cwd=root, env=child_env(root),
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=stderr_file)
         try:
-            wait_for_play(proc, port)
+            wait_for_play(proc, port, stderr_path=stderr_path)
             yield f'http://127.0.0.1:{port}'
         finally:
             if proc.poll() is None:

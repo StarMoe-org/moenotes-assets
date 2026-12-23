@@ -31,6 +31,7 @@ public sealed class ApkData
     public required string ScriptFile { get; init; }
     public required Dictionary<long, (string Assembly, string Namespace, string Class)> Scripts { get; init; }
     public required PyObject Resources { get; init; }
+    public required PyObject RuntimeSettings { get; init; }
     public required Dictionary<string, ShaderDump.Dump> Shaders { get; init; }
 
     public static ApkData Load(string directory)
@@ -65,6 +66,7 @@ public sealed class ApkData
             ScriptFile = UnityTree.Str(scripts["file"]),
             Scripts = table,
             Resources = UnityTree.Obj(doc["resources"]),
+            RuntimeSettings = doc.Get("runtimeSettings") is PyObject runtime ? runtime : new PyObject(),
             Shaders = shaders,
         };
     }
@@ -238,6 +240,46 @@ public sealed class ApkData
                     return new PyObject { ["shader"] = dump.Name };
                 });
             }
+            var runtimeSettings = new PyObject();
+            var dotweenSettings = container.Where(item => item.Path.Equals("DOTweenSettings", StringComparison.OrdinalIgnoreCase)).ToArray();
+            Require(dotweenSettings.Length <= 1, $"Resources path DOTweenSettings: {dotweenSettings.Length} entries");
+            if (dotweenSettings.Length == 1)
+            {
+                var dotween = ResolveApkPointer(ggm, dotweenSettings[0].Pointer);
+                Require(dotween.info.TypeId == (int)AssetClassID.MonoBehaviour, "Resources path DOTweenSettings is not a MonoBehaviour");
+                var dotweenTree = UnityTree.Obj(UnityTree.Read(dotween.baseField));
+                var dotweenScript = ResolveApkPointer(dotween.file, dotweenTree["m_Script"]);
+                Require(dotweenScript.info.TypeId == (int)AssetClassID.MonoScript, "DOTweenSettings has no MonoScript");
+                var dotweenScriptTree = UnityTree.Obj(UnityTree.Read(dotweenScript.baseField));
+                Require((string?)dotweenScriptTree["m_ClassName"] == "DOTweenSettings" &&
+                    (string?)dotweenScriptTree["m_Namespace"] == "DG.Tweening.Core",
+                    "Resources path DOTweenSettings resolved to a different component");
+                var dotweenDocument = new PyObject();
+                foreach (var key in new[] { "defaultEaseType", "defaultUpdateType", "defaultTimeScaleIndependent", "timeScale",
+                             "defaultEaseOvershootOrAmplitude", "defaultEasePeriod" })
+                {
+                    Require(dotweenTree.ContainsKey(key), $"DOTweenSettings is missing serialized {key}");
+                    dotweenDocument[key] = dotweenTree[key];
+                }
+                runtimeSettings["dotweenSettings"] = dotweenDocument;
+            }
+
+            // Unity's built-in default uGUI material has no serialized material PPtr on Image components. Preserve its
+            // actual shader program from APK boot data so StoryUI can bind the documented Default UI Material record.
+            foreach (var file in manager.Files.ToArray())
+            {
+                manager.LoadClassDatabaseFromPackage(file.file.Metadata.UnityVersion);
+                foreach (var info in file.file.GetAssetsOfType(AssetClassID.Shader))
+                {
+                    var shaderField = manager.GetBaseField(file, info);
+                    var parsed = shaderField["m_ParsedForm"];
+                    if (parsed.IsDummy || parsed["m_Name"].AsString != "UI/Default") continue;
+                    var dump = ShaderDump.Read(shaderField, file.name);
+                    if (shaders.TryGetValue(dump.Name, out var existing))
+                        shaders[dump.Name] = AdvScene.MergeShaderDump(existing, dump);
+                    else shaders.Add(dump.Name, dump);
+                }
+            }
             // the shader files and apk.json
             var records = new List<object?>();
             foreach (var dump in shaders.Values.OrderBy(d => d.Name, StringComparer.Ordinal))
@@ -258,6 +300,7 @@ public sealed class ApkData
                 ["apk"] = apk,
                 ["scripts"] = new PyObject { ["file"] = scriptFile, ["classes"] = classes },
                 ["resources"] = resources,
+                ["runtimeSettings"] = runtimeSettings,
                 ["shaders"] = records,
             };
         }

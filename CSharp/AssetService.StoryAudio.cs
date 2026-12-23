@@ -66,18 +66,18 @@ public sealed partial class AssetService
             Require(exported!.Artifacts is { Length: > 0 }, $"Story {episode.AdvId} cue sheet {sheet} has no audio artifacts");
             var expectedCues = cuesBySheet[sheet];
             var mappedCues = new HashSet<string>(StringComparer.Ordinal);
+            var artifactNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var cueFiles = new List<StoryAudioCueFile>();
             foreach (var item in exported.Artifacts)
             {
                 var artifact = item.Artifact;
                 var artifactName = artifact.Name;
-                Require(!string.IsNullOrWhiteSpace(artifactName) && artifactName == Path.GetFileName(artifactName) &&
-                    !artifactName.Contains('/') && !artifactName.Contains('\\') &&
-                    Path.GetExtension(artifactName).Equals(".m4a", StringComparison.OrdinalIgnoreCase),
+                Require(!AdvStory.RequirePath(artifactName).Contains('/') && artifactNames.Add(artifactName) &&
+                    artifactName.Length > 4 && artifactName.EndsWith(".m4a", StringComparison.OrdinalIgnoreCase),
                     $"Story {episode.AdvId} has an unsafe audio artifact filename {artifactName}");
                 var bytes = item.Bytes;
-                if (bytes is not { Length: > 0 })
-                    throw new InvalidDataException($"Story {episode.AdvId} has an empty AAC artifact {sheet}/{artifactName}");
+                if (bytes is not { Length: >= 12 } || !bytes.AsSpan(4, 4).SequenceEqual("ftyp"u8))
+                    throw new InvalidDataException($"Story {episode.AdvId} has an invalid M4A header {sheet}/{artifactName}");
                 Require(artifact.MediaType == "audio/mp4" && artifact.Bytes > 0 && bytes.LongLength == artifact.Bytes &&
                     artifact.Sha256 == Convert.ToHexStringLower(SHA256.HashData(bytes)),
                     $"Story {episode.AdvId} has an invalid AAC artifact {sheet}/{artifactName}");
@@ -92,7 +92,9 @@ public sealed partial class AssetService
                 var artifactCues = new HashSet<string>(StringComparer.Ordinal);
                 foreach (var cueValue in cueNames)
                 {
-                    var cue = StoryAudioSegment(cueValue is JsonValue scalar && scalar.TryGetValue<string>(out var name) ? name : null,
+                    // Worker serializes each Cue(Id, Name) as {id,name}; older exports used bare names.
+                    var cueName = cueValue is JsonObject entry ? entry["name"] : cueValue;
+                    var cue = StoryAudioSegment(cueName is JsonValue scalar && scalar.TryGetValue<string>(out var name) ? name : null,
                         "artifact cue name");
                     Require(artifactCues.Add(cue), $"Story {episode.AdvId} AAC artifact repeats cue {sheet}/{cue}");
                     Require(expectedCues.Contains(cue), $"Story {episode.AdvId} has an unowned AAC cue {sheet}/{cue}");
@@ -117,7 +119,7 @@ public sealed partial class AssetService
                 files[logicalPath] = writer.Put(logicalPath, cue.Bytes);
                 cueDocument[cue.Cue] = new PyObject
                 {
-                    ["file"] = logicalPath,
+                    ["file"] = cue.Cue + ".m4a",
                     ["sampleRate"] = cue.SampleRate,
                     ["channels"] = cue.Channels,
                     ["samples"] = cue.Samples
@@ -148,7 +150,7 @@ public sealed partial class AssetService
     private static JsonObject StoryAudioMetadata(object? value, long advId, string sheet, string artifact)
     {
         JsonNode? node;
-        try { node = value is JsonNode json ? json.DeepClone() : JsonSerializer.SerializeToNode(value); }
+        try { node = value as JsonNode ?? JsonSerializer.SerializeToNode(value, Json.Options); }
         catch (Exception error) when (error is JsonException or NotSupportedException)
         { throw new InvalidDataException($"Story {advId} has invalid AAC metadata {sheet}/{artifact}", error); }
         return node as JsonObject ?? throw new InvalidDataException($"Story {advId} has invalid AAC metadata {sheet}/{artifact}");
@@ -162,7 +164,8 @@ public sealed partial class AssetService
         Require(streams.Count == 1 && streams[0] is JsonObject,
             $"Story {advId} AAC probe must contain exactly one audio stream {sheet}/{artifact}");
         var stream = (JsonObject)streams[0]!;
-        Require((string?)stream["codec_type"] == "audio" && (string?)stream["codec_name"] == "aac",
+        Require(stream["codec_type"] is JsonValue kind && kind.TryGetValue<string>(out var k) && k == "audio" &&
+            stream["codec_name"] is JsonValue codec && codec.TryGetValue<string>(out var c) && c == "aac",
             $"Story {advId} AAC probe has an unsupported stream {sheet}/{artifact}");
         var sampleRate = StoryAudioPositiveInt(stream["sample_rate"], "sample rate", advId, sheet, artifact);
         var channels = StoryAudioPositiveInt(stream["channels"], "channel count", advId, sheet, artifact);

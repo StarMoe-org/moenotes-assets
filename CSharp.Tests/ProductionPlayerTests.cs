@@ -6,7 +6,7 @@ using Xunit;
 using static MoenotesAssets.AssetService;
 namespace MoenotesAssets.Tests;
 
-public sealed class ProductionPlayerTests
+public sealed partial class ProductionPlayerTests
 {
     private static Dictionary<(string Region, string Locale), Snapshot> Pinned() =>
         new[] { ("jp", "ja"), ("kr", "ko"), ("en", "en"), ("tw", "zh-Hans"), ("tw", "zh-Hant") }
@@ -88,69 +88,6 @@ public sealed class ProductionPlayerTests
         return new ChartSource(region, snapshot, catalog, master);
     }
 
-    private static PyObject RuntimeNode(string path, params string[] componentTypes) => new()
-    {
-        ["path"] = path,
-        ["name"] = path[(path.LastIndexOf('/') + 1)..],
-        ["components"] = componentTypes.Select(type => (object?)new PyObject { ["type"] = type }).ToList()
-    };
-
-    private static PyObject RuntimeFonts(string locale, string text = "Text") => new()
-    {
-        ["format"] = "ournotes.story-fonts/1", ["language"] = locale, ["source"] = "open",
-        ["fonts"] = new PyObject { ["open"] = new PyObject() }, ["textures"] = new PyObject(),
-        ["materials"] = new PyObject { ["open"] = new PyObject() }, ["materialKeywords"] = new PyObject(),
-        ["texts"] = new PyObject
-        {
-            ["UIAdvWidget/FrontCanvas/Text"] = new PyObject
-            {
-                ["class"] = "TextMeshProUGUI", ["enabled"] = true, ["fontAsset"] = "open", ["material"] = "open",
-                ["localized"] = new PyObject { ["fontAsset"] = "open", ["material"] = "open", ["lineSpacing"] = 0L },
-                ["m_fontSize"] = 32L, ["m_text"] = text,
-            }
-        },
-        ["coverage"] = new PyObject { ["characters"] = (long)text.Distinct().Count(), ["missing"] = new List<object?>() },
-    };
-
-    private static PlayerStoryRuntime RuntimeDocuments(AdvStory.Episode episode)
-    {
-        var camera = new PyObject
-        {
-            ["nodes"] = new List<object?> { RuntimeNode("CameraManager"), RuntimeNode("CameraManager/MainCamera", "Camera") }
-        };
-        var widget = new PyObject
-        {
-            ["nodes"] = new List<object?>
-            {
-                RuntimeNode("UIAdvWidget"), RuntimeNode("UIAdvWidget/FrontCanvas"),
-                RuntimeNode("UIAdvWidget/FrontCanvas/UISafeArea"),
-                RuntimeNode("UIAdvWidget/FrontCanvas/UISafeArea/UIContainer"),
-                RuntimeNode("UIAdvWidget/FrontCanvas/UISafeArea/UIContainer/TalkView"),
-                RuntimeNode("UIAdvWidget/AdvLetterBoxCanvas")
-            }
-        };
-        var talk = new PyObject { ["nodes"] = new List<object?> { RuntimeNode("UIDefaultTalkWindow") } };
-        var scene = StoryRuntime.BuildScene(camera, new PyObject(), new PyObject(), new PyObject(),
-            new PyObject(), new PyObject(), new Dictionary<string, PyObject>(), "shaders/index.json", ["Renderer"]);
-        var ui = StoryRuntime.BuildUi(widget, talk, new Dictionary<string, PyObject>(), null, "shaders/ui.json", []);
-        var fonts = new Dictionary<string, PyObject>(StringComparer.Ordinal);
-        var languages = new Dictionary<string, PyObject>(StringComparer.Ordinal);
-        foreach (var locale in new[] { "ja", "en", "zh-Hant", "zh-Hans", "ko" })
-        {
-            var field = locale switch
-            {
-                "ja" => "japanese", "en" => "english", "zh-Hant" => "traditionalChinese",
-                "zh-Hans" => "simplifiedChinese", "ko" => "korean", _ => throw new InvalidDataException()
-            };
-            var texts = new PyObject();
-            foreach (var (id, value) in episode.Text)
-                texts[id] = ((PyObject)value!).Get(field);
-            fonts[locale] = RuntimeFonts(locale, string.Join("", texts.Select(pair => pair.Value).OfType<string>()));
-            languages[locale] = StoryRuntime.BuildLanguage(locale, field);
-        }
-        return new(scene, ui, fonts, languages, []);
-    }
-
     private static PlayerStoryDocument StoryDocument(PlayerStoryPlan plan)
     {
         var commands = new[] { new PyObject { ["i"] = 0L, ["cmd"] = "Talk", ["raw"] = 2L, ["AdvTextID"] = 9L } };
@@ -159,7 +96,7 @@ public sealed class ProductionPlayerTests
             ["9"] = new PyObject { ["japanese"] = "本文", ["english"] = "Text", ["traditionalChinese"] = "繁體", ["simplifiedChinese"] = "简体", ["korean"] = "한국어" }
         };
         var episode = new AdvStory.Episode(plan.AdvId, plan.Asset, commands, text, new PyObject(), new PyObject(), new PyObject(), [],
-            new PyObject { ["_id"] = plan.AdvId, ["_advEpisodeAsset"] = plan.Asset, ["_titleTextID"] = "title" },
+            new PyObject { ["_id"] = plan.AdvId, ["_advEpisodeAsset"] = plan.Asset, ["_titleTextID"] = "title", ["_playbackMode"] = 0L },
             new PyObject { ["_japanese"] = "Story", ["_english"] = "Story" });
         return new(plan, episode, null, RuntimeDocuments(episode));
     }
@@ -208,6 +145,10 @@ public sealed class ProductionPlayerTests
         File.Delete(chatPath);
         var storyError = await Assert.ThrowsAsync<InvalidDataException>(() => ProductionMaster(dir.Path, "kr", CancellationToken.None));
         Assert.Contains("kr/MasterAdvChat", storyError.Message);
+        var withoutStories = await ProductionMaster(dir.Path, "kr", CancellationToken.None, skipStories: true);
+        Assert.Equal(8, withoutStories.Count);
+        Assert.DoesNotContain("MasterAdv", withoutStories.Keys);
+        Assert.Equal(3, ChartMaster.Charts(withoutStories).Count);
         File.WriteAllBytes(chatPath, chatBytes);
         File.Delete(Path.Combine(path, "MasterCharacterCostume.json"));
         var error = await Assert.ThrowsAsync<InvalidDataException>(() => ProductionMaster(dir.Path, "kr", CancellationToken.None));
@@ -309,17 +250,18 @@ public sealed class ProductionPlayerTests
         var plan = Assert.Single(ProductionStories([StorySource("tw", "zh-Hant")]));
         var document = StoryDocument(plan);
         var resource = new AdvStory.Resource("stage", "Adv/Stage/scene/main", true);
-        var episode = document.Episode with { Resources = [resource] };
-        var bytes = Encoding.UTF8.GetBytes("synthetic stage artifact");
-        var artifact = new Artifact("scene.json", "main-stage", "application/json", bytes.LongLength,
-            Convert.ToHexStringLower(SHA256.HashData(bytes)), new { source = "synthetic" });
-        var pngBytes = new byte[] { 1, 2, 3, 4 };
+        var episode = document.Episode with { Resources = [resource], Commands = [new PyObject { ["i"] = 0L, ["cmd"] = "Stage", ["raw"] = 25L, ["TargetAssetName"] = "scene/main" }] };
+        var pngBytes = FixturePng();
         var pngName = $"assets/{Convert.ToHexStringLower(SHA256.HashData(pngBytes))}.png";
-        var pngArtifact = new Artifact(pngName, "main-stage-png", "image/png", pngBytes.LongLength,
-            Convert.ToHexStringLower(SHA256.HashData(pngBytes)), null);
-        var exported = new PlayerStoryResourceExport(resource,
-            [new PlayerStoryArtifact(artifact, bytes), new PlayerStoryArtifact(pngArtifact, pngBytes)]);
-        var result = WriteProductionStories(dir.Path, [document with { Episode = episode, ResourceExports = [exported] }], []);
+        var stage = Prefab(resource.Address, TestNode("main", new PyObject { ["class"] = "AdvStage", ["texture"] = pngName }));
+        var bytes = AdvStory.CanonicalJson(stage);
+        var artifact = new Artifact("prefab.json", "main-stage", "application/json", bytes.LongLength,
+            Convert.ToHexStringLower(SHA256.HashData(bytes)), new { source = "synthetic" });
+        var exported = new PlayerStoryResourceExport(resource, [new(artifact, bytes), TestArtifact(pngName, pngBytes, "image/png")]);
+        var runtime = document.Runtime!;
+        UnityTree.Obj(runtime.Scene["stages"])["scene/main"] = stage;
+        runtime = runtime with { Prefabs = [.. runtime.Prefabs, new(resource.Address, stage, exported.Artifacts)] };
+        var result = WriteProductionStories(dir.Path, [document with { Episode = episode, Runtime = runtime, ResourceExports = [exported] }], []);
 
         Assert.Equal(new PlayerStorySiteResult(1, 0), result);
         var manifest = JsonNode.Parse(File.ReadAllBytes(Path.Combine(dir.Path, "stories", "1.json")))!;

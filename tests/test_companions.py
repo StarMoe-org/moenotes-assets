@@ -19,6 +19,9 @@ from updater.storage import Conflict, LocalStore
 
 
 def write(root, name, data):
+    if isinstance(root, dict):
+        root[name] = data
+        return
     path = root / name
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(data)
@@ -160,7 +163,17 @@ def site_asset(root, data, ext="json", compression=None, prefix=""):
     return entry
 
 
-def story_site_tree(root, prefix=""):
+def write_story_index(root, prefix, manifest, model_bytes):
+    groups = manifest["languages"]
+    size = {"common": sum(entry["size"] for entry in manifest["files"].values()), "models": model_bytes,
+            "languages": {code: sum(entry["size"] for entry in group["files"].values()) for code, group in groups.items()}}
+    row = {"id": "1", "manifest": "stories/1.json", **manifest["story"], "size": size,
+           **{key: manifest[key] for key in ("regions", "audio", "audioFormat", "fonts")}}
+    write(root, prefix + "stories/1.json", encode(manifest))
+    write(root, prefix + "stories.json", encode(dict(format="ournotes.stories/1", stories=[row])))
+
+
+def story_site_tree(root, prefix="", *, shared_ui=False, mutate=None):
     model_key = "Character/Live2D/001_adv/m/model/m"
     model_data = encode(dict(format=2, name="m", key=model_key, moc3="m.moc3", prefab="m.prefab.json",
                              textures=["textures/body.png"], shaders="shaders/shaders.json"))
@@ -169,15 +182,19 @@ def story_site_tree(root, prefix=""):
                             ("textures/body.png", b"\x89PNG\r\nsynthetic", "png"),
                             ("shaders/shaders.json", b"[]", "json")):
         model_files[name] = site_asset(root, data, ext, prefix=prefix)
-    model_manifest = dict(format=3, id="m", key=model_key, model={}, files=model_files)
+    region, primary = ("jp", "ja") if prefix else ("tw", "zh-Hant")
+    summary = dict(group="001_adv", canvas={}, textures=1, nodes=1, character=1, names={"ja": "Fixture"}, label="Fixture",
+                   sourceRegion=region, sourceLocale=primary, regions=[region], apkSha256="a" * 64)
+    model_manifest = dict(format=2, id="m", key=model_key, model=summary, files=model_files, builder="fixture", inputs="a" * 64)
     write(root, prefix + "models/m.json", encode(model_manifest))
     model_bytes = sum(record["size"] for record in model_files.values())
     write(root, prefix + "models.json", encode(dict(format=2, models=[dict(id="m", manifest="models/m.json", key=model_key,
-                                                                             files=len(model_files), bytes=model_bytes)])))
+                                                                             files=len(model_files), bytes=model_bytes, **summary)])))
     story_json = {
         "advId": 1, "episode": "episode.json", "scene": "scene.json", "ui": "ui/ui.json",
-        "models": {}, "audio": {}, "frames": None, "effects": None, "postEffects": None,
-        "stills": None, "talkWindows": None, "chat": None, "videos": None,
+        "models": {model_key: "m"}, "audio": {"Sheet": "audio/Sheet"}, "frames": "frames.json", "effects": "effects.json",
+        "postEffects": "posteffects.json", "stills": "stills.json", "talkWindows": "talkwindows.json",
+        "chat": "chat.json", "videos": "videos/videos.json", "crilips": None,
     }
     episode_json = {
         "advId": 1, "asset": "fixture", "commandCount": 0, "commands": [], "text": {},
@@ -185,44 +202,181 @@ def story_site_tree(root, prefix=""):
         "master": {"_id": 1, "_advEpisodeAsset": "fixture", "_titleTextId": "", "_playbackMode": 0},
         "title": None,
     }
+    shader_index = [{"name": "UI/Default", "source": "fixture.assets", "parsed": "UI_Default.json",
+                     "variants": [{"file": "UI_Default/gles3/s0p0_vertex_0.glsl", "platform": "gles3",
+                                   "subShader": 0, "pass": 0, "stage": "vertex", "type": "GLES3", "keywords": []}]}]
+    shader_records = [
+        ("shaders/shaders.json", encode(shader_index), "json"),
+        ("shaders/UI_Default.json", encode({"name": "UI/Default", "properties": [],
+                                             "keywords": [], "subShaders": [], "fallback": ""}), "json"),
+        ("shaders/UI_Default/gles3/s0p0_vertex_0.glsl", b"void main() {}", "glsl"),
+    ]
+    shader_files = {}
+    for logical, data, extension in shader_records:
+        shader_files[logical] = site_asset(root, data, extension, prefix=prefix)
+        shader_files["ui/" + logical] = site_asset(root, data, extension, prefix=prefix)
     scene_json = {
         "cameraManager": {"nodes": [{"path": "CameraManager/MainCamera", "components": [{"type": "Camera"}]}]},
         "characterField": {}, "backgroundField": {}, "globalVolume": {},
         "settings": {"playerSettings": {}, "masterIdSettings": {}}, "stages": {},
-        "resources": {}, "postTextures": {"Renderer": {"filmGrainTex": []}},
-        "shaders": {"index": "shaders/index.json", "cameraRenderers": ["Renderer"]},
+        "resources": {}, "postTextures": {"renderer-0": {"filmGrainTex": []}},
+        "shaders": {"index": "shaders/shaders.json", "cameraRenderers": ["renderer-0"]},
     }
-    ui_json = {"nodes": [{"path": "UIAdvWidget/FrontCanvas"}, {"path": "UIAdvWidget/AdvLetterBoxCanvas"}],
-               "sprites": {}, "textures": {}, "materials": {}, "materialKeywords": {}, "clips": {},
-               "controllers": {}, "transitions": {}, "shaders": {"index": "shaders/ui.json"},
-               "letterBoxSprite": None, "dotween": {}, "widget": {}, "videoAndStillCamera": None,
-               "uiCamera": None, "videoAndStillScreenImage": None, "chatWidget": None, "dialogs": {},
-               "frontCanvasOrder": []}
-    story_files = {
-        "story.json": site_asset(root, encode(story_json), prefix=prefix),
-        "episode.json": site_asset(root, encode(episode_json), prefix=prefix),
-        "scene.json": site_asset(root, encode(scene_json), prefix=prefix),
-        "ui/ui.json": site_asset(root, encode(ui_json), prefix=prefix),
+    talk_root = "UIAdvWidget/FrontCanvas/UISafeArea/UIContainer/TalkView/UIDefaultTalkWindow"
+    talk_text = talk_root + "/TalkArea/Content/TalkText"
+    chat_window, chat_text = "FixtureChat", "FixtureChat/Content"
+    ui_material = {"material": "FixtureMat", "shader": {"shader": "UI/Default"},
+                   "keywords": [], "textures": {}, "floats": {}, "ints": {}, "colors": {}}
+    ui_json = {"format": "ournotes.story-ui/1", "nodes": [
+        {"path": "UIAdvWidget/FrontCanvas", "canvas": {"m_RenderMode": 1, "m_PixelPerfect": False},
+         "canvasScaler": {"m_Enabled": True, "m_UiScaleMode": 1, "m_ScreenMatchMode": 1}},
+        {"path": "UIAdvWidget/FrontCanvas/UISafeArea"},
+        {"path": "UIAdvWidget/FrontCanvas/UISafeArea/UIContainer"},
+        {"path": "UIAdvWidget/FrontCanvas/UISafeArea/UIContainer/TalkView"},
+        {"path": talk_root, "talkWindow": {"_typingDelay": 0.05}},
+        {"path": talk_text, "textMeshPro": {}, "textStyle": {"fontRole": "primary"}},
+        {"path": "UIAdvWidget/AdvLetterBoxCanvas", "canvas": {"m_RenderMode": 0, "m_PixelPerfect": False}},
+    ],
+    "chatWidget": {"nodes": [
+        {"path": "UIAdvChatWidget/ChatCanvas", "canvas": {"m_Enabled": True, "m_RenderMode": 1,
+         "m_PixelPerfect": False, "m_OverrideSorting": False, "m_SortingOrder": 10000, "m_PlaneDistance": 100},
+         "canvasScaler": {"m_Enabled": True, "m_UiScaleMode": 1, "m_ScreenMatchMode": 1,
+                          "m_ReferenceResolution": {"x": 1920, "y": 1080}, "m_ReferencePixelsPerUnit": 100}},
+        {"path": "UIAdvChatWidget/ChatCanvas/AdvChatView", "chatView": {"_windowParentRect": "UIAdvChatWidget/ChatCanvas/AdvChatView/Target"}},
+        {"path": "UIAdvChatWidget/ChatCanvas/AdvChatView/Target", "rect": {"m_AnchorMin": {"x": 0, "y": 0},
+         "m_AnchorMax": {"x": 0, "y": 0}, "m_AnchoredPosition": {"x": 0, "y": 0},
+         "m_SizeDelta": {"x": 0, "y": 0}, "m_Pivot": {"x": 0.5, "y": 0.5}}}],
+    },
+    "chatTexts": {chat_window: {chat_text: {"textMeshPro": {}, "textStyle": {"fontRole": "primary"}}}},
+    "chatStatusTexts": {"status": "Fixture status"},
+    "sprites": {}, "textures": {}, "materials": {"FixtureMat": ui_material},
+    "materialKeywords": {"FixtureMat": []}, "clips": {}, "controllers": {}, "transitions": {},
+    "shaders": {"index": "shaders/shaders.json"}, "letterBoxSprite": None,
+    "dotween": {"defaultEaseType": 0}, "widget": {}, "videoAndStillCamera": None,
+    "uiCamera": None, "videoAndStillScreenImage": None, "dialogs": {},
+    "frontCanvasOrder": []}
+    def prefab(key, name, component, *extra):
+        return dict(key=key, nodes=[dict(path=name, name=name, rect={}, components=[{"class": component}, *extra])])
+
+    def command(raw, cmd, **fields):
+        commands = episode_json["commands"]
+        commands.append(dict(i=len(commands), raw=raw, cmd=cmd, **fields))
+
+    command(23, "Character", TargetAssetName="001_adv/m/model/m")
+    command(36, "ChatWindow", TargetChatID=1)
+    command(36, "ChatWindow")
+    command(44, "Frame", TargetAssetName="intro/frame")
+    command(44, "Frame")
+    command(30, "Still", TargetAssetName="still")
+    command(30, "Still", TargetAssetName="ignored", IgnoreData=1)
+    command(35, "TalkWindow")
+    command(43, "PostEffect", TargetAssetName="post")
+    command(54, "Effect", TargetName="fx", TargetAssetName="first")
+    command(54, "Effect", TargetName="fx", TargetAssetName="second")
+    command(54, "Effect", TargetAssetName="unbound")
+    command(27, "Clip", Parameter3="SkipClipTarget")
+    command(26, "Movie", VideoID=2)
+    command(2, "Talk", TargetName="person", VoiceIDs=[4], AdvTextID="0")
+    video = {"_id": 2, "_assetName": "intro/movie", "_hasAudio": False}
+    episode_json.update(commandCount=len(episode_json["commands"]), videos={"2": video},
+                        sounds={"4": {"_id": 4, "_soundCueSheetID": 5, "_cueName": "hello"}},
+                        cuesheets={"5": {"_id": 5, "_cueSheetName": "Sheet"},
+                                   "6": {"_id": 6, "_cueSheetName": "UnusedSheet"}})
+    frame = prefab("Adv/Frame/intro/frame", "frame", "AdvFrame", {"type": "TMPro.TextMeshProUGUI"})
+    window = prefab("Adv/Chat/Prefabs/FixtureChat", chat_window, "AdvChatWindow")
+    window["nodes"][0]["components"][0]["fields"] = {"_incomingCallStatusTextKey": "status", "_lockScreenStatusTextKey": ""}
+    window["nodes"].append(dict(path=chat_text, name="Content", rect={}, components=[{"class": "TextMeshProUGUI"}]))
+    scene_json["settings"]["playerSettings"] = {"_initializeEpisodes": [{"Command": 0}], "_finalizeEpisodes": [{"Command": 1}]}
+    documents = {
+        "story.json": story_json, "episode.json": episode_json, "scene.json": scene_json,
+        "story/1.json": episode_json, f"sources/{region}-{primary}.json": episode_json,
+        "frames.json": {"frames": {"intro/frame": frame}},
+        "effects.json": {"instances": {"fx": "first"}, "effects": {
+            name: prefab("Adv/Effect/" + name, name, "AdvParticleEffect") for name in ("first", "second", "unbound")}},
+        "stills.json": {"stills": {"still": prefab("Adv/Still/still", "still", "AdvStill")}},
+        "posteffects.json": {"postEffects": {"post": {"asset": "VolumeProfile", "name": "post", "components": []}}},
+        "talkwindows.json": {"talkWindows": {"UIDefaultTalkWindow": prefab("UI/Prefab/Parts/Adv/Talk/UIDefaultTalkWindow",
+                                                                           "UIDefaultTalkWindow", "UIAdvTalkWindow")}},
+        "chat.json": {"chats": {"1": {"_id": 1, "_chatWindowAssetName": chat_window}}, "windows": {chat_window: window},
+                      "icons": {}, "stamps": {}, "text": [], "sounds": [], "cueSheets": []},
+        "videos/videos.json": {"videos": {"2": {"master": copy.deepcopy(video), "file": "videos/intro/movie.webm",
+                                               "frames": 100, "frameRate": [30, 1], "displayWidth": 320, "displayHeight": 180}}},
+        "audio/Sheet/cues.json": {"hello": {"file": "hello.m4a", "sampleRate": 44100, "channels": 2, "samples": 100}},
     }
+    binary = {"videos/intro/movie.webm": b"\x1a\x45\xdf\xa3\x42\x82\x84webm", "audio/Sheet/hello.m4a": b"\0\0\0\x10ftypM4A     "}
+    png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR" + struct.pack(">II", 1, 1)
+    texture = f"assets/{digest(png)}.png"
+    binary["ui/" + texture] = png
+    ui_json["textures"]["portrait"] = dict(texture=texture, name="portrait", width=1, height=1)
+    resource = dict(kind="frame", address=frame["key"], present=True)
+    episode_json["resources"] = [resource, dict(kind="live2d", address=model_key, present=True)]
+    descriptor = "resources/frame/" + digest(b"frame\0Adv/Frame/intro/frame") + ".json"
+    artifact = encode(frame)
+    blob = site_asset(root, artifact, prefix=prefix)
+    documents[descriptor] = {**resource, "artifacts": [dict(name="prefab.json", label="frame", mime="application/json",
+                                                          bytes=len(artifact), sha256=digest(artifact), asset=blob["asset"], metadata=None)]}
+    if shared_ui:
+        documents["ui/ui.json"] = ui_json
+    localized = {}
     languages = {}
     fields = {"ja": "japanese", "en": "english", "zh-Hant": "traditionalChinese", "zh-Hans": "simplifiedChinese", "ko": "korean"}
     for locale in ("ja", "en", "zh-Hant", "zh-Hans", "ko"):
-        fonts = {"format": "ournotes.story-fonts/1", "language": locale, "source": "open", "fonts": {},
-                 "textures": {}, "materials": {}, "materialKeywords": {}, "texts": {},
-                 "coverage": {"characters": 0, "missing": []}}
+        binding = {"class": "TextMeshProUGUI", "enabled": True, "fontAsset": "FixtureFont", "material": "FixtureMat",
+                   "localized": {"fontAsset": "FixtureFont", "material": "FixtureMat", "lineSpacing": 0,
+                                 "textId": "0", "text": f"Fixture {locale}"},
+                   "m_fontSize": 32, "m_text": f"Fixture {locale}"}
+        face_info = {key: number for key, number in {
+            "m_PointSize": 32, "m_Scale": 1, "m_UnitsPerEM": 1000, "m_LineHeight": 40,
+            "m_AscentLine": 30, "m_CapLine": 24, "m_MeanLine": 18, "m_Baseline": 0,
+            "m_DescentLine": -8, "m_SuperscriptOffset": 10, "m_SuperscriptSize": 0.5,
+            "m_SubscriptOffset": -5, "m_SubscriptSize": 0.5, "m_UnderlineOffset": -2,
+            "m_UnderlineThickness": 1, "m_StrikethroughOffset": 10, "m_StrikethroughThickness": 1,
+            "m_TabWidth": 16,
+        }.items()}
+        font_record = {
+            "faceInfo": face_info, "atlasWidth": 1024, "atlasHeight": 1024, "atlasPadding": 4,
+            "atlasRenderMode": 4169, "atlasPopulationMode": 0, "atlases": [], "normalStyle": 0,
+            "normalSpacingOffset": 0, "boldStyle": 0, "boldSpacing": 0, "italicStyle": 0, "tabSize": 4,
+            "material": "FixtureMat", "fallbacks": [], "glyphPairAdjustmentRecords": 0,
+            "characters": {}, "glyphs": {}, "runtimeCharacters": [], "runtimeGlyphs": None, "subset": "fixture",
+            "browser": {"family": "Fixture Sans", "weight": "400", "style": "normal"},
+        }
+        fonts = {"format": "ournotes.story-fonts/1", "language": locale, "source": "open",
+                 "fonts": {"FixtureFont": font_record}, "textures": {},
+                 "materials": {"FixtureMat": {"material": "FixtureMat", "shader": {"shader": "UI/Default"},
+                                               "keywords": [], "textures": {}, "floats": {}, "ints": {}, "colors": {}}},
+                 "materialKeywords": {"FixtureMat": []}, "texts": {talk_text: binding},
+                 "chatTexts": {chat_window: {chat_text: copy.deepcopy(binding)}},
+                 "coverage": {"characters": 9, "missing": []}}
         language = {"format": "ournotes.story-language/1", "language": locale,
                     "mode": ("ja", "en", "zh-Hant", "zh-Hans", "ko").index(locale),
                     "field": fields[locale], "lineSpacing": 0, "fonts": "open", "roles": {}}
-        languages[locale] = {"files": {
-            "ui/fonts.json": site_asset(root, encode(fonts), "json", "gz", prefix=prefix),
-            "ui/languages.json": site_asset(root, encode(language), "json", prefix=prefix),
-        }}
-    story_manifest = dict(format="ournotes.story-manifest/2", root="../", advId=1,
-                          story={"advId": 1, "titles": {"en": "Fixture"}}, models={"m": "models/m.json"},
-                          files=story_files, languages=languages)
-    write(root, prefix + "stories/1.json", encode(story_manifest))
-    write(root, prefix + "stories.json", encode(dict(format="ournotes.stories/1", stories=[
-        dict(id="1", advId=1, manifest="stories/1.json")])))
+        fonts["frameTexts"] = {"intro/frame": {"frame": copy.deepcopy(binding)}}
+        localized[locale] = {"ui/fonts.json": fonts, "ui/languages.json": language,
+                             "text.json": dict(advId=1, language=locale, sourceLocale=primary, title=None, text={})}
+        if not shared_ui:
+            localized_ui = copy.deepcopy(ui_json)
+            localized_ui["chatStatusTexts"] = {"status": f"Fixture status {locale}"}
+            localized[locale]["ui/ui.json"] = localized_ui
+    if mutate:
+        mutate(documents, localized, binary)
+    for locale, group in localized.items():
+        languages[locale] = {"files": {path: site_asset(root, encode(value), "json", "gz" if path == "ui/fonts.json" else None, prefix)
+                                       for path, value in group.items()}}
+    story_files = {**shader_files, **{name: site_asset(root, data, name.rsplit(".", 1)[1], prefix=prefix) for name, data in binary.items()}}
+    for name, value in documents.items():
+        if name == "scene.json":
+            parts = [[key, site_asset(root, encode(item), prefix=prefix)["asset"], len(encode(item))] for key, item in value.items()]
+            story_files[name] = dict(parts=parts, size=len(encode(value)))
+        else:
+            story_files[name] = site_asset(root, encode(value), prefix=prefix)
+    commands = sorted({"In", "Out"} | {c["cmd"] for c in episode_json["commands"] if not c.get("IgnoreData")})
+    facts = dict(advId=1, asset="fixture", sheetName="", titles={}, groups=[], commands=commands, playbackMode=0,
+                 commandCount=episode_json["commandCount"], language=primary, languages=list(fields))
+    story_manifest = dict(format="ournotes.story-manifest/2", root="../", advId=1, language=primary, regions=[region],
+                          story=facts, models={"m": "models/m.json"}, audio=True, audioFormat="aac", fonts="open",
+                          requires=dict(commands=commands, motionSync=True, cubismCore=True), files=story_files, languages=languages)
+    write_story_index(root, prefix, story_manifest, model_bytes)
     write(root, prefix + "charts.json", encode(dict(format=2, charts=[])))
     for name, text in (("story/index.html", "<html>story</html>"), ("story/player.js", "const story = true;"),
                        ("live2d/index.html", "<html>live2d</html>"), ("live2d/player.js", "const live2d = true;"),
@@ -230,6 +384,14 @@ def story_site_tree(root, prefix=""):
                        ("ournotes-player.story.element.min.js", "const storyPlayer = 1;"),
                        ("ournotes-player.live2d.element.min.js", "const live2dPlayer = 1;")):
         write(root, prefix + name, text.encode())
+    expected = {blob["asset"]}
+    for files in (model_files, story_files, *(group["files"] for group in languages.values())):
+        for entry in files.values():
+            if "asset" in entry:
+                expected.add(entry["asset"])
+            else:
+                expected.update(part[1] for part in entry["parts"])
+    return {prefix + path for path in expected}
 
 
 def songs_tree(root, *, player_commit="a" * 40):
@@ -288,52 +450,155 @@ class CompanionTests(unittest.TestCase):
         required = [(None, logical) for logical in ("story.json", "episode.json", "scene.json")]
         required.extend((locale, logical)
                         for locale in ("ja", "en", "zh-Hant", "zh-Hans", "ko")
-                        for logical in ("ui/fonts.json", "ui/languages.json"))
+                        for logical in ("ui/ui.json", "ui/fonts.json", "ui/languages.json"))
+        source = {}
+        story_site_tree(source)
         for locale, logical in required:
             label = f"{locale}/{logical}" if locale else logical
-            with self.subTest(missing=label), tempfile.TemporaryDirectory(dir=self.base) as tmp:
-                root = Path(tmp)
-                story_site_tree(root)
-                manifest_path = root / "stories/1.json"
-                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            with self.subTest(missing=label):
+                root = source.copy()
+                manifest = json.loads(root["stories/1.json"])
                 file_map = manifest["files"] if locale is None else manifest["languages"][locale]["files"]
-                entry = file_map.pop(logical)
-                asset_paths = ([entry["asset"]] if "asset" in entry
-                               else [part[1] for part in entry["parts"]])
-                for asset_path in asset_paths:
-                    (root / asset_path).unlink()
-                write(root, "stories/1.json", encode(manifest))
-                with self.assertRaisesRegex(CompanionError, "missing required"):
-                    companions.verify(root)
+                del file_map[logical]  # A missing logical entry may share its blob with other entries.
+                write_story_index(root, "", manifest, json.loads(root["models.json"])["models"][0]["bytes"])
+                with self.assertRaisesRegex(CompanionError, "missing required (UI|runtime) logical files"):
+                    companions._verify(root.__getitem__, root)
 
     def test_story_site_requires_each_committed_language_group(self):
+        source = {}
+        story_site_tree(source)
         for locale in ("ja", "en", "zh-Hant", "zh-Hans", "ko"):
-            with self.subTest(missing=locale), tempfile.TemporaryDirectory(dir=self.base) as tmp:
-                root = Path(tmp)
-                story_site_tree(root)
-                manifest_path = root / "stories/1.json"
-                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-                dropped = manifest["languages"].pop(locale)
-                for entry in dropped["files"].values():
-                    asset_paths = ([entry["asset"]] if "asset" in entry
-                                   else [part[1] for part in entry["parts"]])
-                    for asset_path in asset_paths:
-                        (root / asset_path).unlink()
-                write(root, "stories/1.json", encode(manifest))
+            with self.subTest(missing=locale):
+                root = source.copy()
+                manifest = json.loads(root["stories/1.json"])
+                del manifest["languages"][locale]
+                write_story_index(root, "", manifest, json.loads(root["models.json"])["models"][0]["bytes"])
                 with self.assertRaisesRegex(CompanionError, "missing a required language group"):
-                    companions.verify(root)
+                    companions._verify(root.__getitem__, root)
+
+    def test_story_runtime_rejects_invalid_media_and_localized_bindings(self):
+        def missing_chat_tmp(docs, locales, binary):
+            del docs["chat.json"]["windows"]["FixtureChat"]["nodes"][1]["components"][:]
+
+        def fake_frame(docs, locales, binary):
+            node = docs["frames.json"]["frames"]["intro/frame"]["nodes"][0]
+            node["components"].pop()
+            node["textMeshPro"] = {}
+
+        def bad_png(docs, locales, binary):
+            path = next(path for path in binary if path.endswith(".png"))
+            binary[path] += b"changed"
+
+        def wrong_texture_root(docs, locales, binary):
+            path = next(path for path in binary if path.startswith("ui/assets/"))
+            binary[path[3:]] = binary.pop(path)
+
+        cases = [
+            ("Missing story texture", wrong_texture_root),
+            ("Duplicate common", lambda d, l, b: d.update({"ui/ui.json": l["ja"]["ui/ui.json"]})),
+            ("Duplicate common", lambda d, l, b: l["ko"].update({"scene.json": d["scene.json"]})),
+            ("mode, field", lambda d, l, b: l["en"]["ui/languages.json"].update(mode=0)),
+            ("mode, field", lambda d, l, b: l["ja"]["ui/languages.json"].update(field="english")),
+            ("identity is invalid", lambda d, l, b: l["ko"]["ui/fonts.json"].update(language="ja")),
+            ("outside its localized", lambda d, l, b: l["en"]["ui/ui.json"]["nodes"][0]["canvas"].update(m_RenderMode=0)),
+            ("outside its localized", lambda d, l, b: l["ko"]["ui/ui.json"]["chatStatusTexts"].clear()),
+            ("invalid locale text", lambda d, l, b: l["ja"]["ui/ui.json"]["chatStatusTexts"].update(status=8)),
+            ("chatTexts.*TMP", lambda d, l, b: l["ko"]["ui/fonts.json"]["chatTexts"]["FixtureChat"].clear()),
+            ("frameTexts.*TMP", lambda d, l, b: l["zh-Hans"]["ui/fonts.json"]["frameTexts"].clear()),
+            ("UI chat text paths", missing_chat_tmp), ("frameTexts.*TMP", fake_frame),
+            ("Invalid story PNG", bad_png),
+            ("no matching shader variant", lambda d, l, b: l["en"]["ui/fonts.json"]["materials"]["FixtureMat"]["shader"].update(shader="Missing")),
+            ("missing|Missing", lambda d, l, b: d.pop("frames.json")),
+            ("orphan stills", lambda d, l, b: d["stills.json"]["stills"].update(extra={})),
+            ("orphan postEffects", lambda d, l, b: d["posteffects.json"]["postEffects"].clear()),
+            ("orphan talkWindows", lambda d, l, b: d["talkwindows.json"]["talkWindows"].clear()),
+            ("first TargetName", lambda d, l, b: d["effects.json"]["instances"].update(fx="second")),
+            ("orphan chat windows", lambda d, l, b: d["chat.json"]["windows"].clear()),
+            ("cue file", lambda d, l, b: d["audio/Sheet/cues.json"]["hello"].update(file="audio/Sheet/hello.m4a")),
+            ("cue samples", lambda d, l, b: d["audio/Sheet/cues.json"]["hello"].update(samples=False)),
+            ("cue file", lambda d, l, b: b.pop("audio/Sheet/hello.m4a")),
+            ("orphan cues", lambda d, l, b: d["audio/Sheet/cues.json"].update(extra={})),
+            ("video frame rate", lambda d, l, b: d["videos/videos.json"]["videos"]["2"].update(frameRate=[24, 0])),
+            ("WebM", lambda d, l, b: b.update({"videos/intro/movie.webm": b"wrong"})),
+            ("WebM", lambda d, l, b: d["videos/videos.json"]["videos"]["2"].update(file="intro/movie.webm")),
+            ("Orphan common", lambda d, l, b: b.update({"videos/extra.webm": b["videos/intro/movie.webm"]})),
+            ("model addresses", lambda d, l, b: d["story.json"]["models"].clear()),
+        ]
+        for message, mutate in cases:
+            with self.subTest(message=message, mutation=mutate.__code__.co_firstlineno):
+                source = {}
+                story_site_tree(source, mutate=mutate)
+                with self.assertRaisesRegex(CompanionError, message):
+                    companions._verify(source.__getitem__, source)
+
+    def test_story_resource_descriptor_owns_implicit_blob(self):
+        def modify(change):
+            def mutate(documents, locales, binary):
+                path = next(p for p in documents if p.startswith("resources/"))
+                change(documents, path, documents[path]["artifacts"][0])
+            return mutate
+
+        cases = [
+            ("orphan story resource", lambda d, p, a: d.pop(p)),
+            ("orphan story resource", lambda d, p, a: d.update({p.replace("frame", "still"): d[p]})),
+            ("descriptor identity", lambda d, p, a: d[p].update(address="Adv/Frame/other")),
+            ("resource artifact", lambda d, p, a: a.update(mime="image/png")),
+            ("resource artifact", lambda d, p, a: a.update(sha256="0" * 64)),
+            ("byte count mismatch", lambda d, p, a: a.update(bytes=a["bytes"] + 1)),
+            ("resource artifact", lambda d, p, a: d[p]["artifacts"].append(a)),
+            ("resource artifact", lambda d, p, a: a.update(name="elsewhere/prefab.json")),
+        ]
+        for message, change in cases:
+            with self.subTest(message=message, change=change.__code__.co_firstlineno):
+                source = {}
+                story_site_tree(source, mutate=modify(change))
+                with self.assertRaisesRegex(CompanionError, message):
+                    companions._verify(source.__getitem__, source)
+        source = {}
+        story_site_tree(source)
+        common = json.loads(source["stories/1.json"])["files"]
+        entry = next(entry for path, entry in common.items() if path.startswith("resources/"))
+        asset = json.loads(source[entry["asset"]])["artifacts"][0]["asset"]
+        self.assertNotIn(asset, {entry.get("asset") for entry in common.values()})
+        source[asset] = bytes(len(source[asset]))
+        with self.assertRaisesRegex(CompanionError, "hash or byte count mismatch"):
+            companions._verify(source.__getitem__, source)
+
+    def test_story_index_matches_all_manifest_facts_and_uncompressed_sizes(self):
+        source = {}
+        story_site_tree(source)
+        for key in ("sourceRegion", "sourceLocale", "regions", "apkSha256"):
+            with self.subTest(origin=key):
+                modified = source.copy()
+                index = json.loads(source["models.json"])
+                index["models"][0][key] = "wrong"
+                modified["models.json"] = encode(index)
+                with self.assertRaisesRegex(CompanionError, "Model summary differs"):
+                    companions._verify(modified.__getitem__, modified)
+        for key in ("models", "common", "languages", "titles", "regions", "audioFormat", "commands", "language"):
+            with self.subTest(key=key):
+                modified = source.copy()
+                index = json.loads(source["stories.json"])
+                row = index["stories"][0]
+                if key in row["size"]:
+                    row["size"][key] = 0
+                else:
+                    row[key] = "wrong"
+                modified["stories.json"] = encode(index)
+                with self.assertRaisesRegex(CompanionError, "index facts or sizes"):
+                    companions._verify(modified.__getitem__, modified)
 
     def test_tw_and_jp_story_roots_are_independent_and_allow_same_model_ids(self):
-        story_site_tree(self.source)
-        story_site_tree(self.source, "jp/")
+        tw = story_site_tree(self.source)
+        jp = story_site_tree(self.source, "jp/", shared_ui=True)
         hashes, metadata = companions.verify(self.source)
         revision = companions.stage(self.store, self.source)
         self.assertEqual(companions.restore(self.store, revision), (hashes, metadata))
         self.assertEqual(metadata["roots"], ["jp/stories.json", "stories.json"])
         self.assertEqual(metadata["counts"]["stories"], 2)
         self.assertEqual(metadata["counts"]["models"], 2)
-        self.assertEqual(sum(name.startswith("assets/") for name in hashes), 19)
-        self.assertEqual(sum(name.startswith("jp/assets/") for name in hashes), 19)
+        self.assertEqual({name for name in hashes if name.startswith("assets/")}, tw)
+        self.assertEqual({name for name in hashes if name.startswith("jp/assets/")}, jp)
 
     def test_story_roots_reject_cross_root_asset_refs_and_jp_orphans(self):
         with tempfile.TemporaryDirectory(dir=self.base) as tmp:
@@ -640,6 +905,34 @@ class CompanionTests(unittest.TestCase):
             lock.write_bytes(data)
             with self.assertRaises(CompanionError):
                 locked_source(lock, digest(data))
+
+    def test_prepare_merges_independently_verified_companion_closures(self):
+        stories = self.base / "stories-input"
+        songs = self.base / "songs-input"
+        puzzle = self.base / "puzzle-input"
+        for root in (stories, songs, puzzle):
+            root.mkdir()
+        story_site_tree(stories)
+        songs_tree(songs)
+        puzzle_tree(puzzle)
+        output = self.base / "merged-output"
+        metadata = prepare(output, sources=[stories, songs, puzzle])
+        self.assertEqual(set(metadata["families"]), {"story_site", "songs", "slidepuzzle"})
+        self.assertEqual(companions.verify(output)[1], metadata)
+
+    def test_prepare_rejects_conflicting_paths_across_companion_closures(self):
+        first, second = self.base / "ui-first", self.base / "ui-second"
+        first.mkdir()
+        second.mkdir()
+        story_site_tree(first)
+        story_site_tree(second)
+        write(second, "story/index.html", b"<html>different verified player page</html>")
+        companions.verify(first)
+        companions.verify(second)
+        output = self.base / "conflicting-merge"
+        with self.assertRaisesRegex(CompanionError, "Conflicting companion files"):
+            prepare(output, sources=[first, second])
+        self.assertFalse(output.exists())
 
     def test_module_cli_is_offline_and_reports_counts(self):
         ui_tree(self.source)

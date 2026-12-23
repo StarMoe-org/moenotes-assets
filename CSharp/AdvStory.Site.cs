@@ -7,7 +7,7 @@ namespace MoenotesAssets;
 public static partial class AdvStory
 {
     public sealed record ManifestOptions(string Language = "ja", bool Audio = false, string? AudioFormat = null,
-        string Fonts = "open", string? Region = null);
+        string Fonts = "open", string? Region = null, string[]? Regions = null);
 
     public static bool NeedsMotionSync(Episode episode) => episode.Commands.Any(c => (string)c["cmd"]! == "Talk" &&
         Truthy(c.Get("TargetName")) && Truthy(c.Get("VoiceIDs")) && !Truthy(c.Get("IgnoreLipSync")) && !Truthy(c.Get("IgnoreData")));
@@ -26,13 +26,22 @@ public static partial class AdvStory
             .Concat((initializeAndFinalize ?? []).Select(c => CommandName(UnityTree.Long(c["Command"])))).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
         return new()
         {
-            ["advId"] = episode.AdvId, ["asset"] = episode.Asset, ["sheetName"] = Clone(episode.Master.Get("_sheetName", "")),
-            ["playbackMode"] = Clone(episode.Master.Get("_playbackMode", 0L)), ["titles"] = titles,
-            ["groups"] = Clone(groups ?? []), ["commands"] = commands, ["commandCount"] = (long)episode.Commands.Length,
-            ["language"] = language, ["languages"] = LanguageCodes.Where(offered.Contains).ToArray(),
+            ["advId"] = episode.AdvId,
+            ["asset"] = episode.Asset,
+            ["sheetName"] = Clone(episode.Master.Get("_sheetName", "")),
+            ["playbackMode"] = Clone(episode.Master.Get("_playbackMode", 0L)),
+            ["titles"] = titles,
+            ["groups"] = Clone(groups ?? []),
+            ["commands"] = commands,
+            ["commandCount"] = (long)episode.Commands.Length,
+            ["language"] = language,
+            ["languages"] = LanguageCodes.Where(offered.Contains).ToArray(),
         };
     }
 
+    internal static bool IsClipMarker(PyObject command) => command.Get("cmd") as string == "Clip" &&
+        (command.Get("VideoID") is null or 0 or 0L) &&
+        string.Equals(command.Get("Parameter3") as string, "SkipClipTarget", StringComparison.OrdinalIgnoreCase);
     /// <summary>Builds the StorySession file index; media document paths are supplied only when their exporters ran.</summary>
     public static PyObject BuildStoryIndex(Episode episode, PyObject models, PyObject audio, PyObject? mediaPaths = null)
     {
@@ -67,7 +76,10 @@ public static partial class AdvStory
         var requiredMedia = new HashSet<string>(StringComparer.Ordinal);
         foreach (var command in episode.Commands)
         {
-            if (Truthy(command.Get("IgnoreData"))) continue;
+            if (Truthy(command.Get("IgnoreData")) || IsClipMarker(command)) continue;
+            // Empty targets close the current frame/still or clear the active post effect.
+            if (command.Get("cmd") as string is "Frame" or "Still" or "PostEffect" &&
+                string.IsNullOrWhiteSpace(command.Get("TargetAssetName") as string)) continue;
             switch (command.Get("cmd") as string)
             {
                 case "Frame": requiredMedia.Add("frames"); break;
@@ -87,11 +99,20 @@ public static partial class AdvStory
             Require(media[field] is string, $"Story command requires an exported {field}.json logical file");
         return new PyObject
         {
-            ["advId"] = episode.AdvId, ["episode"] = "episode.json", ["scene"] = "scene.json", ["ui"] = "ui/ui.json",
-            ["models"] = modelRefs, ["audio"] = audioRefs,
-            ["frames"] = media["frames"], ["effects"] = media["effects"], ["postEffects"] = media["postEffects"],
-            ["stills"] = media["stills"], ["talkWindows"] = media["talkWindows"], ["chat"] = media["chat"],
-            ["videos"] = media["videos"], ["crilips"] = null,
+            ["advId"] = episode.AdvId,
+            ["episode"] = "episode.json",
+            ["scene"] = "scene.json",
+            ["ui"] = "ui/ui.json",
+            ["models"] = modelRefs,
+            ["audio"] = audioRefs,
+            ["frames"] = media["frames"],
+            ["effects"] = media["effects"],
+            ["postEffects"] = media["postEffects"],
+            ["stills"] = media["stills"],
+            ["talkWindows"] = media["talkWindows"],
+            ["chat"] = media["chat"],
+            ["videos"] = media["videos"],
+            ["crilips"] = null,
         };
     }
 
@@ -132,15 +153,32 @@ public static partial class AdvStory
         Require(commands is IList commandList && commandList.Cast<object?>().All(c => c is string), "Invalid story command requirements");
         var result = new PyObject
         {
-            ["format"] = ManifestFormat, ["root"] = options.Region == null ? "../" : "../../", ["models"] = refs,
-            ["advId"] = advId, ["story"] = Clone(story), ["language"] = options.Language,
-            ["audio"] = options.Audio, ["audioFormat"] = options.Audio ? options.AudioFormat : null, ["fonts"] = options.Fonts,
-            ["requires"] = new PyObject { ["commands"] = ((IList)commands!).Cast<string>().Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray(),
-                ["cubismCore"] = true, ["motionSync"] = motionSync },
-            ["files"] = common, ["languages"] = per,
+            ["format"] = ManifestFormat,
+            ["root"] = options.Region == null ? "../" : "../../",
+            ["models"] = refs,
+            ["advId"] = advId,
+            ["story"] = Clone(story),
+            ["language"] = options.Language,
+            ["audio"] = options.Audio,
+            ["audioFormat"] = options.Audio ? options.AudioFormat : null,
+            ["fonts"] = options.Fonts,
+            ["requires"] = new PyObject
+            {
+                ["commands"] = ((IList)commands!).Cast<string>().Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray(),
+                ["cubismCore"] = true,
+                ["motionSync"] = motionSync
+            },
+            ["files"] = common,
+            ["languages"] = per,
         };
         if (host != null) result["host"] = Clone(host);
         if (options.Region != null) result["regions"] = new[] { options.Region };
+        if (options.Regions is { } regions)
+        {
+            Require(options.Region == null && regions.Length > 0 && regions.All(SafeToken) &&
+                regions.Distinct(StringComparer.Ordinal).Count() == regions.Length, "Invalid story regions");
+            result["regions"] = regions.ToArray();
+        }
         return result;
     }
     static bool SafeToken(string value) => value.Length is > 0 and <= 64 && value.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-');

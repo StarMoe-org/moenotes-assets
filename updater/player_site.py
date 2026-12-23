@@ -126,8 +126,8 @@ def _check_references(read, kind, doc):
         raise IntegrityError(f"Invalid {kind} entry document: {error}") from error
 
 
-def _apk_data_files(read, exists, hashes):
-    manifest = "apk-data/apk.json"
+def _apk_data_files(read, exists, hashes, prefix):
+    manifest = prefix + "apk.json"
     if not exists(manifest):
         return 0
     try:
@@ -144,7 +144,7 @@ def _apk_data_files(read, exists, hashes):
                 or not isinstance(doc.get("resources"), dict) or not isinstance(doc.get("shaders"), list)):
             raise IntegrityError("Invalid APK-derived data manifest")
         apk_sha = checked_hash(apk.get("sha256"))
-        source_manifest = "apk-data/source.json"
+        source_manifest = prefix + "source.json"
         if not exists(source_manifest):
             raise IntegrityError("APK-derived source provenance is missing")
         source_data = read(source_manifest)
@@ -171,7 +171,7 @@ def _apk_data_files(read, exists, hashes):
         def shader_file(relative):
             if not isinstance(relative, str) or "\\\\" in relative or relative.startswith("/"):
                 raise IntegrityError("Invalid APK shader path")
-            path = "apk-data/shaders/" + relative
+            path = prefix + "shaders/" + relative
             try:
                 _validate_key(path)
             except ValueError as error:
@@ -279,7 +279,7 @@ def _verify(read, exists):
                 raise IntegrityError(f"Mismatched byte count: {name}")
             _check_references(read, kind, doc)
         counts[kind] = len(seen)
-    apk_files = _apk_data_files(read, exists, hashes)
+    apk_files = sum(_apk_data_files(read, exists, hashes, prefix) for prefix in ("apk-data/", "apk-data/jp/"))
     if apk_files:
         counts["apk_data"] = apk_files
     if not any(counts.values()):

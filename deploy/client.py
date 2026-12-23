@@ -17,8 +17,8 @@ class DeployError(RuntimeError):
     """A local or remote deployment step failed."""
 
 
-DEFAULT_MAX_FILES = 100_000
-DEFAULT_MAX_BYTES = 150 * 1024 * 1024 * 1024
+DEFAULT_MAX_FILES = 500_000
+DEFAULT_MAX_BYTES = 300 * 1024 * 1024 * 1024
 
 
 def _revision(value: str) -> str:
@@ -29,10 +29,16 @@ def _revision(value: str) -> str:
 
 def _run(command: list[str], *, quiet: bool = False) -> subprocess.CompletedProcess:
     try:
-        return subprocess.run(command, check=True, text=True, stdout=subprocess.PIPE if quiet else None)
+        return subprocess.run(command, check=True, text=True,
+                              stdout=subprocess.PIPE if quiet else None,
+                              stderr=subprocess.PIPE if quiet else None)
     except FileNotFoundError as error:
         raise DeployError(f"required command is not installed: {command[0]}") from error
     except subprocess.CalledProcessError as error:
+        detail = (error.stderr or error.stdout or "").strip()
+        if detail:
+            tail = " | ".join(line.strip() for line in detail.splitlines() if line.strip())[-600:]
+            raise DeployError(f"command failed with exit code {error.returncode}: {command[0]} ({tail})") from error
         raise DeployError(f"command failed with exit code {error.returncode}: {command[0]}") from error
 
 

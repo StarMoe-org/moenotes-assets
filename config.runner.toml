@@ -5,18 +5,21 @@ region = "tw"
 cdn_root = "https://cdn.example.invalid"
 locale = "zh-Hant"
 bili_version = "main"
-downloads = 16
-workers = 6
-videos = 2
-ffmpeg_threads = 8
+downloads = 32
+workers = 16 # Matches 16-core CNB runner; can be overridden via MOENOTES_ASSET_WORKERS.
+videos = 4
+ffmpeg_threads = 2
 queue_limit = 256
 max_keys = 200000
-temp_bytes = 34359738368
-input_bytes = 4294967296
-output_bytes = 8589934592
-expanded_bytes = 8589934592
+# Each export reserves its input set plus output_bytes + 2 * expanded_bytes.
+# 64 GiB of disk budget can admit eight jobs even at the 2 GiB dependency limit.
+temp_bytes = 68719476736
+input_bytes = 2147483648
+output_bytes = 2147483648
+expanded_bytes = 2147483648
 memory_threshold = 33554432
-worker_memory_bytes = 4294967296
+# Sampled per C# worker; leave room for FFmpeg, the coordinator and packaging.
+worker_memory_bytes = 1342177280
 worker_timeout_secs = 3600
 download_timeout_secs = 300
 ffmpeg = "ffmpeg"

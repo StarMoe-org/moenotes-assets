@@ -139,7 +139,9 @@ public sealed class ModelSiteTests
         var apk = Path.Combine(dir.Path, "base.apk");
         await using var service = new AssetService(new Config
         {
-            DataDir = Path.Combine(dir.Path, "data"), Apk = apk, CdnRoot = "https://cdn.example.invalid/prod"
+            DataDir = Path.Combine(dir.Path, "data"),
+            Apk = apk,
+            CdnRoot = "https://cdn.example.invalid/prod"
         });
         var stamp = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
         foreach (var bytes in new[] { "one"u8.ToArray(), "two"u8.ToArray() })
@@ -151,7 +153,8 @@ public sealed class ModelSiteTests
             Directory.CreateDirectory(cached);
             File.WriteAllText(Path.Combine(cached, ApkData.Manifest), new JsonObject
             {
-                ["format"] = ApkData.Format, ["apk"] = new JsonObject { ["sha256"] = hash }
+                ["format"] = ApkData.Format,
+                ["apk"] = new JsonObject { ["sha256"] = hash }
             }.ToJsonString());
             Assert.Equal((cached, hash), await service.EnsureApkData(CancellationToken.None));
             Assert.Equal((cached, hash), await service.EnsureApkData(CancellationToken.None));

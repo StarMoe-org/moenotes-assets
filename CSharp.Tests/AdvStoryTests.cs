@@ -83,9 +83,17 @@ public sealed class AdvStoryTests
     {
         var command = new PyObject
         {
-            ["Index"] = 7L, ["Command"] = 999L, ["VoiceIDs"] = new List<object?> { 5L, 6L }, ["AdvTextID"] = 8L,
-            ["zero"] = 0L, ["false"] = false, ["empty"] = "", ["none"] = null,
-            ["emptyList"] = new List<object?>(), ["emptyObject"] = new PyObject(), ["keep"] = "yes",
+            ["Index"] = 7L,
+            ["Command"] = 999L,
+            ["VoiceIDs"] = new List<object?> { 5L, 6L },
+            ["AdvTextID"] = 8L,
+            ["zero"] = 0L,
+            ["false"] = false,
+            ["empty"] = "",
+            ["none"] = null,
+            ["emptyList"] = new List<object?>(),
+            ["emptyObject"] = new PyObject(),
+            ["keep"] = "yes",
         };
         var shards = Shards(
             text: Shard(Row(8, ("_japanese", "日本語"), ("_english", "English"), ("_traditionalChinese", "繁體"), ("_simplifiedChinese", "简体"), ("_korean", "한국어"))),
@@ -242,6 +250,26 @@ public sealed class AdvStoryTests
     }
 
     [Fact]
+    public void StoryManifestRejectsShadowingButAllowsPerLanguageUi()
+    {
+        using var temp = new TempDirectory();
+        var writer = new AdvStory.SiteWriter(temp.Path);
+        var commonUi = writer.PutJson("ui/ui.json", new PyObject { ["language"] = "ja", ["nodes"] = new List<object?>() });
+        var englishUi = writer.PutJson("ui/en-ui.json", new PyObject { ["language"] = "en", ["nodes"] = new List<object?>() });
+        var story = new PyObject { ["advId"] = 123L, ["commands"] = Array.Empty<object?>() };
+        var files = new PyObject { ["ui/ui.json"] = commonUi, ["episode.json"] = commonUi };
+        var languages = new PyObject
+        {
+            ["ja"] = new PyObject { ["files"] = new PyObject { ["ui/ui.json"] = commonUi } },
+            ["en"] = new PyObject { ["files"] = new PyObject { ["ui/ui.json"] = englishUi } },
+        };
+        Assert.Throws<InvalidDataException>(() => AdvStory.BuildManifest(123, story, files, languages));
+        var manifest = AdvStory.BuildManifest(123, story, new PyObject { ["episode.json"] = commonUi }, languages);
+        var english = UnityTree.Obj(UnityTree.Obj(manifest["languages"])["en"]);
+        Assert.Equal(englishUi["asset"], UnityTree.Obj(UnityTree.Obj(english["files"])["ui/ui.json"]).Get("asset"));
+    }
+
+    [Fact]
     public void StoryIndexUsesThePlayerLogicalFilesAndRejectsUnsafeReferences()
     {
         var episode = AdvStory.Parse(123, "story/123.json", Array.Empty<object?>(), Shards(), _ => true);
@@ -259,7 +287,7 @@ public sealed class AdvStoryTests
             Assert.Null(index[name]);
         Assert.Throws<InvalidDataException>(() => AdvStory.BuildStoryIndex(episode, new PyObject(), new PyObject(),
             new PyObject { ["frames"] = "../escape.json" }));
-        var frameEpisode = episode with { Commands = [new PyObject { ["cmd"] = "Frame" }] };
+        var frameEpisode = episode with { Commands = [new PyObject { ["cmd"] = "Frame", ["TargetAssetName"] = "panel" }] };
         Assert.Contains("frames.json", Assert.Throws<InvalidDataException>(() => AdvStory.BuildStoryIndex(
             frameEpisode, new PyObject(), new PyObject())).Message);
     }

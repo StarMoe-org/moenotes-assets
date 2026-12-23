@@ -24,7 +24,11 @@ from .storage import LocalStore, S3Store
 def main():
     parser = argparse.ArgumentParser(description="Build shared assets and nnnotes music data in isolation.")
     parser.add_argument("--scope", choices=("jackets", "scores", "all", "assets"), default="jackets",
-                        help="all includes jackets, scores, replay/deck and every supported general catalog asset")
+                        help="all includes jackets, scores, supported general catalog assets and the player by default")
+    parser.add_argument("--skip-stories", action="store_true",
+                        help="Defer story assets and skip player story production (scope all)")
+    parser.add_argument("--skip-player", action="store_true",
+                        help="Build and verify selected language data without staging the multi-region player (scope all)")
     parser.add_argument("--asset", nargs=3, action="append", metavar=("CONVERTER", "PREFIX", "KEY"),
                         help="Repeat to select desired keys for --scope assets (image/text/audio/video/cri)")
     parser.add_argument("--master-root", help="MasterData sync HTTPS root or local mirror with index.json (scores/all)")
@@ -54,6 +58,13 @@ def main():
         parser.error("--recommend-engine needs --replay-engine")
     if (args.scope == "assets") != bool(args.asset):
         parser.error("--scope assets requires --asset and vice versa")
+    if args.scope != "all" and (args.skip_stories or args.skip_player):
+        parser.error("--skip-stories and --skip-player need --scope all")
+    if args.scope == "all" and not args.skip_player:
+        if args.language and set(args.language) != SOURCES.keys():
+            parser.error("Player build requires all five languages; use --skip-player for a language-only build")
+        if args.store is None:
+            parser.error("Player build requires a local --store")
     if args.asset:
         try:
             selected = selection(args.asset)
@@ -87,7 +98,7 @@ def main():
     if args.scope in ("jackets", "all"):
         pipelines.append(Updater(store, JacketEncoder(), verify=args.verify, allow_tw_ja=args.allow_tw_ja))
     if args.scope == "all":
-        pipelines.append(CatalogAssetUpdater(store, verify=args.verify))
+        pipelines.append(CatalogAssetUpdater(store, verify=args.verify, skip_stories=args.skip_stories))
     if args.scope in ("scores", "all"):
         deck = musicdata.Deck(aptitude=args.gekisou_aptitude, cache=args.stats_cache) if args.deck else None
         replay = Replay(deck, args.replay_engine, args.recommend_engine) if args.replay else None
@@ -98,7 +109,7 @@ def main():
         report = scores.replay(args.language)
     else:
         after_prepare = None
-        if args.scope == "all":
+        if args.scope == "all" and not args.skip_player:
             apk_data = os.environ.get("MOENOTES_PLAYER_APK_DATA")
             if not apk_data or not Path(apk_data).is_dir():
                 parser.error("--scope all requires verified MOENOTES_PLAYER_APK_DATA")
@@ -110,7 +121,8 @@ def main():
             if not player_source or not Path(player_source).is_dir() or not player_commit:
                 parser.error("--scope all requires pinned MOENOTES_PLAYER_SOURCE and MOENOTES_PLAYER_COMMIT")
             def after_prepare(source):
-                player = build_player(source, store, apk_data, player_source, player_commit)
+                player = build_player(source, store, apk_data, player_source, player_commit,
+                                      skip_stories=args.skip_stories)
                 return dict(player_revision=player["revision"], companions_revision=player["companions_revision"],
                             player_charts=player["charts"], player_models=player["models"], player_apk_data=player["apk_data"],
                             player_stories=player["stories"], player_story_models=player["story_models"])

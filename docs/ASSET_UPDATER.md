@@ -12,6 +12,8 @@
 
 `--scope` 默认值为 `jackets`。`--scope all` 合并 `jackets`、`scores` 和五个规范来源 Catalog 中所有可转换的通用资源；曲绘和谱面键由专用管线负责，不重复导出。每个唯一 Catalog 键都会进入已发布、专用管线委派或按原因跳过的清单；未映射的 C# 支持类型会阻断构建。普通组卡统计还需 `--deck`，激奏适性还需 `--gekisou-aptitude`。`--stats-cache` 指定模型本地缓存，与发布存储中的检查点分开管理。
 
+CNB 发布使用 `--skip-stories`：已识别的剧情专属资源记为 `story_deferred`，不转码；仍构建普通音视频、3D 谱面、Live2D 和歌曲页。通用资源的缓存未命中项每批最多 8 个，由同一个 C# 进程按 worker、下载和临时空间预算并行处理。单语构建可在独立存储用 `--scope all --language zh-cn --skip-stories --skip-player --replay --verify`，不构建五语播放器，也不切换对外发布指针。
+
 | 资源或场景 | 已有实现 | 距离统一发布还缺什么 |
 | --- | --- | --- |
 | 曲绘 | `Image/Jacket/`、PNG/WebP、音乐缩略图、跨语言复用 | 本地路径已验证，线上挂载待验收 |
@@ -214,7 +216,7 @@ python -B -m updater.site --store "$store" --output "$combined"
 | KR | `ko-kr/` | `kr/ko/` | `music/ko-kr` |
 | JP | `ja-jp/` | `jp/ja/` | `music/ja-jp` |
 
-`music` 按语言列出站点，`servers` 按服选择音乐目录。TW 优先简中，只有繁中时使用繁中。主站 `PUBLIC_ASSET_API` 对应版本前缀，`PUBLIC_ASSET_LOCALE_PATHS=true` 启用图片语言路径。谱面、曲绘、音视频在同服缺少当前界面语言时可用该服已有来源，保留明确存在的语言版本。脚本及其他语言图片不补跨语言别名。JP 只用 `jp/ja`。同路径的相同文件合并，内容不一致或大小写冲突会中止导出。此目录只提供导出的静态文件，不包含主站资源浏览 API。主站现有音乐配置仍只有国际服和 JP 两个入口，独立的 EN、KR 目录需要调用方显式选择。
+`music` 按语言列出站点，`servers` 按服选择音乐目录。TW 优先简中，只有繁中时使用繁中。主站 `PUBLIC_ASSET_API` 对应版本前缀，`PUBLIC_ASSET_LOCALE_PATHS=true` 启用图片语言路径。谱面、曲绘、音视频在同服缺少当前界面语言时可用该服已有来源，保留明确存在的语言版本。脚本及其他语言图片不补跨语言别名。JP 只用 `jp/ja`。同路径的相同文件合并，内容不一致或大小写冲突会中止导出。该目录不提供旧资源浏览 HTTP API；静态资产浏览器使用 `browser/index.json` 选择 Catalog 快照，并从 `browser/<语言>.json` 读取校验过的资源路径、类型、依赖和文件摘要。主站现有音乐配置仍只有国际服和 JP 两个入口，独立的 EN、KR 目录需要调用方显式选择。
 
 #### 可选的播放器站点
 

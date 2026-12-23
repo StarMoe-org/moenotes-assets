@@ -88,41 +88,6 @@ public sealed partial class AssetService
         return master["MasterText"].Select(item => item?.AsObject()).FirstOrDefault(text => text != null && JsonNode.DeepEquals(text["_id"], id))?.DeepClone().AsObject();
     }
 
-    private async Task<string?> ProductionDefaultTransition(ChartSource source, CancellationToken token)
-    {
-        if (!source.Catalog.Keys.ContainsKey(AdvStory.PlayerSettingsKey)) return null;
-        var target = source.Catalog.Target(AdvStory.PlayerSettingsKey);
-        Require(target.ResourceType == "UnityEngine.TextAsset", $"Invalid AdvPlayerSettings type {source.Region}/{source.Snapshot.Locale}");
-        var locations = new Dictionary<uint, Location>();
-        AddStoryBundles(source.Catalog, AdvStory.PlayerSettingsKey, locations);
-        var bytes = await RunPlayerJsonWorker(source, target, [.. locations.Values.OrderBy(l => l.Id)], null, null, token);
-        var document = JsonNode.Parse(bytes) ?? throw new InvalidDataException("Invalid AdvPlayerSettings document");
-        var preferred = new List<string>(); var candidates = new List<string>();
-        CollectTransitionNames(document, false, preferred, candidates);
-        var found = preferred.Count > 0 ? preferred.Distinct(StringComparer.Ordinal).ToArray() : candidates.Distinct(StringComparer.Ordinal).ToArray();
-        Require(found.Length == 1, $"Missing or ambiguous AdvPlayerSettings default transition {source.Region}/{source.Snapshot.Locale}");
-        return AdvStory.RequirePath(found[0]);
-    }
-
-    private static void CollectTransitionNames(JsonNode? node, bool inDefault, List<string> preferred, List<string> candidates)
-    {
-        if (node is JsonObject obj)
-        {
-            foreach (var (name, value) in obj)
-            {
-                var isDefault = inDefault || name.Contains("default", StringComparison.OrdinalIgnoreCase);
-                if (name.Contains("transition", StringComparison.OrdinalIgnoreCase) && value is JsonValue scalar && scalar.TryGetValue<string>(out var text) && !string.IsNullOrWhiteSpace(text))
-                {
-                    candidates.Add(text);
-                    if (isDefault) preferred.Add(text);
-                }
-                CollectTransitionNames(value, isDefault, preferred, candidates);
-            }
-        }
-        else if (node is JsonArray array)
-            foreach (var value in array) CollectTransitionNames(value, inDefault, preferred, candidates);
-    }
-
     private async Task<byte[]> RunPlayerJsonWorker(ChartSource source, Location target, Location[] locations, string? mode,
         AdvStory.WorkerContext? adv, CancellationToken token)
     {
@@ -175,14 +140,16 @@ public sealed partial class AssetService
     }
 
     private async Task<PlayerStoryResourceExport> ExportPlayerStoryResource(ChartSource source,
-        AdvStory.Resource resource, CancellationToken token)
+        AdvStory.Resource resource, string apkData, CancellationToken token)
     {
         Require(resource.Present, $"Story resource closure is missing {resource.Kind}/{resource.Address}");
         var target = source.Catalog.Target(resource.Address);
         var locations = PlayerStoryResourceLocations(source, resource);
         Require(locations.Sum(location => location.Options?.Size ?? long.MaxValue) <= Config.ExpandedBytes,
             $"Story resource dependency set budget {resource.Kind}/{resource.Address}");
-        using var reservation = await Budget.ReserveAsync(locations.Sum(location => location.Options!.Size) + Config.InputBytes + Config.ExpandedBytes, token);
+        var videoBudget = resource.Kind == "video" ? Config.OutputBytes : 0L;
+        using var reservation = await Budget.ReserveAsync(checked(locations.Sum(location => location.Options!.Size) +
+            Config.InputBytes + Config.ExpandedBytes + videoBudget), token);
         var leases = new List<SharedWork<Download>.Lease>();
         var stage = Path.Combine(Config.DataDir, "tmp", "player-story-resource-" + Guid.NewGuid().ToString("N"));
         try
@@ -196,24 +163,23 @@ public sealed partial class AssetService
             try
             {
                 if (updaterSession != null) Interlocked.Increment(ref updaterSession.Extractions);
-                var sceneKind = resource.Kind is "stage" or "still" or "frame" or "effect" or "posteffect" or
-                    "timeline" or "chatwindow" or "chaticon" or "talkwindow" or "transition";
+                var sceneKind = resource.Kind is not ("audio" or "video");
                 files = await Processes.Worker(new(Config.ForSnapshot(source.Snapshot), target,
                     leases.Select(lease => lease.Value.Input).ToArray(), output,
-                    Mode: sceneKind ? "adv-scene" : null), stage, token);
+                    Mode: sceneKind ? "adv-scene" : null, ApkData: sceneKind ? apkData : null), stage, token);
+                if (resource.Kind == "video")
+                    files = await PrepareStoryVideoAsync(Config.ForSnapshot(source.Snapshot), output, files, token);
             }
             finally { workers.Release(); }
             Require(files.Length > 0, $"Story resource produced no artifacts {resource.Kind}/{resource.Address}");
             var artifacts = new List<PlayerStoryArtifact>(files.Length);
             foreach (var file in files)
             {
-                var nestedPng = IsRuntimePngArtifact(file.Name);
-                Require(file.Bytes > 0 && file.Name.Length > 0 &&
-                    (nestedPng || file.Name == Path.GetFileName(file.Name) && !file.Name.Contains('/') && !file.Name.Contains('\\')) &&
-                    file.Name is not "." and not "..",
-                    $"Invalid story resource artifact {resource.Kind}/{resource.Address}");
-                if (nestedPng) Require(file.MediaType == "image/png",
-                    $"Invalid story resource PNG MIME {resource.Kind}/{resource.Address}/{file.Name}");
+                var name = AdvStory.RequirePath(file.Name);
+                var nestedPng = IsRuntimePngArtifact(name);
+                Require(file.Bytes > 0 && !string.IsNullOrWhiteSpace(file.Label) &&
+                    IsStoryArtifact(resource.Kind, name, file.MediaType),
+                    $"Invalid story resource artifact {resource.Kind}/{resource.Address}/{name}");
                 var path = Path.GetFullPath(Path.Combine(output, file.Name.Replace('/', Path.DirectorySeparatorChar)));
                 var outputRoot = Path.GetFullPath(output) + Path.DirectorySeparatorChar;
                 Require(path.StartsWith(outputRoot, StringComparison.OrdinalIgnoreCase) && File.Exists(path) &&
@@ -237,28 +203,30 @@ public sealed partial class AssetService
     }
 
     private async Task<PlayerStoryResourceExport[]> ExportPlayerStoryResources(ChartSource source,
-        AdvStory.Resource[] resources, CancellationToken token)
+        AdvStory.Resource[] resources, string apkData, CancellationToken token)
     {
         var exports = new List<PlayerStoryResourceExport>();
         foreach (var resource in resources)
         {
             Require(resource.Present, $"Story resource closure is missing {resource.Kind}/{resource.Address}");
             if (resource.Kind == "live2d") continue;
-            exports.Add(await ExportPlayerStoryResource(source, resource, token));
+            exports.Add(await ExportPlayerStoryResource(source, resource, apkData, token));
         }
         return [.. exports];
     }
 
-    private async Task<PlayerStoryDocument> BuildPlayerStoryDocument(PlayerStoryPlan plan, string? defaultTransition, CancellationToken token)
+    private async Task<PlayerStoryDocument> BuildPlayerStoryDocument(PlayerStoryPlan plan, StorySettings settings, CancellationToken token)
     {
         var context = new AdvStory.WorkerContext(plan.AdvId, plan.Asset, plan.PresentKeys, plan.Master, plan.Title,
             [.. plan.Source.Master["MasterAdvChat"].Select(node => node?.DeepClone().AsObject() ?? throw new InvalidDataException("Invalid MasterAdvChat row"))],
-            defaultTransition, plan.ShardInternals);
+            settings.DefaultTransition, plan.ShardInternals);
         var bytes = await RunPlayerJsonWorker(plan.Source, plan.Target, plan.Locations, "adv", context, token);
         var parsed = UnityTree.Obj(PyJson.Parse(bytes));
         var episode = AddStoryAudioResources(ParsePlayerStory(parsed), plan.Source.Catalog.Keys.ContainsKey);
+        if (episode.Commands.Any(c => !UnityTree.Truthy(c.Get("IgnoreData")) && c.Get("cmd") as string == "Timeline"))
+            throw new InvalidDataException($"Story {episode.AdvId}: Timeline is unsupported by the pinned StorySession");
         ValidatePlayerStoryDocument(episode, requireResourceExports: false);
-        var exports = await ExportPlayerStoryResources(plan.Source, episode.Resources, token);
+        var exports = await ExportPlayerStoryResources(plan.Source, episode.Resources, settings.Apk.Directory, token);
         ValidatePlayerStoryDocument(episode, exports);
         return new(plan, episode, exports);
     }
@@ -277,68 +245,20 @@ public sealed partial class AssetService
 
     private static AdvStory.Episode AddStoryAudioResources(AdvStory.Episode episode, Func<string, bool> has)
     {
-        var resources = new List<AdvStory.Resource>(episode.Resources);
-        var seen = resources.Select(ResourceKey).ToHashSet(StringComparer.Ordinal);
-        void Add(string kind, string address)
+        // StorySession preloads episode.sounds, not TargetName (which often names a speaker).
+        var resources = episode.Resources.ToDictionary(ResourceKey, StringComparer.Ordinal);
+        foreach (var (id, value) in episode.Sounds)
         {
-            address = AdvStory.RequirePath(address);
-            var resource = new AdvStory.Resource(kind, address, has(address));
-            if (seen.Add(ResourceKey(resource))) resources.Add(resource);
+            var sound = UnityTree.Obj(value);
+            var sheetId = StoryId(sound.Get("_soundCueSheetID"));
+            if (sheetId == "0" || episode.Cuesheets.Get(sheetId) is not PyObject sheet ||
+                sheet.Get("_cueSheetName") is not string { Length: > 0 } name || name.Contains('/'))
+                throw new InvalidDataException($"Story {episode.AdvId} sound {id} has no valid cue sheet {sheetId}");
+            var address = "Cri/Sound/" + AdvStory.RequirePath(name);
+            var resource = new AdvStory.Resource("audio", address, has(address));
+            resources.TryAdd(ResourceKey(resource), resource);
         }
-        void AddCueSheet(PyObject row)
-        {
-            var cueId = row.Get("_soundCueSheetID");
-            Require(cueId != null && StoryId(cueId) != "0", $"Story {episode.AdvId} audio row has no cue-sheet id");
-            Require(episode.Cuesheets.TryGetValue(StoryId(cueId), out var cue) && cue is PyObject,
-                $"Story {episode.AdvId} is missing referenced sound-cue shard row {StoryId(cueId)}");
-            var cueRow = (PyObject)cue!;
-            var sheet = cueRow.Get("_cueSheetName") as string;
-            Require(sheet is { Length: > 0 }, $"Story {episode.AdvId} audio cue-sheet row has no name");
-            Add("audio", "Cri/Sound/" + sheet);
-        }
-        bool AddAudioValue(object? value)
-        {
-            if (value is IList list)
-            {
-                var resolved = false;
-                foreach (var item in list) resolved |= AddAudioValue(item);
-                return resolved;
-            }
-            if (value is null) return false;
-            if (value is string text && !long.TryParse(text, System.Globalization.NumberStyles.Integer,
-                System.Globalization.CultureInfo.InvariantCulture, out _))
-            {
-                var address = text.StartsWith("Cri/", StringComparison.Ordinal) ? text : "Cri/Sound/" + text;
-                Add("audio", address); return true;
-            }
-            var id = StoryId(value);
-            if (id == "0") return false;
-            if (episode.Sounds.TryGetValue(id, out var sound) && sound is PyObject soundRow)
-            {
-                AddCueSheet(soundRow); return true;
-            }
-            if (episode.Cuesheets.TryGetValue(id, out var cue) && cue is PyObject cueRow && cueRow.Get("_cueSheetName") is string { Length: > 0 } sheet)
-            {
-                Add("audio", "Cri/Sound/" + sheet); return true;
-            }
-            throw new InvalidDataException($"Story {episode.AdvId} is missing referenced audio shard row {id}");
-        }
-        bool AudioField(string key) => key.Equals("VoiceIDs", StringComparison.OrdinalIgnoreCase) ||
-            (key.Contains("id", StringComparison.OrdinalIgnoreCase) &&
-                (key.Contains("voice", StringComparison.OrdinalIgnoreCase) || key.Contains("sound", StringComparison.OrdinalIgnoreCase) ||
-                 key.Contains("bgm", StringComparison.OrdinalIgnoreCase) || key.Equals("SeID", StringComparison.OrdinalIgnoreCase)));
-        foreach (var command in episode.Commands)
-        {
-            var commandName = command.Get("cmd") as string;
-            if (commandName is not ("Bgm" or "Se" or "Voice") && command.Get("VoiceIDs") is not IList { Count: > 0 }) continue;
-            var resolved = false;
-            foreach (var (key, value) in command)
-                if (AudioField(key)) resolved |= AddAudioValue(value);
-            foreach (var key in new[] { "TargetAssetName", "TargetName", "SoundName", "CueSheetName" })
-                if (command.Get(key) is string { Length: > 0 } name) resolved |= AddAudioValue(name);
-            Require(resolved, $"Story {episode.AdvId} has an unresolved audio resource closure for {commandName}");
-        }
-        return resources.Count == episode.Resources.Length ? episode : episode with { Resources = [.. resources] };
+        return episode with { Resources = [.. resources.OrderBy(p => p.Key, StringComparer.Ordinal).Select(p => p.Value)] };
     }
 
     private static string ResourceKey(AdvStory.Resource resource) => resource.Kind + "\0" + resource.Address;
@@ -353,15 +273,17 @@ public sealed partial class AssetService
         var text = episode.Text; var sounds = episode.Sounds; var cuesheets = episode.Cuesheets; var videos = episode.Videos;
         foreach (var command in episode.Commands)
         {
+            if (UnityTree.Truthy(command.Get("IgnoreData"))) continue;
             if (command.Get("AdvTextID") is { } textId && StoryId(textId) != "0")
                 Require(text.ContainsKey(StoryId(textId)), $"Story {episode.AdvId} is missing referenced text shard row {StoryId(textId)}");
             if (command.Get("VoiceIDs") is IList voiceIds)
                 foreach (var voiceId in voiceIds)
                     Require(sounds.ContainsKey(StoryId(voiceId)), $"Story {episode.AdvId} is missing referenced sound shard row {StoryId(voiceId)}");
             var commandName = command.Get("cmd") as string;
-            if (commandName is "Bgm" or "Se" or "Voice" || command.Get("VoiceIDs") is IList { Count: > 0 })
-                Require(episode.Resources.Any(resource => resource.Kind == "audio"),
-                    $"Story {episode.AdvId} has an unresolved audio resource closure");
+            var soundId = commandName switch { "Bgm" => command.Get("BgmID"), "Se" => command.Get("SeID"), _ => null };
+            if (soundId != null && UnityTree.Long(soundId) > 0)
+                Require(sounds.ContainsKey(StoryId(soundId)), $"Story {episode.AdvId} is missing referenced sound shard row {soundId}");
+            if (AdvStory.IsClipMarker(command)) continue;
             if (commandName is "Movie" or "Clip")
             {
                 var videoId = command.Get("VideoID");
@@ -369,8 +291,8 @@ public sealed partial class AssetService
                 Require(videos.TryGetValue(StoryId(videoId), out var video) && video is PyObject row && row.Get("_assetName") is string { Length: > 0 },
                     $"Story {episode.AdvId} is missing referenced video shard row {StoryId(videoId)}");
             }
-            if (commandName is "ChatWindow" or "ChatTalk" or "ChatStamp")
-                Require(command.Get("TargetChatID") is { } chatId && StoryId(chatId) != "0",
+            if (commandName is "ChatTalk" or "ChatStamp")
+                Require(command.Get("TargetChatID") is { } chatId && UnityTree.Long(chatId) > 0,
                     $"Story {episode.AdvId} has a chat command without a MasterAdvChat id");
         }
         foreach (var (_, value) in sounds)
@@ -379,7 +301,10 @@ public sealed partial class AssetService
             Require(cuesheets.ContainsKey(StoryId(cueId)), $"Story {episode.AdvId} is missing referenced sound-cue shard row {StoryId(cueId)}");
         }
         var seen = new HashSet<string>(StringComparer.Ordinal);
-        var exportMap = exports?.ToDictionary(item => ResourceKey(item.Resource), StringComparer.Ordinal);
+        var exportMap = new Dictionary<string, PlayerStoryResourceExport>(StringComparer.Ordinal);
+        foreach (var export in exports ?? [])
+            Require(export.Resource.Present && exportMap.TryAdd(ResourceKey(export.Resource), export),
+                $"Story {episode.AdvId} has a missing or duplicate resource export {export.Resource.Address}");
         foreach (var resource in episode.Resources)
         {
             _ = AdvStory.RequirePath(resource.Address);
@@ -388,7 +313,7 @@ public sealed partial class AssetService
             Require(seen.Add(ResourceKey(resource)), $"Story {episode.AdvId} has duplicate resource {resource.Kind}/{resource.Address}");
             if (resource.Kind == "live2d" || !requireResourceExports) continue;
             PlayerStoryResourceExport? exported = null;
-            Require(exportMap != null && exportMap.TryGetValue(ResourceKey(resource), out exported),
+            Require(exportMap.TryGetValue(ResourceKey(resource), out exported),
                 $"Story {episode.AdvId} resource has no complete export {resource.Kind}/{resource.Address}");
             Require(exported != null && exported.Artifacts.Length > 0,
                 $"Story {episode.AdvId} resource has no complete export {resource.Kind}/{resource.Address}");
@@ -435,7 +360,7 @@ public sealed partial class AssetService
         {
             var artifact = item.Artifact;
             var name = AdvStory.RequirePath(artifact.Name);
-            Require(names.Add(name) && item.Bytes.LongLength == artifact.Bytes && artifact.Bytes > 0 &&
+            Require(IsStoryArtifact(kind, name, artifact.MediaType) && names.Add(name) && item.Bytes.LongLength == artifact.Bytes && artifact.Bytes > 0 &&
                 artifact.Sha256 == Convert.ToHexStringLower(SHA256.HashData(item.Bytes)),
                 $"Invalid story resource artifact descriptor {resource.Kind}/{resource.Address}/{name}");
             var stored = writer.Put(name.StartsWith("assets/", StringComparison.Ordinal)
@@ -446,15 +371,21 @@ public sealed partial class AssetService
                 $"Story resource artifact content address mismatch {resource.Kind}/{resource.Address}/{name}");
             artifacts.Add(new PyObject
             {
-                ["name"] = name, ["label"] = artifact.Label, ["mime"] = artifact.MediaType,
-                ["bytes"] = artifact.Bytes, ["sha256"] = artifact.Sha256, ["asset"] = stored["asset"],
+                ["name"] = name,
+                ["label"] = artifact.Label,
+                ["mime"] = artifact.MediaType,
+                ["bytes"] = artifact.Bytes,
+                ["sha256"] = artifact.Sha256,
+                ["asset"] = stored["asset"],
                 ["metadata"] = artifact.Metadata == null ? null : PyJson.Parse(JsonSerializer.SerializeToUtf8Bytes(artifact.Metadata))
             });
         }
         Require(artifacts.Count > 0, $"Story {resource.Kind}/{resource.Address} has no resource artifacts");
         return new PyObject
         {
-            ["kind"] = resource.Kind, ["address"] = resource.Address, ["present"] = resource.Present,
+            ["kind"] = resource.Kind,
+            ["address"] = resource.Address,
+            ["present"] = resource.Present,
             ["artifacts"] = artifacts
         };
     }
@@ -505,7 +436,8 @@ public sealed partial class AssetService
                 if (!File.Exists(Path.Combine(siteRoot, ModelSite.IndexFile))) CopyModelSiteProjection(root, siteRoot);
                 File.WriteAllBytes(Path.Combine(siteRoot, "charts.json"), ChartSite.Minify(new JsonObject
                 {
-                    ["format"] = ChartSite.Format, ["charts"] = new JsonArray()
+                    ["format"] = ChartSite.Format,
+                    ["charts"] = new JsonArray()
                 }));
             }
             var writer = new AdvStory.SiteWriter(siteRoot);
@@ -519,21 +451,29 @@ public sealed partial class AssetService
             foreach (var group in regional.GroupBy(document => document.Plan.AdvId).OrderBy(group => group.Key))
             {
                 var available = group.OrderBy(document => document.Plan.Source.Snapshot.Locale, StringComparer.Ordinal).ToArray();
-                var preferredLocale = region == "jp" ? "ja" : "zh-Hant";
-                var primary = available.FirstOrDefault(document => document.Plan.Source.Snapshot.Locale == preferredLocale) ?? available[0];
+                var primary = PrimaryStory(available);
                 var advId = group.Key;
                 foreach (var document in available) ValidatePlayerStoryDocument(document.Episode, document.ResourceExports ?? []);
                 var runtime = primary.Runtime ?? throw new InvalidDataException(
                     $"Story {advId} has no C# runtime producer output for {primary.Plan.Source.Region}/{primary.Plan.Source.Snapshot.Locale}");
-                var common = new PyObject
+                var episode = LocalizedStoryEpisode(primary.Episode, available);
+                var common = PutProductionStoryRuntimeArtifacts(writer, runtime);
+                var media = PutStoryMedia(primary, runtime, writer, common);
+                common["episode.json"] = writer.PutJson($"story/{advId}-episode.json", episode.Document());
+                common[$"story/{advId}.json"] = writer.PutJson($"story/{advId}.json", primary.Episode.Document());
+                common["scene.json"] = writer.PutJson("scene.json", runtime.Scene);
+                var uiCommon = common.ContainsKey("ui/ui.json");
+                var uiFiles = new Dictionary<string, PyObject>(StringComparer.Ordinal);
+                Require(runtime.UiByLocale.Count == 0 || runtime.UiByLocale.Keys.ToHashSet(StringComparer.Ordinal).SetEquals(ProductionStoryLanguages),
+                    $"Story {advId} has an incomplete set of localized UI documents");
+                foreach (var language in ProductionStoryLanguages)
                 {
-                    ["episode.json"] = writer.PutJson($"story/{advId}-episode.json", primary.Episode.Document()),
-                    [$"story/{advId}.json"] = writer.PutJson($"story/{advId}.json", primary.Episode.Document()),
-                    ["scene.json"] = writer.PutJson($"story/{advId}-scene.json", runtime.Scene),
-                    ["ui/ui.json"] = writer.PutJson($"story/{advId}-ui.json", runtime.Ui)
-                };
-                foreach (var (logicalPath, descriptor) in PutProductionStoryRuntimeArtifacts(writer, runtime))
-                    common[logicalPath] = descriptor;
+                    var localizedUi = runtime.UiByLocale.GetValueOrDefault(language) ?? runtime.Ui;
+                    uiFiles.Add(language, writer.PutJson("ui/ui.json", localizedUi));
+                }
+                // The player merges one group into common, but its validator rejects shadowing, even of identical data.
+                var sharedUi = uiFiles.Values.Select(PyJson.Dumps).Distinct(StringComparer.Ordinal).Count() == 1;
+                if (sharedUi) common["ui/ui.json"] = uiFiles[primary.Plan.Source.Snapshot.Locale];
                 var resourceDocuments = new Dictionary<string, byte[]>(StringComparer.Ordinal);
                 foreach (var document in available)
                 {
@@ -567,28 +507,32 @@ public sealed partial class AssetService
                         ["ui/fonts.json"] = writer.PutJson($"story/{advId}-{language}-fonts.json", fonts),
                         ["ui/languages.json"] = writer.PutJson($"story/{advId}-{language}-languages.json", languageDocument)
                     };
+                    if (!sharedUi) own["ui/ui.json"] = uiFiles[language];
                     languageGroups[language] = new PyObject { ["files"] = own };
                 }
 
+                long modelBytes = 0;
                 var modelRefs = new PyObject();
                 var runtimeModelRefs = new PyObject();
                 foreach (var document in available)
-                foreach (var resource in document.Episode.Resources)
-                {
-                    if (resource.Kind != "live2d") continue;
-                    Require(modelsByKey.TryGetValue(resource.Address, out var model), $"Story {advId} references a missing Live2D model {resource.Address}");
-                    var modelPath = Path.Combine(siteRoot, ModelSite.ModelsDir, model!.Id + ".json");
-                    Require(File.Exists(modelPath), $"Story {advId} references an unbuilt Live2D model {model.Id}");
-                    var modelManifest = JsonNode.Parse(File.ReadAllBytes(modelPath))?.AsObject() ?? throw new InvalidDataException("Invalid story model manifest");
-                    Require((string?)modelManifest["id"] == model.Id && (string?)modelManifest["key"] == resource.Address && modelManifest["files"]?[Live2DModel.Index] != null,
-                        $"Story {advId} references a mismatched Live2D model {resource.Address}");
-                    modelRefs[model.Id] = $"models/{model.Id}.json";
-                    if (runtimeModelRefs.TryGetValue(resource.Address, out var existingModel))
-                        Require((string?)existingModel == model.Id, $"Story {advId} maps a model address inconsistently {resource.Address}");
-                    else runtimeModelRefs[resource.Address] = model.Id;
-                    regionStoryModels.Add(model.Id);
-                    storyModels.Add(region + ":" + model.Id);
-                }
+                    foreach (var resource in document.Episode.Resources)
+                    {
+                        if (resource.Kind != "live2d") continue;
+                        Require(modelsByKey.TryGetValue(resource.Address, out var model), $"Story {advId} references a missing Live2D model {resource.Address}");
+                        var modelPath = Path.Combine(siteRoot, ModelSite.ModelsDir, model!.Id + ".json");
+                        Require(File.Exists(modelPath), $"Story {advId} references an unbuilt Live2D model {model.Id}");
+                        var modelManifest = JsonNode.Parse(File.ReadAllBytes(modelPath))?.AsObject() ?? throw new InvalidDataException("Invalid story model manifest");
+                        Require((string?)modelManifest["id"] == model.Id && (string?)modelManifest["key"] == resource.Address && modelManifest["files"]?[Live2DModel.Index] != null,
+                            $"Story {advId} references a mismatched Live2D model {resource.Address}");
+                        if (!modelRefs.ContainsKey(model.Id))
+                            modelBytes = checked(modelBytes + modelManifest["files"]!.AsObject().Sum(p => ChartSite.Integer(p.Value?["size"])));
+                        modelRefs[model.Id] = $"models/{model.Id}.json";
+                        if (runtimeModelRefs.TryGetValue(resource.Address, out var existingModel))
+                            Require((string?)existingModel == model.Id, $"Story {advId} maps a model address inconsistently {resource.Address}");
+                        else runtimeModelRefs[resource.Address] = model.Id;
+                        regionStoryModels.Add(model.Id);
+                        storyModels.Add(region + ":" + model.Id);
+                    }
                 var audioProjection = BuildStoryAudioProjection(primary.Episode, primary.ResourceExports ?? [], writer);
                 foreach (var (logicalPath, descriptor) in audioProjection.Files)
                 {
@@ -597,49 +541,42 @@ public sealed partial class AssetService
                             $"Story {advId} has a conflicting logical audio file {logicalPath}");
                     else common[logicalPath] = descriptor;
                 }
-                var runtimeIndex = AdvStory.BuildStoryIndex(primary.Episode, runtimeModelRefs, audioProjection.Audio);
+                var runtimeIndex = AdvStory.BuildStoryIndex(episode, runtimeModelRefs, audioProjection.Audio, media);
                 common["story.json"] = writer.PutJson($"story/{advId}-index.json", runtimeIndex);
-                var primaryLocale = primary.Plan.Source.Snapshot.Locale;
-                if (!runtime.Fonts.TryGetValue(primaryLocale, out var primaryFonts) ||
-                    !runtime.Languages.TryGetValue(primaryLocale, out var primaryLanguage))
-                    throw new InvalidDataException($"Story {advId} has no primary runtime locale documents {primaryLocale}");
-                StoryRuntime.ValidateStoryRuntime(runtimeIndex, runtime.Scene, runtime.Ui, primaryFonts, primaryLanguage);
-                Require(new[] { "story.json", "episode.json", "scene.json", "ui/ui.json" }.All(common.ContainsKey),
+                Require(new[] { "story.json", "episode.json", "scene.json" }.All(common.ContainsKey),
                     $"Story {advId} common runtime file map is incomplete");
                 foreach (var language in ProductionStoryLanguages)
                 {
                     var groupFiles = UnityTree.Obj(languageGroups[language])["files"] as PyObject
                         ?? throw new InvalidDataException($"Story {advId} language files missing for {language}");
-                    Require(new[] { "ui/fonts.json", "ui/languages.json" }.All(groupFiles.ContainsKey),
+                    Require(new[] { "ui/fonts.json", "ui/languages.json" }.All(groupFiles.ContainsKey) &&
+                        common.ContainsKey("ui/ui.json") != groupFiles.ContainsKey("ui/ui.json"),
                         $"Story {advId} runtime language file map is incomplete for {language}");
+                    var localizedUi = runtime.UiByLocale.GetValueOrDefault(language) ?? runtime.Ui;
+                    Require(runtime.Languages[language].Get("language") as string == language, $"Story {advId} locale mismatch {language}");
+                    StoryRuntime.ValidateStoryRuntime(runtimeIndex, runtime.Scene, localizedUi, runtime.Fonts[language], runtime.Languages[language]);
                 }
-                var languages = ProductionStoryLanguages;
-                var facts = AdvStory.StoryFacts(primary.Episode, primary.Plan.Source.Snapshot.Locale, languages,
-                    StoryGroupFacts(available));
+                var settings = UnityTree.Obj(UnityTree.Obj(runtime.Scene["settings"])["playerSettings"]);
+                var facts = AdvStory.StoryFacts(episode, primary.Plan.Source.Snapshot.Locale, ProductionStoryLanguages,
+                    StoryGroupFacts(available), PlayerSettingCommands(settings));
                 var manifestPath = $"stories/{advId}.json";
-                _ = writer.WriteManifest(advId, facts, common, languageGroups, modelRefs,
-                    new AdvStory.ManifestOptions(primary.Plan.Source.Snapshot.Locale, Audio: audioProjection.Audio.Count > 0,
-                        AudioFormat: audioProjection.Audio.Count > 0 ? "aac" : null), motionSync: AdvStory.NeedsMotionSync(primary.Episode));
-                var titles = UnityTree.Obj(facts["titles"]);
-                var commonBytes = common.Sum(pair => UnityTree.Long(UnityTree.Obj(pair.Value)["size"]));
+                var regions = available.Select(d => d.Plan.Source.Region).Distinct(StringComparer.Ordinal).ToArray();
+                var audio = audioProjection.Audio.Count > 0;
+                var manifest = writer.WriteManifest(advId, facts, common, languageGroups, modelRefs,
+                    new AdvStory.ManifestOptions(primary.Plan.Source.Snapshot.Locale, Audio: audio,
+                        AudioFormat: audio ? "aac" : null, Regions: regions), motionSync: AdvStory.NeedsMotionSync(episode));
+                static long Size(PyObject map) => map.Sum(pair => UnityTree.Long(UnityTree.Obj(pair.Value)["size"]));
                 var languageSizes = new PyObject();
                 foreach (var language in ProductionStoryLanguages)
-                    languageSizes[language] = UnityTree.Obj(languageGroups[language])["files"] is PyObject languageFiles
-                        ? languageFiles.Sum(pair => UnityTree.Long(UnityTree.Obj(pair.Value)["size"])) : 0L;
-                var regions = available.Select(document => document.Plan.Source.Region).Distinct(StringComparer.Ordinal).ToArray();
+                    languageSizes[language] = Size(UnityTree.Obj(UnityTree.Obj(languageGroups[language])["files"]));
                 var row = new PyObject
                 {
                     ["id"] = advId.ToString(System.Globalization.CultureInfo.InvariantCulture),
-                    ["advId"] = advId,
                     ["manifest"] = manifestPath,
-                    ["titles"] = titles,
-                    ["languages"] = ProductionStoryLanguages,
-                    ["language"] = primary.Plan.Source.Snapshot.Locale,
-                    ["playbackMode"] = primary.Plan.Master["_playbackMode"] is { } playback ? UnityTree.Long(playback) : 0L,
-                    ["audio"] = available.Any(document => document.Episode.Resources.Any(resource => resource.Kind == "audio")),
-                    ["size"] = new PyObject { ["common"] = commonBytes, ["languages"] = languageSizes },
-                    ["regions"] = regions
+                    ["size"] = new PyObject { ["common"] = Size(common), ["models"] = modelBytes, ["languages"] = languageSizes },
                 };
+                foreach (var key in new[] { "audio", "audioFormat", "fonts", "regions" }) row[key] = manifest[key];
+                foreach (var (key, value) in facts) row[key] = value;
                 indexRows.Add((manifestPath, row));
             }
             Require(indexRows.Count > 0, $"No production {region} story manifests");
@@ -728,13 +665,51 @@ public sealed partial class AssetService
         else File.Copy(sourcePath, targetPath);
     }
 
+    // StorySession localizes from episode.json itself, not the sidecar text.json.
+    private static AdvStory.Episode LocalizedStoryEpisode(AdvStory.Episode primary, PlayerStoryDocument[] available)
+    {
+        var text = new PyObject();
+        var title = primary.Title == null ? null : new PyObject();
+        foreach (var id in primary.Text.Keys) text[id] = new PyObject();
+        foreach (var locale in ProductionStoryLanguages)
+        {
+            var localized = available.FirstOrDefault(d => d.Plan.Source.Snapshot.Locale == locale)?.Episode ?? primary;
+            Require(localized.Asset == primary.Asset, $"Story {primary.AdvId} has incompatible {locale} episode assets");
+            var field = LanguageField(locale);
+            foreach (var (id, target) in text)
+            {
+                if (localized.Text.Get(id) is not PyObject row || row.Get(field) is not string value)
+                    throw new InvalidDataException($"Story {primary.AdvId} is missing {locale} text {id}");
+                UnityTree.Obj(target)[field] = value;
+            }
+            if (title != null) title[field] = localized.Title?.Get(field) ?? localized.Title?.Get("_" + field);
+        }
+        var master = UnityTree.Obj(PyJson.Parse(AdvStory.CanonicalJson(primary.Master)));
+        if (!master.ContainsKey("_titleTextId") && master.Get("_titleTextID") is string titleId) master["_titleTextId"] = titleId;
+        var commands = primary.Commands.Select(c =>
+        {
+            var row = new PyObject();
+            foreach (var (key, value) in c) row[key] = value;
+            if (c.Get("AdvTextID") is { } id)
+            {
+                row["AdvTextID"] = StoryId(id);
+                if (c.ContainsKey("lines")) row["lines"] = text.Get(StoryId(id));
+            }
+            if (c.Get("TargetTextIDs") is IList ids) row["TargetTextIDs"] = ids.Cast<object?>().Select(StoryId).ToArray();
+            return row;
+        }).ToArray();
+        return primary with { Text = text, Title = title, Master = master, Commands = commands };
+    }
     private static PyObject ProductionStoryLanguage(AdvStory.Episode episode, string language, string sourceLocale)
     {
         var (lineField, titleField) = language switch
         {
-            "ja" => ("japanese", "_japanese"), "en" => ("english", "_english"),
-            "zh-Hant" => ("traditionalChinese", "_traditionalChinese"), "zh-Hans" => ("simplifiedChinese", "_simplifiedChinese"),
-            "ko" => ("korean", "_korean"), _ => throw new InvalidDataException("Unknown production story language")
+            "ja" => ("japanese", "_japanese"),
+            "en" => ("english", "_english"),
+            "zh-Hant" => ("traditionalChinese", "_traditionalChinese"),
+            "zh-Hans" => ("simplifiedChinese", "_simplifiedChinese"),
+            "ko" => ("korean", "_korean"),
+            _ => throw new InvalidDataException("Unknown production story language")
         };
         var lines = new PyObject();
         foreach (var (id, value) in episode.Text)
@@ -746,24 +721,56 @@ public sealed partial class AssetService
         }
         return new PyObject
         {
-            ["advId"] = episode.AdvId, ["language"] = language, ["sourceLocale"] = sourceLocale,
-            ["title"] = episode.Title?.Get(titleField), ["text"] = lines
+            ["advId"] = episode.AdvId,
+            ["language"] = language,
+            ["sourceLocale"] = sourceLocale,
+            ["title"] = episode.Title?.Get(lineField) ?? episode.Title?.Get(titleField),
+            ["text"] = lines
         };
     }
 
     private static PyObject[] StoryGroupFacts(IEnumerable<PlayerStoryDocument> documents)
     {
-        var output = new List<PyObject>(); var seen = new HashSet<string>(StringComparer.Ordinal);
+        var output = new List<PyObject>();
+        var seen = new HashSet<(string, long)>();
         foreach (var document in documents)
-        foreach (var table in ProductionStoryMasterTables.Where(name => name.StartsWith("MasterStory", StringComparison.Ordinal)))
-        foreach (var node in document.Plan.Source.Master[table])
         {
-            if (node is not JsonObject row || !row.Any(pair => pair.Key.Contains("adv", StringComparison.OrdinalIgnoreCase)
-                && pair.Key.EndsWith("id", StringComparison.OrdinalIgnoreCase) && JsonIdEquals(pair.Value, document.Plan.AdvId))) continue;
-            var id = row["_id"]?.ToJsonString() ?? "null";
-            if (!seen.Add(table + ":" + id)) continue;
-            var fact = new JsonObject { ["type"] = table, ["id"] = row["_id"]?.DeepClone() };
-            output.Add(UnityTree.Obj(PyJson.Parse(Encoding.UTF8.GetBytes(fact.ToJsonString()))));
+            var tables = document.Plan.Source.Master;
+            foreach (var (table, kind) in new[] { ("MasterStoryEpisode", "chapter"), ("MasterStoryFriendshipEpisode", "friendship"),
+                ("MasterStoryHomeSpotTapTalkEpisode", "spotTalk"), ("MasterStoryLiveResultEpisode", "liveResult"), ("MasterHomeSpot", "spot") })
+                foreach (var row in tables[table].OfType<JsonObject>().OrderBy(r => ChartSite.Integer(r["_id"])))
+                {
+                    if (!JsonIdEquals(row["_advId"] ?? row["_advID"], document.Plan.AdvId)) continue;
+                    var id = ChartSite.Integer(row["_id"]);
+                    if (!seen.Add((kind, id))) continue;
+                    var characters = new List<object?>();
+                    void Character(JsonNode? value)
+                    {
+                        if (value == null || ChartSite.Integer(value) == 0) return;
+                        var cid = ChartSite.Integer(value);
+                        var source = tables["MasterCharacter"].OfType<JsonObject>().SingleOrDefault(r => JsonIdEquals(r["_id"], cid));
+                        var text = source?["_nameTextID"] ?? source?["_nameTextId"];
+                        var names = new PyObject();
+                        if (text != null)
+                        {
+                            var nameRow = tables["MasterText"].OfType<JsonObject>().SingleOrDefault(r => JsonNode.DeepEquals(r["_id"], text));
+                            foreach (var locale in ProductionStoryLanguages)
+                                if (nameRow?["_" + LanguageField(locale)] is JsonValue v && v.TryGetValue<string>(out var name) && name.Length > 0)
+                                    names[locale] = name;
+                        }
+                        characters.Add(new PyObject { ["id"] = cid, ["names"] = names });
+                    }
+                    if (row["_characterIds"] is JsonArray ids) foreach (var cid in ids) Character(cid);
+                    else if (row["_characterFriendshipId"] is { } friendshipId)
+                    {
+                        var pair = tables["MasterCharacterFriendship"].OfType<JsonObject>().SingleOrDefault(r => JsonNode.DeepEquals(r["_id"], friendshipId));
+                        Character(pair?["_masterCharacterIdA"]); Character(pair?["_masterCharacterIdB"]);
+                    }
+                    else Character(row["_characterId"]);
+                    var entry = new PyObject { ["kind"] = kind, ["id"] = id, ["characters"] = characters };
+                    if (row["_episodeNumber"] is { } number) entry["episodeNumber"] = ChartSite.Integer(number);
+                    output.Add(entry);
+                }
         }
         return [.. output];
     }
@@ -807,7 +814,7 @@ public sealed partial class AssetService
                 && (string?)manifest["root"] == expectedRoot,
                 $"Invalid production story manifest {path}");
             var commonFiles = manifest["files"]!.AsObject();
-            Require(new[] { "story.json", "episode.json", "scene.json", "ui/ui.json" }.All(commonFiles.ContainsKey),
+            Require(new[] { "story.json", "episode.json", "scene.json" }.All(commonFiles.ContainsKey),
                 $"Story common runtime files are incomplete {path}");
             VerifyStoryFileMap(writer, commonFiles);
             VerifyStoryResourceDescriptors(writer, commonFiles, expectedId);
@@ -817,7 +824,9 @@ public sealed partial class AssetService
             {
                 var group = languageNodes[language]?.AsObject() ?? throw new InvalidDataException("Invalid story language group");
                 var languageFiles = group["files"]?.AsObject() ?? throw new InvalidDataException("Missing story language files");
-                Require(new[] { "ui/fonts.json", "ui/languages.json" }.All(languageFiles.ContainsKey),
+                Require(new[] { "ui/fonts.json", "ui/languages.json" }.All(languageFiles.ContainsKey) &&
+                    commonFiles.ContainsKey("ui/ui.json") != languageFiles.ContainsKey("ui/ui.json") &&
+                    !languageFiles.Any(file => commonFiles.ContainsKey(file.Key)),
                     $"Story runtime language files are incomplete {path}/{language}");
                 VerifyStoryFileMap(writer, languageFiles);
             }
@@ -871,9 +880,10 @@ public sealed partial class AssetService
                     var sha256 = UnityTree.Str(artifact["sha256"]);
                     var asset = UnityTree.Str(artifact["asset"]);
                     var rootPng = IsRuntimePngArtifact(name);
-                    Require((rootPng || Path.GetFileName(name) == name) && artifactNames.Add(name) && label.Length > 0 && mime.Length > 0 &&
-                        bytes > 0 && sha256.Length == 64 && sha256.All(c => char.IsAsciiHexDigit(c) && !char.IsAsciiLetterUpper(c)) &&
-                        (!rootPng || asset == name && mime == "image/png"), $"Invalid story resource artifact descriptor {descriptorPath}");
+                    Require(IsStoryArtifact(resource.Kind, name, mime) && artifactNames.Add(name) && label.Length > 0 &&
+                        bytes > 0 && sha256.Length == 64 && sha256.All(char.IsAsciiHexDigitLower) &&
+                        asset == $"assets/{sha256}{Path.GetExtension(name)}" && (!rootPng || asset == name),
+                        $"Invalid story resource artifact descriptor {descriptorPath}");
                     var content = writer.Read(new PyObject { ["asset"] = asset, ["size"] = bytes });
                     Require(Convert.ToHexStringLower(SHA256.HashData(content)) == sha256,
                         $"Story resource artifact hash mismatch {descriptorPath}");

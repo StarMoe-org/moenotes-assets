@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 from datetime import datetime
 from pathlib import Path
@@ -174,7 +175,7 @@ def prepare(playfetch, package, locale, assembly, output, cache, *, scripts_spli
     credential_data = credentials_bytes(os.environ)
     selected_account = json.loads(credential_data)["default"]
     output.parent.mkdir(parents=True, exist_ok=True)
-    print("[apk-data] stage=playfetch status=started", file=sys.stderr, flush=True)
+    print(f"[apk-data] stage=playfetch status=started package={package} locale={locale}", file=sys.stderr, flush=True)
     try:
         # Downloads, Play session cache and credential file all live only for this isolated operation.
         with tempfile.TemporaryDirectory(prefix="playfetch-auth-", dir=cache) as auth_root:
@@ -196,16 +197,27 @@ def prepare(playfetch, package, locale, assembly, output, cache, *, scripts_spli
                 command = [playfetch, "pull", package, "-out-root", str(downloads), "-mode", "split",
                            "-locale", locale, "-account", selected_account]
                 for attempt in range(3):
+                    started = time.monotonic()
                     try:
                         subprocess.run(command, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                        env=env, text=True, timeout=900)
+                        print(f"[apk-data] stage=playfetch status=ok package={package} attempt={attempt + 1} "
+                              f"elapsed_s={int(time.monotonic() - started)}", file=sys.stderr, flush=True)
                         return
+                    except subprocess.TimeoutExpired as error:
+                        detail = safe_playfetch_diagnostic(error, credential_data)
+                        print(f"[apk-data] stage=playfetch status=timeout package={package} attempt={attempt + 1} "
+                              f"elapsed_s={int(time.monotonic() - started)} detail={detail}", file=sys.stderr, flush=True)
+                        if attempt == 2:
+                            raise
+                        print(f"[apk-data] stage=playfetch retry={attempt + 1}", file=sys.stderr, flush=True)
                     except subprocess.CalledProcessError as error:
                         detail = safe_playfetch_diagnostic(error, credential_data)
                         # Keep complete files: Playfetch re-hashes each existing APK against the fresh official
                         # delivery digests before reusing it. Incomplete .part files are removed by Playfetch.
-                        print(f"[apk-data] stage=playfetch status=failed attempt={attempt + 1} "
-                              f"exit={error.returncode} detail={detail}", file=sys.stderr, flush=True)
+                        print(f"[apk-data] stage=playfetch status=failed package={package} attempt={attempt + 1} "
+                              f"elapsed_s={int(time.monotonic() - started)} exit={error.returncode} detail={detail}",
+                              file=sys.stderr, flush=True)
                         if attempt == 2:
                             raise
                         print(f"[apk-data] stage=playfetch retry={attempt + 1}", file=sys.stderr, flush=True)

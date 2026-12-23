@@ -68,6 +68,8 @@ public sealed record Config
         var table = Toml.ToModel(File.ReadAllText(path));
         var config = JsonSerializer.Deserialize<Config>(JsonSerializer.Serialize(table), Json.Strict)
             ?? throw new InvalidDataException("Empty configuration");
+        var workerOverride = Environment.GetEnvironmentVariable("MOENOTES_ASSET_WORKERS");
+        if (workerOverride is not null) config = config with { Workers = ParseWorkerOverride(workerOverride) };
         var proxy = Environment.GetEnvironmentVariable("MOENOTES_JP_PROXY");
         if (proxy != null) config = config with { JpProxy = proxy };
         var proxyUser = Environment.GetEnvironmentVariable("MOENOTES_JP_PROXY_USER");
@@ -87,6 +89,14 @@ public sealed record Config
             Apk = config.Apk.Length == 0 ? "" : Path.GetFullPath(config.Apk, directory),
         };
     }
+    internal static int ParseWorkerOverride(string value)
+    {
+        Require(int.TryParse(value, System.Globalization.NumberStyles.None,
+                System.Globalization.CultureInfo.InvariantCulture, out var workers) && workers is > 0 and <= 16,
+            "Invalid MOENOTES_ASSET_WORKERS");
+        return workers;
+    }
+
     public void Validate()
     {
         Require(IPEndPoint.TryParse(Listen, out _), "Invalid listen endpoint");

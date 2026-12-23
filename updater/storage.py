@@ -12,10 +12,17 @@ class Conflict(RuntimeError):
 
 
 def _validate_key(key: str) -> None:
-    if not isinstance(key, str):
+    if not isinstance(key, str) or not key or "\\" in key:
         raise ValueError("Invalid object key")
     for part in key.split("/"):
-        if not re.fullmatch(r"[\w-][\w. -]*", part) or ntpath.isreserved(part):
+        # Keep keys safe on the Windows runner and as relative local paths, while
+        # accepting real Catalog filenames with Unicode combining marks, '&' and
+        # parentheses. Reject path syntax, control bytes, and Windows-invalid
+        # trailing characters instead of maintaining an overly narrow ASCII-ish
+        # allowlist.
+        if (not part or part in {".", ".."} or part[0] in " ." or part[-1] in " ."
+                or part.casefold() == ".storage.lock" or "%" in part
+                or re.search(r'[<>:"|?*\x00-\x1f\x7f]', part) or ntpath.isreserved(part)):
             raise ValueError("Invalid object key")
 
 

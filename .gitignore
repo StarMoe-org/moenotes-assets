@@ -8,4 +8,5 @@
 /artifacts/
 /CSharp/data/
 /config.docker.toml
+/.narrafork/
 __pycache__/

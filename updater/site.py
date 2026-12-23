@@ -64,6 +64,55 @@ def routes(publications):
     return files
 
 
+def browser_documents(publications):
+    """Build immutable source and catalog indexes for the static browser client."""
+    by_collection = {publication.collection: publication for publication in publications}
+    languages = sorted(by_collection["scores"].languages)
+    sources, documents = [], {}
+    for language in languages:
+        region, locale = SOURCES[language]
+        prefix = "" if region == "tw" else region + "/"
+        source = by_collection["scores"].languages[language]["source"]
+        resource_version, snapshot = source.get("resource_version"), source.get("snapshot")
+        if not isinstance(resource_version, str) or not isinstance(snapshot, str) or not snapshot:
+            raise IntegrityError("Catalog source is missing browser version identity")
+        entries = []
+        for collection in ("jackets", "scores", "assets"):
+            publication = by_collection.get(collection)
+            selected = publication.languages.get(language) if publication is not None else None
+            if selected is None:
+                continue
+            types = selected.get("inventory", {}).get("types", {})
+            for stored_key, record in selected["entries"].items():
+                if collection == "assets":
+                    key, asset = record.get("key"), record
+                    resource_type = types.get(key, record.get("converter"))
+                else:
+                    key, asset = stored_key, record["asset"]
+                    resource_type = "image" if collection == "jackets" else "text"
+                if not isinstance(key, str) or not isinstance(resource_type, str) or not isinstance(asset.get("files"), dict):
+                    raise IntegrityError("Invalid browser catalog asset record")
+                inputs = asset.get("inputs", [])
+                if not isinstance(inputs, list):
+                    raise IntegrityError("Invalid browser catalog dependencies")
+                dependencies = sorted({item["id"] for item in inputs
+                                       if isinstance(item, dict) and isinstance(item.get("id"), str)})
+                files = []
+                for name, ref in sorted(asset["files"].items()):
+                    path = f"{prefix}{locale}/{key}/{name}"
+                    _validate_key(path)
+                    files.append(dict(name=name, path=path, bytes=ref["bytes"], sha256=ref["sha256"],
+                                      media_type=ref["media_type"]))
+                entries.append(dict(key=key, type=resource_type, dependencies=dependencies, files=files))
+        entries.sort(key=lambda item: item["key"])
+        path = f"browser/{language}.json"
+        documents[path] = encode(dict(format="moenotes.browser-catalog/1", entries=entries))
+        sources.append(dict(region=region, locale=locale, language=language, resource_version=resource_version,
+                            snapshot=snapshot, path=path))
+    documents["browser/index.json"] = encode(dict(format="moenotes.browser/1", sources=sources))
+    return documents
+
+
 def publish(store, output, *, player=None):
     if not store.is_dir() or store.resolve().is_relative_to(output.resolve()) or output.resolve().is_relative_to(store.resolve()):
         raise ValueError("Expected an existing store and an independent output directory")
@@ -101,6 +150,7 @@ def publish(store, output, *, player=None):
         music[language] = f"music/{language}"
         servers.setdefault(region, music[language])
         data.update({f"{music[language]}/{name}": value for name, value in files.items()})
+    data.update(browser_documents(pubs.values()))
     hashes = {name: ref["sha256"] for name, ref in paths.items()}
     hashes.update({name: digest(value) for name, value in data.items()})
     player_files = {}

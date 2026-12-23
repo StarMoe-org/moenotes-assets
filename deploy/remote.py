@@ -30,8 +30,8 @@ except ImportError:
 
 DEFAULT_ROOT = Path("/mnt/storage/moenotes-assets")
 DEFAULT_KEEP = 3
-DEFAULT_MAX_FILES = 100_000
-DEFAULT_MAX_BYTES = 150 * 1024 * 1024 * 1024
+DEFAULT_MAX_FILES = 500_000
+DEFAULT_MAX_BYTES = 300 * 1024 * 1024 * 1024
 
 
 def _revision(value: str) -> str:

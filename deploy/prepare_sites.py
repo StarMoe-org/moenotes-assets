@@ -53,43 +53,78 @@ def locked_source(lock, expected_sha):
     return root, files
 
 
-def prepare(output, source=None, *, locked_input=None, locked_sha256=None):
-    if (source is None) == (locked_input is None):
-        raise CompanionError("Exactly one local --source or --locked-input is required")
+def prepare(output, source=None, *, sources=None, locked_input=None, locked_sha256=None):
+    if source is not None and sources is not None:
+        raise CompanionError("Specify either --source or --sources, not both")
+    if source is not None:
+        source_roots = [source]
+    elif sources is not None:
+        source_roots = list(sources)
+    else:
+        source_roots = []
+    if locked_input is not None and source_roots or locked_input is None and not source_roots:
+        raise CompanionError("Provide local source directories or one --locked-input")
     if (locked_input is None) != (locked_sha256 is None):
         raise CompanionError("--locked-input requires an externally supplied --locked-sha256")
+    pinned = None
     if locked_input is not None:
         root, pinned = locked_source(locked_input, locked_sha256)
+        roots = [root]
     else:
-        # Do not let URL-shaped strings turn into local Windows drive paths.
-        if "://" in str(source) or str(source).startswith("//"):
-            raise CompanionError("Source must be a local directory, not a URL")
-        root, pinned = Path(source).absolute(), None
+        roots = []
+        for source_root in source_roots:
+            # Do not let URL-shaped strings turn into local Windows drive paths.
+            if "://" in str(source_root) or str(source_root).startswith("//"):
+                raise CompanionError("Source must be a local directory, not a URL")
+            roots.append(Path(source_root).absolute())
     output = Path(output).absolute()
     _reject_links(output)
     _reject_links(output.parent)
     if not output.parent.is_dir():
         raise CompanionError("Companion output parent must already exist")
-    if output == root or root in output.parents or output in root.parents:
-        raise CompanionError("Input and output directories must not overlap")
+    if len(set(roots)) != len(roots):
+        raise CompanionError("Companion source directories must be unique")
+    for root in roots:
+        if output == root or root in output.parents or output in root.parents:
+            raise CompanionError("Input and output directories must not overlap")
     if output.exists() and (not output.is_dir() or any(output.iterdir())):
         raise CompanionError("Companion output must be an empty directory")
-    files, metadata = verify(root)
+
+    files = {}
+    source_files = {}
+    for root in roots:
+        hashes, _ = verify(root)
+        source_files[root] = set(hashes)
+        for name, sha in hashes.items():
+            if name in files and files[name] != sha:
+                raise CompanionError(f"Conflicting companion files: {name}")
+            files[name] = sha
     if pinned is not None and files != pinned:
         raise CompanionError("Companion snapshot differs from its pinned SHA map")
+    if not files:
+        raise CompanionError("Companion inputs are empty")
     with TemporaryDirectory(prefix=".companions-", dir=output.parent) as temp:
         staged = Path(temp) / "site"
         staged.mkdir()
-        for name, sha in files.items():
-            data = read_file(root, name)
-            if digest(data) != sha:
-                raise CompanionError("Companion input changed during import")
-            path = staged / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with path.open("xb") as handle:
-                handle.write(data)
-        if inventory(root) != set(files) or verify(staged) != (files, metadata):
-            raise CompanionError("Companion closure changed during import")
+        for root in roots:
+            for name in sorted(source_files[root]):
+                sha = files[name]
+                data = read_file(root, name)
+                if digest(data) != sha:
+                    raise CompanionError("Companion input changed during import")
+                path = staged / name
+                if path.exists():
+                    if digest(path.read_bytes()) != sha:
+                        raise CompanionError(f"Conflicting companion files: {name}")
+                    continue
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with path.open("xb") as handle:
+                    handle.write(data)
+            if inventory(root) != source_files[root]:
+                raise CompanionError("Companion inventory changed during import")
+        verified, metadata = verify(staged)
+        if verified != files:
+            raise CompanionError("Merged companion closure differs from its inputs")
         _reject_links(output)
         if output.exists():
             # rmdir refuses a concurrent writer rather than deleting their files.
@@ -102,12 +137,13 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--output", required=True, type=Path)
     inputs = parser.add_mutually_exclusive_group(required=True)
-    inputs.add_argument("--source", type=Path)
+    inputs.add_argument("--source", type=Path, action="append", help="repeat to merge independently verified local closures")
     inputs.add_argument("--locked-input", type=Path)
     parser.add_argument("--locked-sha256")
     args = parser.parse_args(argv)
     try:
-        metadata = prepare(args.output, args.source, locked_input=args.locked_input, locked_sha256=args.locked_sha256)
+        metadata = prepare(args.output, sources=args.source, locked_input=args.locked_input,
+                           locked_sha256=args.locked_sha256)
     except (CompanionError, OSError, ValueError, TypeError, KeyError) as error:
         # Do not echo a local filename, source document, URL or subprocess stderr.
         print(f"Companion prepare aborted ({type(error).__name__}): invalid or unsupported local closure", file=sys.stderr)

@@ -23,25 +23,85 @@ public static partial class AdvStory
     static readonly string[] LanguageCodes = ["ja", "en", "zh-Hant", "zh-Hans", "ko"];
     static readonly Dictionary<long, string> Commands = new()
     {
-        [0] = "In", [1] = "Out", [2] = "Talk", [3] = "Delay", [4] = "Shake", [5] = "FadeOut", [6] = "FadeIn",
-        [7] = "Focus", [9] = "Forward", [10] = "Back", [11] = "Flash", [12] = "Brightness", [13] = "MoveToRight",
-        [14] = "MoveToLeft", [15] = "Bgm", [16] = "SoundVolume", [17] = "Expression", [18] = "Pause", [19] = "Resume",
-        [20] = "Location", [21] = "Motion", [23] = "Character", [24] = "Costume", [25] = "Stage", [26] = "Movie",
-        [27] = "Clip", [28] = "Subtitles", [29] = "Wait", [30] = "Still", [31] = "Se", [32] = "Angle", [33] = "Pan",
-        [34] = "Tilt", [35] = "TalkWindow", [36] = "ChatWindow", [37] = "ChatTalk", [38] = "ChatStamp", [39] = "ChatRead",
-        [40] = "ChoiceSet", [41] = "ChoiceShow", [42] = "GoTo", [43] = "PostEffect", [44] = "Frame", [45] = "Timeline",
-        [46] = "Look", [47] = "Pedestal", [48] = "Track", [49] = "DoF", [50] = "Role", [51] = "CameraShake",
-        [52] = "Voice", [53] = "Zoom", [54] = "Effect", [55] = "Alpha", [56] = "ForceAuto", [57] = "StageEnv",
-        [58] = "RimLight", [59] = "CancelDelay", [60] = "MoveToUp", [61] = "MoveToDown", [62] = "MoveToForward",
-        [63] = "MoveToBack", [64] = "MoveToDirection", [65] = "ChatTyping", [66] = "LookTarget", [67] = "PanV2",
-        [68] = "MotionLoop", [69] = "EyeBlink",
+        [0] = "In",
+        [1] = "Out",
+        [2] = "Talk",
+        [3] = "Delay",
+        [4] = "Shake",
+        [5] = "FadeOut",
+        [6] = "FadeIn",
+        [7] = "Focus",
+        [9] = "Forward",
+        [10] = "Back",
+        [11] = "Flash",
+        [12] = "Brightness",
+        [13] = "MoveToRight",
+        [14] = "MoveToLeft",
+        [15] = "Bgm",
+        [16] = "SoundVolume",
+        [17] = "Expression",
+        [18] = "Pause",
+        [19] = "Resume",
+        [20] = "Location",
+        [21] = "Motion",
+        [23] = "Character",
+        [24] = "Costume",
+        [25] = "Stage",
+        [26] = "Movie",
+        [27] = "Clip",
+        [28] = "Subtitles",
+        [29] = "Wait",
+        [30] = "Still",
+        [31] = "Se",
+        [32] = "Angle",
+        [33] = "Pan",
+        [34] = "Tilt",
+        [35] = "TalkWindow",
+        [36] = "ChatWindow",
+        [37] = "ChatTalk",
+        [38] = "ChatStamp",
+        [39] = "ChatRead",
+        [40] = "ChoiceSet",
+        [41] = "ChoiceShow",
+        [42] = "GoTo",
+        [43] = "PostEffect",
+        [44] = "Frame",
+        [45] = "Timeline",
+        [46] = "Look",
+        [47] = "Pedestal",
+        [48] = "Track",
+        [49] = "DoF",
+        [50] = "Role",
+        [51] = "CameraShake",
+        [52] = "Voice",
+        [53] = "Zoom",
+        [54] = "Effect",
+        [55] = "Alpha",
+        [56] = "ForceAuto",
+        [57] = "StageEnv",
+        [58] = "RimLight",
+        [59] = "CancelDelay",
+        [60] = "MoveToUp",
+        [61] = "MoveToDown",
+        [62] = "MoveToForward",
+        [63] = "MoveToBack",
+        [64] = "MoveToDirection",
+        [65] = "ChatTyping",
+        [66] = "LookTarget",
+        [67] = "PanV2",
+        [68] = "MotionLoop",
+        [69] = "EyeBlink",
     };
     static readonly Dictionary<string, (string Kind, string Prefix)> ResourcePrefixes = new(StringComparer.Ordinal)
     {
-        ["Character"] = ("live2d", "Character/Live2D/"), ["Stage"] = ("stage", "Adv/Stage/"),
-        ["Still"] = ("still", "Adv/Still/"), ["Frame"] = ("frame", "Adv/Frame/"),
-        ["Effect"] = ("effect", "Adv/Effect/"), ["PostEffect"] = ("posteffect", "Adv/PostEffect/"),
-        ["Timeline"] = ("timeline", "Adv/Timeline/"), ["ChatStamp"] = ("chatstamp", "Adv/Chat/Stamp/"),
+        ["Character"] = ("live2d", "Character/Live2D/"),
+        ["Stage"] = ("stage", "Adv/Stage/"),
+        ["Still"] = ("still", "Adv/Still/"),
+        ["Frame"] = ("frame", "Adv/Frame/"),
+        ["Effect"] = ("effect", "Adv/Effect/"),
+        ["PostEffect"] = ("posteffect", "Adv/PostEffect/"),
+        ["Timeline"] = ("timeline", "Adv/Timeline/"),
+        ["ChatStamp"] = ("chatstamp", "Adv/Chat/Stamp/"),
     };
 
     public sealed record Shard(PyObject[] Header, PyObject[] Rows)
@@ -59,10 +119,17 @@ public static partial class AdvStory
     {
         public PyObject Document() => new()
         {
-            ["advId"] = AdvId, ["asset"] = Asset, ["commandCount"] = (long)Commands.Length,
-            ["commands"] = Commands, ["text"] = Text, ["sounds"] = Sounds, ["cuesheets"] = Cuesheets,
-            ["videos"] = Videos, ["resources"] = Resources.Select(r => (object?)r.Document()).ToArray(),
-            ["master"] = Master, ["title"] = Title,
+            ["advId"] = AdvId,
+            ["asset"] = Asset,
+            ["commandCount"] = (long)Commands.Length,
+            ["commands"] = Commands,
+            ["text"] = Text,
+            ["sounds"] = Sounds,
+            ["cuesheets"] = Cuesheets,
+            ["videos"] = Videos,
+            ["resources"] = Resources.Select(r => (object?)r.Document()).ToArray(),
+            ["master"] = Master,
+            ["title"] = Title,
         };
     }
 
@@ -156,9 +223,12 @@ public static partial class AdvStory
     // The game's/Python's defaults include false and every numeric zero, but not an empty object.
     static bool Default(object? value) => value switch
     {
-        null => true, false => true, string s => s.Length == 0,
+        null => true,
+        false => true,
+        string s => s.Length == 0,
         byte or sbyte or short or ushort or int or uint or long or ulong or float or double or decimal => Convert.ToDouble(value, CultureInfo.InvariantCulture) == 0,
-        IList a => a.Count == 0, _ => false,
+        IList a => a.Count == 0,
+        _ => false,
     };
     static bool Truthy(object? value) => !Default(value) && (value is not PyObject o || o.Count > 0);
     static PyObject Lines(PyObject row)
@@ -362,7 +432,8 @@ public static partial class AdvStory
             var shards = ParseShards(new(ReadShard("text"), ReadShard("sound"), ReadShard("cuesheets"), ReadShard("video")), job.Config.ExpandedBytes);
             var has = new HashSet<string>(context.PresentKeys ?? [], StringComparer.Ordinal);
             var chats = new Dictionary<long, PyObject>();
-            foreach (var row in context.Chats ?? []) chats[UnityTree.Long(row["_id"])] = ToTree(row);
+            foreach (var row in context.Chats ?? [])
+                Require(chats.TryAdd(ChartSite.Integer(row["_id"]), ToTree(row)), "Duplicate MasterAdvChat id");
             var master = context.Master == null ? null : ToTree(context.Master);
             var title = context.Title == null ? null : ToTree(context.Title);
             var episode = Parse(context.AdvId, context.Asset, collection, shards, has.Contains, master, title,

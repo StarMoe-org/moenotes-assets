@@ -82,8 +82,9 @@ def _safe_path(value: object) -> str:
     if any(not part or part in (".", "..") for part in parts):
         raise ManifestError("Invalid release path")
     for part in parts:
-        if (len(part.encode("utf-8")) > 255 or not re.fullmatch(r"[\w-][\w. -]*", part)
-                or ntpath.isreserved(part) or part.endswith((".", " "))):
+        if (len(part.encode("utf-8")) > 255 or part[0] in " ." or part.endswith((".", " "))
+                or "%" in part or re.search(r'[<>:"|?*\x00-\x1f\x7f]', part)
+                or ntpath.isreserved(part)):
             raise ManifestError("Invalid release path")
     return value
 
