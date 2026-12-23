@@ -1,0 +1,153 @@
+name: Refresh APK Derived Data
+
+on:
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Force publish even if intl and jp APK versions are unchanged"
+        required: false
+        default: false
+        type: boolean
+  schedule:
+    # Daily check at 04:15 UTC; skips upload when APK versions have not changed.
+    - cron: "15 4 * * *"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: refresh-apk-data
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      PLAYFETCH_VERSION: "0.92"
+      PLAYFETCH_SHA256: "7b56b3d7ad880cf37edae44de53fedaf0cd408d0f93daa2983b286fe3502f168"
+      RELEASE_TAG: "apk-data-latest"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.x
+          cache: true
+          cache-dependency-path: "**/packages.lock.json"
+
+      - name: Build MoenotesAssets CLI
+        run: |
+          dotnet restore MoenotesAssets.slnx --locked-mode
+          dotnet build CSharp/MoenotesAssets.csproj -c Release --no-restore -warnaserror
+
+      - name: Install pinned playfetch
+        run: |
+          curl -fsSL "https://github.com/Exmeaning/playfetch/releases/download/v${PLAYFETCH_VERSION}/playfetch-v${PLAYFETCH_VERSION}-linux-amd64" \
+            -o /tmp/playfetch
+          echo "${PLAYFETCH_SHA256}  /tmp/playfetch" | sha256sum -c -
+          chmod 0755 /tmp/playfetch
+
+      - name: Extract derived APK data directly via Google Play (no proxy needed)
+        env:
+          PLAYFETCH_CREDENTIALS_JSON: ${{ secrets.PLAYFETCH_CREDENTIALS }}
+        run: |
+          set -euo pipefail
+          if [ -z "${PLAYFETCH_CREDENTIALS_JSON}" ]; then
+            echo "Missing GitHub Actions secret PLAYFETCH_CREDENTIALS" >&2
+            exit 1
+          fi
+          WORK="$(mktemp -d)"
+          trap 'rm -rf "$WORK"' EXIT
+          CRED="$WORK/playfetch-credentials.json"
+          install -m 0600 /dev/null "$CRED"
+          printf '%s' "$PLAYFETCH_CREDENTIALS_JSON" > "$CRED"
+          export PLAYFETCH_CREDENTIALS="$CRED"
+
+          OUT="$RUNNER_TEMP/apk-data-out"
+          rm -rf "$OUT"
+          mkdir -p "$OUT"
+
+          python3 -B -m deploy.prepare_apk_data \
+            --playfetch /tmp/playfetch \
+            --package com.bilibili.sirius --locale zh_TW \
+            --assembly CSharp/bin/Release/net10.0/MoenotesAssets.dll \
+            --output "$OUT/intl" \
+            --cache "$WORK/cache-intl"
+
+          python3 -B -m deploy.prepare_apk_data \
+            --playfetch /tmp/playfetch \
+            --package com.bushiroad.sirius --locale ja_JP \
+            --assembly CSharp/bin/Release/net10.0/MoenotesAssets.dll \
+            --output "$OUT/jp" \
+            --cache "$WORK/cache-jp"
+
+          python3 -B -m deploy.fetch_apk_data package \
+            --intl-dir "$OUT/intl" \
+            --jp-dir "$OUT/jp" \
+            --output "$RUNNER_TEMP/apk-bundle"
+
+      - name: Compare against existing release manifest
+        id: compare
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE_PUBLISH: ${{ inputs.force || false }}
+        run: |
+          set -euo pipefail
+          NEW_MANIFEST="$RUNNER_TEMP/apk-bundle/apk-data-manifest.json"
+          if [ "$FORCE_PUBLISH" = "true" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          OLD_MANIFEST="$RUNNER_TEMP/old-manifest.json"
+          if curl -fsSL "https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}/apk-data-manifest.json" -o "$OLD_MANIFEST" 2>/dev/null; then
+            python3 - "$OLD_MANIFEST" "$NEW_MANIFEST" <<'PY' > "$RUNNER_TEMP/diff.txt"
+          import json, sys
+          old, new = json.load(open(sys.argv[1])), json.load(open(sys.argv[2]))
+          same = (
+              old.get("intl", {}).get("versionCode") == new.get("intl", {}).get("versionCode")
+              and old.get("intl", {}).get("baseSha256") == new.get("intl", {}).get("baseSha256")
+              and old.get("jp", {}).get("versionCode") == new.get("jp", {}).get("versionCode")
+              and old.get("jp", {}).get("baseSha256") == new.get("jp", {}).get("baseSha256")
+              and old.get("sha256") == new.get("sha256")
+          )
+          print("false" if same else "true")
+          PY
+            CHANGED="$(cat "$RUNNER_TEMP/diff.txt")"
+            echo "changed=${CHANGED}" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish derived APK data bundle to GitHub Release
+        if: steps.compare.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          BUNDLE="$RUNNER_TEMP/apk-bundle/apk-data-bundle.tar.gz"
+          MANIFEST="$RUNNER_TEMP/apk-bundle/apk-data-manifest.json"
+          NOTES="$(python3 - "$MANIFEST" <<'PY'
+          import json, sys
+          m = json.load(open(sys.argv[1]))
+          print(
+              f"Derived C# APK metadata only (no raw APKs).\n\n"
+              f"- Intl (`{m['intl']['package']}`): versionCode `{m['intl']['versionCode']}`, sha256 `{m['intl']['baseSha256'][:12]}`\n"
+              f"- JP (`{m['jp']['package']}`): versionCode `{m['jp']['versionCode']}`, sha256 `{m['jp']['baseSha256'][:12]}`\n"
+              f"- Bundle SHA-256: `{m['sha256']}` ({m['fileCount']} files, {m['bytes']} bytes)\n"
+          )
+          PY
+          )"
+          if gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" "$BUNDLE" "$MANIFEST" --clobber --repo "${GITHUB_REPOSITORY}"
+            gh release edit "${RELEASE_TAG}" --notes "$NOTES" --repo "${GITHUB_REPOSITORY}"
+          else
+            gh release create "${RELEASE_TAG}" "$BUNDLE" "$MANIFEST" \
+              --title "Derived APK Data (Latest)" \
+              --notes "$NOTES" \
+              --repo "${GITHUB_REPOSITORY}"
+          fi
