@@ -7,13 +7,13 @@ locale = "zh-Hant"
 bili_version = "main"
 downloads = 32
 workers = 16 # Matches 16-core CNB runner; can be overridden via MOENOTES_ASSET_WORKERS.
-videos = 4
+videos = 8
 ffmpeg_threads = 2
 queue_limit = 256
 max_keys = 200000
-# Each export reserves its input set plus output_bytes + 2 * expanded_bytes.
-# 64 GiB of disk budget can admit eight jobs even at the 2 GiB dependency limit.
-temp_bytes = 68719476736
+# Each export reserves its input set plus output_bytes + 2 * expanded_bytes (up to ~8 GiB).
+# 160 GiB of disk budget admits all 16 workers plus concurrent downloads without queuing.
+temp_bytes = 171798691840
 input_bytes = 2147483648
 output_bytes = 2147483648
 expanded_bytes = 2147483648

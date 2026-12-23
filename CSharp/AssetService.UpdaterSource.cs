@@ -88,7 +88,7 @@ public sealed partial class AssetService
     private UpdaterSession? updaterSession;
     private const string AcbProfile = "csharp-acb-v1";
     private const string CuePrefix = "Cri/Sound/";
-    private const int CatalogBatchSize = 16;
+    private const int CatalogBatchSize = 64;
     private sealed record SourceRequest(string Action, string? Region = null, string? Locale = null, string? Key = null, string? Known = null,
         string Scope = "jackets", string[]? Keys = null, string? Prefix = null, string? Converter = null, bool SkipStories = false);
     internal sealed record SourceAsset(string Key, string Identity, string[] Dependencies, string Profile, string? Converter = null);

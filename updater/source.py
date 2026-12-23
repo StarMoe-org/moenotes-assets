@@ -12,7 +12,7 @@ from .diagnostics import emit
 
 REQUEST_HEARTBEAT_SECS = 30
 SLOW_REQUEST_MS = 20000
-CATALOG_BATCH_SIZE = 16
+CATALOG_BATCH_SIZE = 64
 
 
 class SourceError(RuntimeError):
