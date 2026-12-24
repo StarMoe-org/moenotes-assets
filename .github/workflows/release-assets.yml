@@ -1,0 +1,181 @@
+name: Release Static Assets (Incremental)
+
+on:
+  workflow_dispatch:
+    inputs:
+      languages:
+        description: "Comma-separated languages to update (default: all five)"
+        required: false
+        default: "zh-cn,zh-tw,en-us,ko-kr,ja-jp"
+        type: string
+      skip_publish:
+        description: "Build & sync store-cache without switching live pointer"
+        required: false
+        default: false
+        type: boolean
+  repository_dispatch:
+    types: [assets-release]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: moenotes-assets-production-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    env:
+      MOENOTES_JP_VERSION_BROKER_URL: https://metadata.bdon.moe/jp/version-lease
+      MOENOTES_ASSET_DEPLOY_HOST: "109.110.170.39"
+      MOENOTES_ASSET_DEPLOY_HOST_KEY: "109.110.170.39 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBfl4Xosc3/8rXUku5BPq9oqcII73deTOMXYG/9eKJbY"
+      MOENOTES_ASSET_DEPLOY_ROOT: /mnt/storage/moenotes-assets
+      MOENOTES_ASSET_MAX_BYTES: "322122547200"
+      MOENOTES_PLAYER_REPOSITORY: https://github.com/empty-sekai/ournotes-player.git
+      MOENOTES_PLAYER_REF: 578377d516e928d38cab6132b6987ca8d5fe6bad
+      MOENOTES_UPDATER_DEBUG: "1"
+      MOENOTES_ASSET_WORKERS: "8"
+    steps:
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/swift /opt/ghc /usr/local/.ghcup || true
+          df -h "$PWD" "$RUNNER_TEMP"
+
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.x
+          cache: true
+          cache-dependency-path: "**/packages.lock.json"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install FFmpeg and Python 3.13 venv (uv)
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg rsync openssh-client
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          export PATH="$HOME/.local/bin:$PATH"
+          uv python install 3.13
+          uv venv --python 3.13 "$RUNNER_TEMP/venv"
+          uv pip install --python "$RUNNER_TEMP/venv/bin/python" -r updater/requirements.txt
+          echo "MOENOTES_UPDATER_PYTHON=$RUNNER_TEMP/venv/bin/python" >> "$GITHUB_ENV"
+
+      - name: Build MoenotesAssets CLI
+        run: |
+          dotnet restore MoenotesAssets.slnx --locked-mode
+          dotnet build MoenotesAssets.slnx -c Release --no-restore -warnaserror
+
+      - name: Run incremental update, push delta blobs, and hardlink-publish
+        env:
+          MOENOTES_JP_VERSION_BROKER_TOKEN: ${{ secrets.MOENOTES_JP_VERSION_BROKER_TOKEN }}
+          MOENOTES_ASSET_DEPLOY_KEY_B64: ${{ secrets.MOENOTES_ASSET_DEPLOY_KEY_B64 }}
+          GITHUB_TOKEN: ${{ github.token }}
+          INPUT_LANGUAGES: ${{ inputs.languages || 'zh-cn,zh-tw,en-us,ko-kr,ja-jp' }}
+          SKIP_PUBLISH: ${{ inputs.skip_publish || false }}
+        run: |
+          set -euo pipefail
+          : "${MOENOTES_JP_VERSION_BROKER_TOKEN:?Missing GitHub secret MOENOTES_JP_VERSION_BROKER_TOKEN}"
+          : "${MOENOTES_ASSET_DEPLOY_KEY_B64:?Missing GitHub secret MOENOTES_ASSET_DEPLOY_KEY_B64}"
+
+          WORK="$RUNNER_TEMP/work"
+          STORE="$WORK/store"
+          MASTER="$WORK/masterdata"
+          APK_DATA="$WORK/apk-data"
+          PRODUCERS="$WORK/producers"
+          DELTA="$WORK/delta-site"
+          KEY="$WORK/deploy_ed25519"
+          KNOWN_HOSTS="$WORK/known_hosts"
+          mkdir -p "$WORK" "$STORE"
+          trap 'rm -f "$KEY" "$KNOWN_HOSTS"' EXIT
+
+          printf '%s' "$MOENOTES_ASSET_DEPLOY_KEY_B64" | tr -d '"\047\r\n ' | base64 -d > "$KEY"
+          printf '%s\n' "$MOENOTES_ASSET_DEPLOY_HOST_KEY" > "$KNOWN_HOSTS"
+          chmod 0600 "$KEY" "$KNOWN_HOSTS"
+
+          # Tune runner config for 4 vCPU / 16 GiB GitHub Actions runner
+          cp config.runner.toml "$WORK/config.gha.toml"
+          sed -i 's/^workers = .*/workers = 8/' "$WORK/config.gha.toml"
+          sed -i 's/^videos = .*/videos = 2/' "$WORK/config.gha.toml"
+          sed -i 's/^downloads = .*/downloads = 24/' "$WORK/config.gha.toml"
+          sed -i "s|^data_dir = .*|data_dir = \"$WORK/runner-data\"|" "$WORK/config.gha.toml"
+
+          PYTHON="$MOENOTES_UPDATER_PYTHON"
+
+          echo "=== Step 1: Prepare MasterData, prebuilt APK data, and player producer ==="
+          "$PYTHON" -B -m deploy.prepare_masterdata --root "$MASTER"
+          "$PYTHON" -B -m deploy.fetch_apk_data fetch \
+            --repo "${GITHUB_REPOSITORY}" \
+            --tag "${MOENOTES_APK_DATA_TAG:-apk-data-latest}" \
+            --output "$APK_DATA"
+          "$PYTHON" -B -m deploy.prepare_producers --player-only \
+            --root "$PRODUCERS" \
+            --player-repository "$MOENOTES_PLAYER_REPOSITORY" \
+            --player-ref "$MOENOTES_PLAYER_REF" > "$WORK/producers.json"
+
+          export MOENOTES_PLAYER_MASTER_ROOT="$MASTER"
+          export MOENOTES_PLAYER_APK_DATA="$APK_DATA"
+          export MOENOTES_PLAYER_SOURCE="$PRODUCERS/player"
+          export MOENOTES_PLAYER_COMMIT="$("$PYTHON" -B -c 'import json,sys; print(json.load(open(sys.argv[1]))["player_commit"])' "$WORK/producers.json")"
+
+          echo "=== Step 2: Pull lightweight store metadata (~350 MB) from $MOENOTES_ASSET_DEPLOY_HOST ==="
+          "$PYTHON" -B -m deploy.store_cache pull-meta --store "$STORE" \
+            --host "$MOENOTES_ASSET_DEPLOY_HOST" --user moenotes-assets-deploy \
+            --identity "$KEY" --known-hosts "$KNOWN_HOSTS"
+
+          echo "=== Step 3: Run incremental updater for selected languages ($INPUT_LANGUAGES) ==="
+          IFS=',' read -ra LANGS <<< "$INPUT_LANGUAGES"
+          for lang in "${LANGS[@]}"; do
+            lang="$(echo "$lang" | xargs)"
+            [ -z "$lang" ] && continue
+            echo "--- Updating language=$lang ---"
+            "$PYTHON" -B -m updater --scope all --language "$lang" --replay \
+              --skip-stories --skip-player --config "$WORK/config.gha.toml" \
+              --store "$STORE" --master-root "$MASTER"
+            "$PYTHON" -B -m deploy.store_cache push --store "$STORE" \
+              --host "$MOENOTES_ASSET_DEPLOY_HOST" --user moenotes-assets-deploy \
+              --identity "$KEY" --known-hosts "$KNOWN_HOSTS"
+          done
+
+          echo "=== Step 4: Build combined player & pin root revision ==="
+          "$PYTHON" -B -m updater --scope all --replay --skip-stories \
+            --config "$WORK/config.gha.toml" --store "$STORE" --master-root "$MASTER" \
+            > "$WORK/updater-report.json"
+          PLAYER_REVISION="$("$PYTHON" -B -c 'import json,sys; print(json.load(open(sys.argv[1]))["player_revision"])' "$WORK/updater-report.json")"
+          COMPANIONS_REVISION="$("$PYTHON" -B -c 'import json,sys; print(json.load(open(sys.argv[1]))["companions_revision"])' "$WORK/updater-report.json")"
+          "$PYTHON" -B -m updater.release --store "$STORE" \
+            --player-revision "$PLAYER_REVISION" \
+            --companions-revision "$COMPANIONS_REVISION"
+
+          "$PYTHON" -B -m deploy.store_cache push --store "$STORE" \
+            --host "$MOENOTES_ASSET_DEPLOY_HOST" --user moenotes-assets-deploy \
+            --identity "$KEY" --known-hosts "$KNOWN_HOSTS"
+
+          if [ "$SKIP_PUBLISH" = "true" ]; then
+            echo "skip_publish=true; store-cache updated without switching live pointer."
+            exit 0
+          fi
+
+          echo "=== Step 5: Emit lightweight link-manifest site (~45 MB) & hardlink-publish on $MOENOTES_ASSET_DEPLOY_HOST ==="
+          rm -rf "$DELTA"
+          "$PYTHON" -B -m updater.site --store "$STORE" --output "$DELTA" --link-manifest
+          "$PYTHON" -B -m deploy.client publish-delta \
+            --input "$DELTA" \
+            --source "gha:${GITHUB_SHA}" \
+            --host "$MOENOTES_ASSET_DEPLOY_HOST" \
+            --user moenotes-assets-deploy \
+            --identity "$KEY" \
+            --known-hosts "$KNOWN_HOSTS" \
+            --remote-root "$MOENOTES_ASSET_DEPLOY_ROOT" \
+            --keep 3 --max-files 500000 --max-bytes "$MOENOTES_ASSET_MAX_BYTES"
