@@ -45,7 +45,7 @@ public sealed partial class AssetService
                 return ParseApkStoryRuntimePrefab(key, embedded);
             var target = source.Catalog.Target(key);
             if (target.ResourceType != "UnityEngine.TextAsset")
-                return await ExportRuntimeDocument(source, key, apk.Directory, token);
+                return await ExportRuntimeDocument(source, key, apk, token);
             var locations = new Dictionary<uint, Location>();
             AddStoryBundles(source.Catalog, key, locations);
             var bytes = await RunPlayerJsonWorker(source, target, [.. locations.Values.OrderBy(l => l.Id)], null, null, token);
@@ -106,7 +106,7 @@ public sealed partial class AssetService
             {
                 if (apk.Data.StoryRuntime.TryGetValue(id, out var embedded))
                     return Task.FromResult(ParseApkStoryRuntimePrefab(id, embedded));
-                return ExportRuntimeDocument(source, id, apk.Directory, token);
+                return ExportRuntimeDocument(source, id, apk, token);
             })).Value;
             byKey.Add(key, result);
             return result;
@@ -227,9 +227,9 @@ public sealed partial class AssetService
         return new(scene, ui, fonts, languages, [.. runtimePrefabs]) { UiByLocale = uiByLocale, ChatShards = chatShards };
     }
 
-    private async Task<PlayerStoryRuntimePrefab> ExportRuntimeDocument(ChartSource source, string key, string apkData, CancellationToken token)
+    private async Task<PlayerStoryRuntimePrefab> ExportRuntimeDocument(ChartSource source, string key, PlayerApk apk, CancellationToken token)
     {
-        var export = await ExportPlayerStoryResource(source, new AdvStory.Resource("runtime-prefab", key, true), apkData, token);
+        var export = await ExportPlayerStoryResource(source, new AdvStory.Resource("runtime-prefab", key, true), apk, token);
         return ParseProductionStoryRuntimePrefab(key, export.Artifacts);
     }
 

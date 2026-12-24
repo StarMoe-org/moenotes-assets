@@ -199,10 +199,18 @@ public sealed partial class AssetService
         return locations;
     }
 
+    internal static PlayerStoryResourceExport EmbeddedStoryResourceExport(AdvStory.Resource resource, ApkData.StoryRuntimeEntry entry) =>
+        new(resource, entry.Artifacts.Select(item => new PlayerStoryArtifact(
+            new Artifact(item.Name, $"embedded APK story runtime {resource.Address}", item.MediaType, item.Bytes.LongLength, item.Sha256, null),
+            item.Bytes)).ToArray());
+
     private async Task<PlayerStoryResourceExport> ExportPlayerStoryResource(ChartSource source,
-        AdvStory.Resource resource, string apkData, CancellationToken token)
+        AdvStory.Resource resource, PlayerApk apk, CancellationToken token)
     {
         Require(resource.Present, $"Story resource closure is missing {resource.Kind}/{resource.Address}");
+        if (resource.Kind is not ("audio" or "video") &&
+            apk.Data.StoryRuntime.TryGetValue(resource.Address, out var embedded))
+            return EmbeddedStoryResourceExport(resource, embedded);
         var target = source.Catalog.Target(resource.Address);
         var locations = PlayerStoryResourceLocations(source, resource);
         Require(locations.Sum(location => location.Options?.Size ?? long.MaxValue) <= Config.ExpandedBytes,
@@ -226,7 +234,7 @@ public sealed partial class AssetService
                 var sceneKind = resource.Kind is not ("audio" or "video");
                 files = await Processes.Worker(new(Config.ForSnapshot(source.Snapshot), target,
                     leases.Select(lease => lease.Value.Input).ToArray(), output,
-                    Mode: sceneKind ? "adv-scene" : null, ApkData: sceneKind ? apkData : null), stage, token);
+                    Mode: sceneKind ? "adv-scene" : null, ApkData: sceneKind ? apk.Directory : null), stage, token);
                 if (resource.Kind == "video")
                     files = await PrepareStoryVideoAsync(Config.ForSnapshot(source.Snapshot), output, files, token);
             }
@@ -263,21 +271,22 @@ public sealed partial class AssetService
     }
 
     private async Task<PlayerStoryResourceExport[]> ExportPlayerStoryResources(ChartSource source,
-        AdvStory.Resource[] resources, string apkData, CancellationToken token)
+        AdvStory.Resource[] resources, PlayerApk apk, CancellationToken token)
     {
         var exports = new List<PlayerStoryResourceExport>();
         foreach (var resource in resources)
         {
             Require(resource.Present, $"Story resource closure is missing {resource.Kind}/{resource.Address}");
             if (resource.Kind == "live2d") continue;
-            exports.Add(await ExportPlayerStoryResource(source, resource, apkData, token));
+            exports.Add(await ExportPlayerStoryResource(source, resource, apk, token));
         }
         return [.. exports];
     }
 
     private async Task<PlayerStoryDocument> BuildPlayerStoryDocument(PlayerStoryPlan plan, StorySettings settings, CancellationToken token)
     {
-        var context = new AdvStory.WorkerContext(plan.AdvId, plan.Asset, plan.PresentKeys, plan.Master, plan.Title,
+        var presentKeys = plan.PresentKeys.Union(settings.Apk.Data.StoryRuntime.Keys, StringComparer.Ordinal).ToArray();
+        var context = new AdvStory.WorkerContext(plan.AdvId, plan.Asset, presentKeys, plan.Master, plan.Title,
             [.. plan.Source.Master["MasterAdvChat"].Select(node => node?.DeepClone().AsObject() ?? throw new InvalidDataException("Invalid MasterAdvChat row"))],
             settings.DefaultTransition, plan.ShardInternals);
         var bytes = await RunPlayerJsonWorker(plan.Source, plan.Target, plan.Locations, "adv", context, token);
@@ -286,7 +295,7 @@ public sealed partial class AssetService
         if (episode.Commands.Any(c => !UnityTree.Truthy(c.Get("IgnoreData")) && c.Get("cmd") as string == "Timeline"))
             throw new InvalidDataException($"Story {episode.AdvId}: Timeline is unsupported by the pinned StorySession");
         ValidatePlayerStoryDocument(episode, requireResourceExports: false);
-        var exports = await ExportPlayerStoryResources(plan.Source, episode.Resources, settings.Apk.Directory, token);
+        var exports = await ExportPlayerStoryResources(plan.Source, episode.Resources, settings.Apk, token);
         ValidatePlayerStoryDocument(episode, exports);
         return new(plan, episode, exports);
     }

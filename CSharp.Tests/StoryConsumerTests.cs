@@ -231,6 +231,28 @@ public sealed partial class ProductionPlayerTests
         Assert.Contains("ui/" + pngPath, files.Select(pair => pair.Key));
     }
 
+    [Fact]
+    public void EmbeddedStoryResourceExportPreservesApkStoryRuntimeArtifacts()
+    {
+        const string key = "EmbUI/Prefab/Parts/Adv/Talk/UICenterTalkWindow";
+        var docBytes = PyJson.Minified(new PyObject { ["key"] = key, ["nodes"] = new List<object?>() });
+        var docSha = Convert.ToHexStringLower(SHA256.HashData(docBytes));
+        var entry = new ApkData.StoryRuntimeEntry(
+            key,
+            "prefab.json",
+            docBytes,
+            [new ApkData.StoryRuntimeArtifact("prefab.json", "application/json", docBytes, docSha)]);
+        var resource = new AdvStory.Resource("talkwindow", key, true);
+
+        var exported = EmbeddedStoryResourceExport(resource, entry);
+        Assert.Equal(resource, exported.Resource);
+        var artifact = Assert.Single(exported.Artifacts);
+        Assert.Equal("prefab.json", artifact.Artifact.Name);
+        Assert.Equal("application/json", artifact.Artifact.MediaType);
+        Assert.Equal(docSha, artifact.Artifact.Sha256);
+        Assert.Equal(docBytes, artifact.Bytes);
+    }
+
     private sealed class PlayerFactAttribute : FactAttribute
     {
         public PlayerFactAttribute()
