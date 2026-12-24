@@ -134,7 +134,9 @@ class StoreCacheRecognitionTests(unittest.TestCase):
         self.assertIn("--exclude=state/player-build-fingerprint.json", commands[0])
         self.assertNotIn("--ignore-existing", commands[1])
         self.assertIn("--checksum", commands[1])
-        self.assertTrue(commands[1][-1].endswith(":state/player-build-fingerprint.json"))
+        self.assertIn("--include=player-build-fingerprint.json", commands[1])
+        self.assertIn("--exclude=*", commands[1])
+        self.assertTrue(commands[1][-1].endswith(":state/"))
         self.assertNotIn("--ignore-existing", commands[2])
         self.assertIn("--checksum", commands[2])
 

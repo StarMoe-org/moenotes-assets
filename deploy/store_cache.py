@@ -429,12 +429,14 @@ def push(args: argparse.Namespace) -> None:
             "rsync",
             "-rltp",
             "--checksum",
+            "--include=player-build-fingerprint.json",
+            "--exclude=*",
             "--info=stats2",
             "--rsync-path=store-push",
             "-e",
             ssh,
-            str(fingerprint),
-            f"{args.user}@{args.host}:state/player-build-fingerprint.json",
+            str(fingerprint.parent) + os.sep,
+            f"{args.user}@{args.host}:state/",
         ]
         print(f"[store-cache] pushing player fingerprint state to {args.host}", file=sys.stderr, flush=True)
         _run(fp_cmd)
