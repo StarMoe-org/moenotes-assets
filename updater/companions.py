@@ -362,11 +362,14 @@ def _prefab_texts(record, label, group, statuses=None):
         if (parent and parent not in seen) or (not parent and seen) or name != node.get("name"):
             raise CompanionError(f"Invalid {label} prefab hierarchy: {path}")
         if group != "effects":
-            _object(node.get("rect"), f"{label} RectTransform")
+            if not parent or node.get("rect") is not None:
+                _object(node.get("rect"), f"{label} RectTransform")
         seen.add(path)
         for component in _array(node.get("components"), f"{label} components"):
             _object(component, f"{label} component")
             name = _story_name(component.get("class") or component.get("type"), "component type").rsplit(".", 1)[-1]
+            if group != "effects" and (name in _TMP_CLASSES or name in ("Image", "RawImage")):
+                _object(node.get("rect"), f"{label} RectTransform")
             if name == root_type and not parent:
                 roots += 1
             if name in _TMP_CLASSES:

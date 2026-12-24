@@ -58,11 +58,18 @@ public sealed partial class AssetService
                 path[(cut + 1)..] == node.Get("name") as string,
                 $"{name}: duplicate root or out-of-order prefab node {path}");
             byPath.TryAdd(path, node);
-            if (rootClass is "AdvFrame" or "AdvStill" or "AdvChatWindow" or "UIAdvTalkWindow")
-                Require(node.Get("rect") is PyObject, $"{name}: no RectTransform on {path}");
+            var isUiPrefab = rootClass is "AdvFrame" or "AdvStill" or "AdvChatWindow" or "UIAdvTalkWindow";
+            var hasRect = node.Get("rect") is PyObject;
+            if (isUiPrefab)
+            {
+                if (cut < 0) Require(hasRect, $"{name}: no RectTransform on {path}");
+                else Require(node.Get("rect") is null or PyObject, $"{name}: invalid RectTransform on {path}");
+            }
             foreach (var component in StoryComponents(node))
             {
                 var type = StoryClass(component);
+                if (isUiPrefab && (StoryRuntime.IsTmpText(type) || type is "Image" or "RawImage"))
+                    Require(hasRect, $"{name}: no RectTransform on UI node {path}");
                 if (StoryRuntime.IsTmpText(type)) Require(texts.Add(path), $"{name}: ambiguous TMP component on {path}");
                 if (type == "Animator") Require(component.Get("m_Controller") is PyObject { Count: > 0 }, $"{name}: missing animation controller on {path}");
             }
