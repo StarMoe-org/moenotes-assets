@@ -186,7 +186,8 @@ def _collect_meta_blobs(store: Path) -> list[str]:
             except (OSError, ValueError):
                 continue
             if isinstance(doc, dict):
-                add_ref(doc.get("file"))
+                record = doc.get("record") if isinstance(doc.get("record"), dict) else doc
+                add_ref(record.get("file"))
 
     return sorted(rel for rel in needed if not (store / rel).is_file())
 

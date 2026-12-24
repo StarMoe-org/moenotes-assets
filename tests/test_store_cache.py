@@ -109,8 +109,11 @@ class StoreCacheRecognitionTests(unittest.TestCase):
         deck_payload = b'{"charts":[]}'
         deck_sha = digest(deck_payload)
         write(self.root, f"state/deck/{'a' * 64}.json", json.dumps({
-            "identity": "a" * 64,
-            "file": {"sha256": deck_sha, "bytes": len(deck_payload), "media_type": "application/json"},
+            "record": {
+                "identity": "a" * 64,
+                "file": {"sha256": deck_sha, "bytes": len(deck_payload), "media_type": "application/json"},
+            },
+            "sha256": "b" * 64,
         }).encode())
         expected = f"store/{deck_sha[:2]}/{deck_sha}.json"
         self.assertEqual(store_cache._collect_meta_blobs(self.root), [expected])
