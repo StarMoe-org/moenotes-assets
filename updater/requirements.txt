@@ -1,0 +1,7 @@
+nnnotes==0.2.7
+ournotes-sim==0.0.12
+Pillow==13.0.0
+numpy==2.5.4
+UnityPy==1.25.4
+astc-encoder-py==0.1.12
+boto3==1.42.95

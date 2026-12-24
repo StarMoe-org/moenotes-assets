@@ -4,8 +4,26 @@ C# / .NET 10 service and CLI for retrieving and exporting Our Notes Android asse
 It parses Addressables binary-v2 catalogs, downloads and decrypts dependencies,
 and exports TextAsset content, PNG/WebP image pairs, AAC audio and VP9/H.264 MP4 video.
 
-This is an independent interoperability project. No game login, player credentials,
-Unity Editor, Python, Rust runtime or proprietary CRI plugin is required.
+This is an independent interoperability project. The C# service runs without a game login,
+player credentials, Unity Editor, Python, a Rust runtime or a proprietary CRI plugin.
+
+The optional Python 3.13 updater publishes jackets, scores, music statistics, replays and all supported
+general Catalog assets from the five canonical sources to an isolated store with `--scope all --replay`.
+Use `--scope assets` with repeated `--asset` options for a deliberately limited selection. After building,
+run
+`python -B -m updater.release --store "$store"` to verify all languages and activate one root revision.
+The root includes selected media when present. Export a local site with
+`python -B -m updater.music_site --require-root --store "$store" --language zh-cn --output "$site"`.
+For a single switch across languages, run `python -B -m updater.site --store "$store" --output "$combined"`.
+To pin a format 2 chart and model site, add `--player "$chart_site"` to `updater.release` on each promotion.
+Run `updater.site` without `--player` to export the stored files. Save the root revision for rollback.
+`python -B -m updater.release --store "$store" --rollback "$revision"` restores a pinned player without its source directory.
+Run the export again to switch the site. Read the outer `build.json` to locate the immutable `siteRoot`.
+Use separate output directories outside the store for each export mode.
+Local checks covered five-language music snapshots, rollback with synthetic player files and equal-size stage replacements in both local base formats.
+Live2D checks covered local APK extraction and rebuild decisions after APK or catalog hash changes. The main-site replay engine completed all 2,020 five-language catalog entries. Rendering still needs a complete stage and model build.
+See [通用资源导出器进度与接入方案](docs/ASSET_UPDATER.md) for the five-language acceptance results,
+rollback commands, known limits and the integration roadmap.
 
 ## Build and run
 
@@ -123,8 +141,8 @@ The embedded class database can be overridden with `class_data = "/path/classdat
 Use a **new data directory** for this C# release. It stores `csharp.sqlite`, retained
 catalog binaries, immutable exports, and temporary jobs. A directory containing
 the old Rust `index.sqlite` is rejected before cleanup; automatic migration of
-old tasks/exports is not implemented. This branch contains only the C# implementation;
-the previous Rust implementation remains available in Git history.
+old tasks/exports is not implemented. The previous Rust implementation remains available
+in Git history. Keep the Python updater's publication store separate from the C# data directory.
 The new API omits the old `/v1` prefix; see the API document for exact routes.
 
 Concurrent requests share downloads and exports. A cancelled caller does not
@@ -163,13 +181,20 @@ The application process runs as UID/GID 65532; bind mounts must be writable by
 UID/GID 65532.
 `/health` reports liveness; `/ready` checks SQLite and writable temporary storage.
 
-If the server's normal egress gets HTTP 403 from the JP service, run Mihomo or
-another HTTP proxy on the host and configure only JP traffic to use it. The
-application keeps ordinary metadata and other-region requests on the direct
-route. The proxy must listen on an address reachable from the container, not
-only on the host's `127.0.0.1`; Mihomo's `mixed-port` works with the HTTP URL
-below. `jp_proxy` accepts only an HTTP(S) proxy origin without credentials or a
-path; a `socks5://` URL is intentionally rejected.
+If a trusted JP1 Version broker is configured, the service uses it only to obtain
+a 60-second credential lease bound to the pinned client/resource version. Set
+`jp_version_broker_url` and inject the shared high-entropy
+`MOENOTES_JP_VERSION_BROKER_TOKEN` from the trusted build secret store; do not put
+the token in TOML, logs or artifacts. Broker mode fails closed and makes the JP
+CDN client direct, so catalog/bundle downloads do not traverse JP1 or Mihomo.
+
+Without broker mode, if the server's normal egress gets HTTP 403 from the JP
+service, run Mihomo or another HTTP proxy on the host and configure only JP
+traffic to use it. The application keeps ordinary metadata and other-region
+requests on the direct route. The proxy must listen on an address reachable from
+the container, not only on the host's `127.0.0.1`; Mihomo's `mixed-port` works
+with the HTTP URL below. `jp_proxy` accepts only an HTTP(S) proxy origin without
+credentials or a path; a `socks5://` URL is intentionally rejected.
 
 ```sh
 docker run --rm --add-host=host.docker.internal:host-gateway \
@@ -269,6 +294,16 @@ Downloads can be skipped for previously verified identical bundle identities onl
 within the same region and download root. JP's version/hash bundle root is
 part of that check. Output reuse and blob deduplication verify cached SHA256 values;
 missing or damaged outputs fail explicitly and existing data is retained for repair.
+
+## Static release deployment
+
+The CNB `web_trigger_assets_release` and `api_trigger_assets_release` pipelines build on an 8-core / 16-GiB runner and upload only verified static files. The updater selects five canonical Catalog sources (TW Simplified, TW Traditional, EN, KR, JP), not the 16-region/locale matrix: `--scope all --replay` now includes jackets, scores/music data, and every generally supported C# Catalog asset, with explicit delegated/skipped inventory counts. The build also extracts and publishes the verified APK-derived `apk.json`, script-class map, and shader files; the original APK is kept out of the public package. Story, recognition, Game UI, puzzle, chart/model site generation, and the remaining `storage.bdon.moe` attachments are still being integrated and are not yet claimed as part of the production bundle. The asset host never runs extraction or conversion. The protected web trigger is the manual button; the API trigger is reserved for a separately provisioned CNB `repo-cnb-trigger:rw` token. Do not place that trigger token in the JP broker secret or in this repository. Before extraction, the pipeline shallow-clones `StarMoe-org/moenotes-masterdata` with a blob-filtered sparse checkout: `current_version.json`, each region's `MasterManifest.json`, and only the 66 MasterData tables required by replay/deck generation. It checks the cloned region versions and hashes against the live version document before starting downloads, then reads the tables locally instead of making hundreds of per-table HTTP requests. The local updater store is checkpointed in the pipeline workspace during the run, with uv's interpreter and package caches kept beside it; rsync uses checksum-verified partial transfers into a revision-specific staging directory.
+
+Before enabling the production button, provision the server once as root with `deploy/install-server.sh /path/to/deploy-ed25519.pub`. Put only the matching private key (base64 encoded) and the independently verified host-key line into the trusted CNB `ci-secrets/.env-moenotes-version` import as `MOENOTES_ASSET_DEPLOY_KEY_B64` and `MOENOTES_ASSET_DEPLOY_KNOWN_HOSTS`. Keep the existing broker token in that file too. The pipeline checks these values before installing tools or starting a build; it does not print them. Do not generate `known_hosts` with `ssh-keyscan` during a build.
+
+Install `deploy/moenotes-assets.nginx.conf` inside the existing HTTPS server block and reload Nginx after checking the configuration. Preserve the existing Cloudflare source-IP allowlist. Clients fetch `/moenotes-assets/current.json` without caching, then load files under its `version_path`; immutable version directories are retained for rollback. The publisher validates the manifest, file count, total bytes and every SHA-256 before atomically replacing `current.json`. A failed or interrupted upload leaves the active pointer untouched. Roll back by invoking the restricted `publish <revision>` SSH command for a retained revision.
+
+For a local protocol check, run `python -B -m unittest discover -s tests -p test_deploy.py -v` and `python -B -m deploy.client publish-local --input /path/to/combined --remote-root /tmp/moenotes-assets-test`. The source configuration [config.runner.toml](config.runner.toml) contains no credentials; its non-JP CDN roots are fail-closed placeholders and version data supplies the actual release origins.
 
 ## Version tracking
 

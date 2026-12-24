@@ -84,6 +84,10 @@ allow_loopback_http = false
 # The trusted JP API/CDN origins have official defaults. Override only at top level:
 # jp_api_origin = "https://api.bang-dream-on.jp"
 # jp_cdn_origin = "https://static.bang-dream-on.jp"
-# Optional HTTP(S) proxy for JP API/CDN requests only. Do not use a SOCKS URL here.
+# Optional HTTP(S) proxy for legacy direct JP API/CDN requests. Do not use a SOCKS URL here.
 # MOENOTES_JP_PROXY, MOENOTES_JP_PROXY_USER and MOENOTES_JP_PROXY_PASSWORD take precedence when set.
 # jp_proxy = "http://host.docker.internal:7890"
+# Optional protected JP Version broker. Broker mode fetches only the short-lived CDN credential;
+# the Runner still connects directly to the JP CDN. The token is environment-only, never put it here.
+# jp_version_broker_url = "https://metadata.bdon.moe/jp/version-lease"
+# Set MOENOTES_JP_VERSION_BROKER_TOKEN in the trusted build environment.

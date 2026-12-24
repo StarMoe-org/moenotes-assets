@@ -1,6 +1,8 @@
+using System.Runtime.CompilerServices;
 using System.Text.Json.Nodes;
 using System.Threading.Channels;
 using static MoenotesAssets.Config;
+[assembly: InternalsVisibleTo("MoenotesAssets.Tests")]
 namespace MoenotesAssets;
 
 public sealed record ModelSiteRequest(string[]? Models = null, bool Force = false, string? Snapshot = null, string? Region = null, string? Locale = null);
@@ -15,7 +17,6 @@ public sealed partial class AssetService
     private int pendingModelRequests;
     private Task modelRunner = Task.CompletedTask;
     private readonly SemaphoreSlim apkGate = new(1);
-    private readonly Dictionary<(string, long, DateTime), string> apkHashes = [];
     public TaskInfo? LastAutomaticModelSite { get; private set; }
     private bool ModelSiteConfigured => Config.Apk.Length > 0 || Config.Playfetch.Length > 0;
     public string ApkRoot => Path.Combine(Config.DataDir, "apk");
@@ -82,16 +83,16 @@ public sealed partial class AssetService
     /// The CDN bundles of a model's closure. Its only APK-local dependency is shared_monoscripts, whose script classes
     /// come from the APK data instead.
     /// </summary>
-    private static Location[] ModelBundles(Catalog catalog, string key)
+    internal static Location[] ModelBundles(Catalog catalog, string key)
     {
         var locations = catalog.Closure(key);
-        var local = locations.Where(l => !Uri.TryCreate(l.Internal, UriKind.Absolute, out var u) || u.Scheme is not ("http" or "https")).ToArray();
+        var local = locations.Where(l => !Catalog.IsRemote(l.Internal)).ToArray();
         Require(local.All(l => l.Internal.EndsWith("/shared_monoscripts.bundle", StringComparison.Ordinal)),
             $"Unsupported local dependency: {local.FirstOrDefault(l => !l.Internal.EndsWith("/shared_monoscripts.bundle", StringComparison.Ordinal))?.Internal}");
         return [.. locations.Except(local)];
     }
 
-    private async Task BuildModel(Snapshot snapshot, Catalog catalog, string id, string key, string inputs, string apkData, JsonObject? names, CancellationToken token)
+    private async Task BuildModel(Snapshot snapshot, Catalog catalog, string id, string key, string inputs, string apkData, JsonObject? names, CancellationToken token, string? siteRoot = null)
     {
         var target = catalog.Target(key); var locations = ModelBundles(catalog, key);
         var inputBytes = locations.Sum(l => l.Options!.Size);
@@ -104,9 +105,13 @@ public sealed partial class AssetService
             Directory.CreateDirectory(stage); var output = Path.Combine(stage, "out");
             Artifact[] files;
             await workers.WaitAsync(token);
-            try { files = await Processes.Worker(new(Config.ForSnapshot(snapshot), target, leases.Select(l => l.Value.Input).ToArray(), output, Mode: "live2d", ApkData: apkData), stage, token); }
+            try
+            {
+                if (updaterSession != null) Interlocked.Increment(ref updaterSession.Extractions);
+                files = await Processes.Worker(new(Config.ForSnapshot(snapshot), target, leases.Select(l => l.Value.Input).ToArray(), output, Mode: "live2d", ApkData: apkData), stage, token);
+            }
             finally { workers.Release(); }
-            ModelSite.Ingest(ChartSiteRoot, id, key, output, files.Select(f => f.Name), names, inputs);
+            ModelSite.Ingest(siteRoot ?? ChartSiteRoot, id, key, output, files.Select(f => f.Name), names, inputs);
         }
         finally
         {
@@ -126,8 +131,7 @@ public sealed partial class AssetService
         {
             var apk = Config.Apk.Length > 0 ? Config.Apk : await PullApk(token);
             Require(File.Exists(apk), $"APK {apk} not found");
-            var info = new FileInfo(apk); var cacheKey = (info.FullName, info.Length, info.LastWriteTimeUtc);
-            if (!apkHashes.TryGetValue(cacheKey, out var sha256)) apkHashes[cacheKey] = sha256 = await Task.Run(() => ApkData.FileSha256(apk), token);
+            var sha256 = await Task.Run(() => ApkData.FileSha256(apk), token);
             var directory = Path.Combine(ApkDataRoot, sha256);
             if (!File.Exists(Path.Combine(directory, ApkData.Manifest)))
             {

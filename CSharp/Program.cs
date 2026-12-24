@@ -1,9 +1,16 @@
 using MoenotesAssets;
-const string usage = "Usage: moenotes-assets serve CONFIG.toml | scan CONFIG.toml | refresh CONFIG.toml | update CONFIG.toml [--force] | list CONFIG.toml [PREFIX] | export CONFIG.toml KEY... | export CONFIG.toml --prefix PREFIX | chart-site CONFIG.toml [--force] [MUSIC_ID...] | model-site CONFIG.toml [--force] [MODEL_ID...] | chart-base NNNOTES_SITE OUT.zip SOURCE | apk-data BASE.APK OUT_DIR | --version";
+const string usage = "Usage: moenotes-assets serve CONFIG.toml | asset-source CONFIG.toml | jacket-source CONFIG.toml | scan CONFIG.toml | refresh CONFIG.toml | update CONFIG.toml [--force] | list CONFIG.toml [PREFIX] | export CONFIG.toml KEY... | export CONFIG.toml --prefix PREFIX | chart-site CONFIG.toml [--force] [MUSIC_ID...] | model-site CONFIG.toml [--force] [MODEL_ID...] | chart-base NNNOTES_SITE OUT.zip SOURCE | apk-data BASE.APK OUT_DIR [--scripts-apk SCRIPTS.APK [--shared-mask-apk MASK.APK]] | --version";
 try
 {
     if (args.Length == 1 && args[0] is "--help" or "-h") { Console.WriteLine(usage); return 0; }
     if (args.Length == 1 && args[0] == "--version") { Console.WriteLine("moenotes-assets 0.2.0-csharp (.NET 10)"); return 0; }
+    if (args.Length == 2 && args[0] is "asset-source" or "jacket-source")
+    {
+        Console.InputEncoding = new System.Text.UTF8Encoding(false);
+        Console.OutputEncoding = new System.Text.UTF8Encoding(false);
+        await AssetService.SupplyAssets(Config.Load(args[1]), Console.In, Console.Out, jacketsOnly: args[0] == "jacket-source");
+        return 0;
+    }
     if (args.Length == 4 && args[0] == "chart-base")
     {
         // Packs an nnnotes `web` site as a static base package (docs/CHART_SITE.md); prints its facts and sha256.
@@ -13,11 +20,21 @@ try
         info["bytes"] = zip.Length;
         Console.WriteLine(info.ToJsonString(new System.Text.Json.JsonSerializerOptions { WriteIndented = true })); return 0;
     }
-    if (args.Length == 3 && args[0] == "apk-data")
+    if (args is ["apk-data", var apkPath, var directory, .. var apkOptions])
     {
-        // Extracts what Live2D models need from a base.apk into a directory (docs/MODEL_SITE.md).
-        ApkData.Extract(args[1], args[2], new Config());
-        var data = ApkData.Load(args[2]);
+        static bool IsPath(string value) => !string.IsNullOrWhiteSpace(value) && !value.StartsWith("--", StringComparison.Ordinal);
+        if (!IsPath(apkPath) || !IsPath(directory)) { Console.Error.WriteLine(usage); return 2; }
+        string? scriptsApk = null, sharedMaskApk = null;
+        switch (apkOptions)
+        {
+            case []: break;
+            case ["--scripts-apk", var scripts] when IsPath(scripts): scriptsApk = scripts; break;
+            case ["--scripts-apk", var split, "--shared-mask-apk", var mask] when IsPath(split) && IsPath(mask):
+                scriptsApk = split; sharedMaskApk = mask; break;
+            default: Console.Error.WriteLine(usage); return 2;
+        }
+        ApkData.Extract(apkPath, directory, new Config(), scriptsApk, sharedMaskApk);
+        var data = ApkData.Load(directory);
         Console.WriteLine(Json.Write(new { data.Sha256, data.UnityVersion, data.ScriptFile, scripts = data.Scripts.Count, resources = data.Resources.Keys, shaders = data.Shaders.Keys })); return 0;
     }
     if (args.Length >= 6 && args[0] == "live2d-model")

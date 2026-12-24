@@ -154,7 +154,7 @@ jobs:
             > "$WORK/updater-report.json"
           PLAYER_REVISION="$("$PYTHON" -B -c 'import json,sys; print(json.load(open(sys.argv[1]))["player_revision"])' "$WORK/updater-report.json")"
           COMPANIONS_REVISION="$("$PYTHON" -B -c 'import json,sys; print(json.load(open(sys.argv[1]))["companions_revision"])' "$WORK/updater-report.json")"
-          "$PYTHON" -B -m updater.release --store "$STORE" \
+          "$PYTHON" -B -m updater.release --store "$STORE" --no-verify-blobs \
             --player-revision "$PLAYER_REVISION" \
             --companions-revision "$COMPANIONS_REVISION"
 

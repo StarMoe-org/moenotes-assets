@@ -1,0 +1,60 @@
+# Runner-only source configuration. Inject the JP broker token from the trusted CNB secret import.
+listen = "127.0.0.1:8091"
+data_dir = ".runner-data"
+region = "tw"
+cdn_root = "https://cdn.example.invalid"
+locale = "zh-Hant"
+bili_version = "main"
+downloads = 32
+workers = 16 # Oversubscribed 16 workers on 8c16g Zen 5 to overlap CDN I/O; overridable via MOENOTES_ASSET_WORKERS.
+videos = 4
+ffmpeg_threads = 2
+queue_limit = 256
+max_keys = 200000
+# Each export reserves its input set plus output_bytes + 2 * expanded_bytes (up to ~8 GiB).
+# 160 GiB of disk budget admits all 16 workers plus concurrent downloads without queuing.
+temp_bytes = 171798691840
+input_bytes = 2147483648
+output_bytes = 2147483648
+expanded_bytes = 2147483648
+memory_threshold = 33554432
+# Sampled per C# worker; leave room for FFmpeg, the coordinator and packaging.
+worker_memory_bytes = 1342177280
+worker_timeout_secs = 3600
+download_timeout_secs = 300
+ffmpeg = "ffmpeg"
+ffprobe = "ffprobe"
+version_url = "https://metadata.bdon.moe/current_version.json"
+version_poll_secs = 0
+# The production player reads verified local master tables, not the service's live master roots.
+chart_base_url = "https://github.com/StarMoe-org/ournotes-player/releases/download/static-base-tw-1.0.1/ournotes-static-base-tw-1.0.1.zip"
+chart_base_sha256 = "ab6ee0103e32812be74e61735a5479b6403ceb624d96613d0e70dbd17b3cca7a"
+jp_version_broker_url = "https://metadata.bdon.moe/jp/version-lease"
+
+[[regions]]
+id = "tw"
+cdn_root = "https://cdn.example.invalid"
+locale = "zh-Hant"
+locales = ["zh-Hans", "zh-Hant"]
+metadata_region = "hk-tw-mo"
+
+[[regions]]
+id = "en"
+cdn_root = "https://cdn.example.invalid"
+locale = "en"
+locales = ["en"]
+metadata_region = "en"
+
+[[regions]]
+id = "kr"
+cdn_root = "https://cdn.example.invalid"
+locale = "ko"
+locales = ["ko"]
+metadata_region = "kr"
+
+[[regions]]
+id = "jp"
+cdn_root = "https://static.bang-dream-on.jp"
+locale = "ja"
+locales = ["ja"]
+metadata_region = "jp"

@@ -18,7 +18,8 @@ public class PipelineTests
     public void UrlAndTomlBoundaries()
     {
         var c = new Config { CdnRoot = "https://cdn.invalid/prod" }; c.Validate(); Assert.Equal("https://cdn.invalid/prod/asset/Android/a", c.AssetUri("https://dummy.net/asset/Android/a").AbsoluteUri);
-        foreach (var id in new[] { "file:///a", "https://dummy.net/asset/Android/../x", "https://dummy.net/asset/Android/%2e%2e/x", "https://dummy.net/asset/Android/a?x=1" }) Assert.Throws<InvalidDataException>(() => c.AssetUri(id));
+        Assert.Equal("https://cdn.invalid/prod/asset/Android/emb.bundle", c.AssetUri("{UnityEngine.AddressableAssets.Addressables.RuntimePath}/Android/emb.bundle").AbsoluteUri);
+        foreach (var id in new[] { "file:///a", "https://dummy.net/asset/Android/../x", "https://dummy.net/asset/Android/%2e%2e/x", "https://dummy.net/asset/Android/a?x=1", "{UnityEngine.AddressableAssets.Addressables.RuntimePath}/Windows/emb.bundle", "{UnityEngine.AddressableAssets.Addressables.RuntimePath}/Android/../x" }) Assert.Throws<InvalidDataException>(() => c.AssetUri(id));
         using var dir = new TempDirectory(); var path = Path.Combine(dir.Path, "config.toml"); File.WriteAllText(path, "cdn_root = \"https://cdn.invalid/prod\" # comment\nworkers = 3\ncri_key = 8594927479\n"); Assert.Equal(3, Config.Load(path).Workers);
         File.AppendAllText(path, "typo = 2\n"); Assert.Throws<System.Text.Json.JsonException>(() => Config.Load(path));
     }
@@ -33,7 +34,7 @@ public class PipelineTests
     public async Task UnityTextThroughWorkerAndCrc()
     {
         using var dir = new TempDirectory(); var (bytes, encrypted) = Fixture.Create(); var catalog = Catalog.Parse(bytes); var location = catalog.Closure(Fixture.Key)[0]; Crypto.Decrypt(encrypted, "fixture.bundle", 0);
-        var path = Path.Combine(dir.Path, "fixture.bundle"); File.WriteAllBytes(path, encrypted); var job = new WorkerJob(new Config { CdnRoot = "https://cdn.invalid" }, catalog.Target(Fixture.Key), [new(location, path)], Path.Combine(dir.Path, "out"));
+        var path = Path.Combine(dir.Path, "fixture.bundle"); File.WriteAllBytes(path, encrypted); var job = new WorkerJob(new Config { CdnRoot = "https://cdn.invalid", JpVersionBrokerUrl = "https://metadata.invalid/jp/version-lease", JpVersionBrokerToken = new string('x', 32) }, catalog.Target(Fixture.Key), [new(location, path)], Path.Combine(dir.Path, "out"));
         var artifacts = await Processes.Worker(job, dir.Path, CancellationToken.None); Assert.Single(artifacts); Assert.Equal("application/json", artifacts[0].MediaType); Assert.Equal(Fixture.Body, File.ReadAllBytes(Path.Combine(job.Output, artifacts[0].Name)));
         var bad = location with { Options = location.Options! with { Crc = location.Options!.Crc ^ 1 } }; var error = await Assert.ThrowsAsync<InvalidDataException>(() => Processes.Worker(job with { Inputs = [new(bad, path)], Output = Path.Combine(dir.Path, "bad") }, dir.Path, CancellationToken.None)); Assert.Contains("CRC", error.Message);
     }

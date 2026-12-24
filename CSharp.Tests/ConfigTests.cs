@@ -20,4 +20,13 @@ public class ConfigTests
         new Config { CdnRoot = "https://cdn.invalid/prod", MaxKeys = 500_000 }.Validate();
         Assert.Throws<InvalidDataException>(() => new Config { CdnRoot = "https://cdn.invalid/prod", MaxKeys = 500_001 }.Validate());
     }
+
+    [Fact]
+    public void AssetWorkerEnvironmentOverrideIsBounded()
+    {
+        Assert.Equal(8, Config.ParseWorkerOverride("8"));
+        Assert.Equal(16, Config.ParseWorkerOverride("16"));
+        foreach (var invalid in new[] { "", "0", "17", "-1", " 8", "eight" })
+            Assert.Throws<InvalidDataException>(() => Config.ParseWorkerOverride(invalid));
+    }
 }

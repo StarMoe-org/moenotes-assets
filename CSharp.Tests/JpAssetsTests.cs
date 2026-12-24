@@ -1,5 +1,6 @@
 using System.IO.Compression;
 using System.Net;
+using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json.Nodes;
 using Microsoft.AspNetCore.Builder;
@@ -18,6 +19,15 @@ public class JpAssetsTests
 {
     private const string Hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     private static string Address(WebApplication app) => app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single();
+    private sealed class StubHandler(Func<HttpRequestMessage, HttpResponseMessage> respond) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            var response = respond(request);
+            response.RequestMessage ??= request;
+            return Task.FromResult(response);
+        }
+    }
 
     [Fact]
     public void ValidatesJpProxyAsAnHttpOrigin()
@@ -34,6 +44,164 @@ public class JpAssetsTests
             "http://host.docker.internal:7890#proxy"
         })
             Assert.Throws<InvalidDataException>(() => (config with { JpProxy = proxy }).Validate());
+    }
+
+    [Fact]
+    public void ValidatesBrokerEndpointAndKeepsTokenOutOfSerializedConfig()
+    {
+        var token = new string('t', 48);
+        var config = new Config
+        {
+            CdnRoot = "https://static.bang-dream-on.jp",
+            JpVersionBrokerUrl = "https://metadata.bdon.moe/jp/version-lease",
+            JpVersionBrokerToken = token
+        };
+        config.Validate();
+        Assert.Equal(config.JpVersionBrokerUrl, config.JpVersionBrokerUri()!.AbsoluteUri);
+        Assert.DoesNotContain(token, Json.Write(config));
+        Assert.DoesNotContain(token, config.ToString());
+        Assert.Null((config with { JpVersionBrokerUrl = "", JpVersionBrokerToken = "" }).JpVersionBrokerUri());
+
+        foreach (var url in new[]
+        {
+            "http://metadata.bdon.moe/jp/version-lease",
+            "https://user:password@metadata.bdon.moe/jp/version-lease",
+            "https://metadata.bdon.moe/jp/version-lease?target=other",
+            "https://metadata.bdon.moe/other"
+        })
+            Assert.Throws<InvalidDataException>(() => (config with { JpVersionBrokerUrl = url }).Validate());
+        Assert.Throws<InvalidDataException>(() => (config with { JpVersionBrokerToken = "short" }).Validate());
+        Assert.Throws<InvalidDataException>(() => (config with { JpVersionBrokerUrl = "", JpVersionBrokerToken = token }).Validate());
+    }
+
+    [Fact]
+    public void BrokerModeKeepsJpCdnTransportDirect()
+    {
+        var broker = new Config
+        {
+            CdnRoot = "https://static.bang-dream-on.jp",
+            JpVersionBrokerUrl = "https://metadata.bdon.moe/jp/version-lease",
+            JpVersionBrokerToken = new string('z', 48),
+            JpProxy = "http://proxy.example:7890"
+        };
+        broker.Validate();
+        using var brokerHandler = AssetService.CreateJpHttpHandler(broker);
+        Assert.False(brokerHandler.UseProxy);
+
+        var legacy = new Config { CdnRoot = "https://static.bang-dream-on.jp", JpProxy = "http://proxy.example:7890" };
+        legacy.Validate();
+        using var legacyHandler = AssetService.CreateJpHttpHandler(legacy);
+        Assert.True(legacyHandler.UseProxy);
+    }
+
+    [Fact]
+    public async Task FetchesOnlyAValidNoStoreLeaseBoundToPinnedAsset()
+    {
+        var token = new string('b', 48);
+        var config = new Config
+        {
+            CdnRoot = "https://static.bang-dream-on.jp",
+            JpVersionBrokerUrl = "https://metadata.bdon.moe/jp/version-lease",
+            JpVersionBrokerToken = token
+        };
+        var root = config.JpCdnOrigin + "/asset/1.0.0.100/Android/" + Hash;
+        var source = new JpAssetSource("jp", "Android", "1.0.0.100", Hash, root + "/catalog_main.bin", root,
+            config.JpApiOrigin, "1.0.4");
+        var credential = "synthetic-broker-credential";
+        var lease = new JpVersionBrokerLease(config.JpApiOrigin, config.JpCdnOrigin, source.ClientVersion,
+            source.Version, source.Hash, credential, DateTimeOffset.UtcNow.AddSeconds(60));
+        using var client = new HttpClient(new StubHandler(request =>
+        {
+            Assert.Equal(HttpMethod.Post, request.Method);
+            Assert.Equal(config.JpVersionBrokerUrl, request.RequestUri!.AbsoluteUri);
+            Assert.Equal("Bearer", request.Headers.Authorization?.Scheme);
+            Assert.Equal(token, request.Headers.Authorization?.Parameter);
+            var payload = JsonNode.Parse(request.Content!.ReadAsStringAsync().GetAwaiter().GetResult())!;
+            Assert.Equal(source.ClientVersion, payload["client_version"]!.GetValue<string>());
+            Assert.Equal(source.Version, payload["resource_version"]!.GetValue<string>());
+            Assert.Equal(source.Hash, payload["resource_hash"]!.GetValue<string>());
+            Assert.False(payload["refresh"]!.GetValue<bool>());
+            var response = new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(Json.Write(lease), Encoding.UTF8, "application/json")
+            };
+            response.Headers.CacheControl = new CacheControlHeaderValue { NoStore = true, Private = true };
+            return response;
+        }));
+
+        var result = await AssetService.FetchJpVersionBroker(client, config, source, CancellationToken.None);
+        Assert.Equal("0", result.Headers["grpc-status"]);
+        Assert.Equal(config.JpCdnOrigin, result.Headers["x-sirius-env"]);
+        Assert.Equal(credential, result.Headers["x-sirius-cred"]);
+        Assert.Equal(lease.ExpiresAt, result.LeaseExpiresAt);
+        Assert.Equal((lease.ResourceVersion, lease.ResourceHash), AssetService.SelectJpAsset(result.Headers["x-asset-version"], source.ClientVersion));
+        Assert.Equal(new byte[5], result.Body);
+        using var refreshClient = new HttpClient(new StubHandler(request =>
+        {
+            var payload = JsonNode.Parse(request.Content!.ReadAsStringAsync().GetAwaiter().GetResult())!;
+            Assert.True(payload["refresh"]!.GetValue<bool>());
+            var response = new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(Json.Write(lease), Encoding.UTF8, "application/json")
+            };
+            response.Headers.CacheControl = new CacheControlHeaderValue { NoStore = true };
+            return response;
+        }));
+        await AssetService.FetchJpVersionBroker(refreshClient, config, source, CancellationToken.None, refresh: true);
+        Assert.DoesNotContain(credential, result.ToString());
+
+        foreach (var invalidLease in new[]
+        {
+            lease with { ApiOrigin = "https://attacker.invalid" },
+            lease with { CdnOrigin = "https://attacker.invalid" },
+            lease with { ResourceHash = new string('c', 32) },
+            lease with { ExpiresAt = DateTimeOffset.UtcNow.AddSeconds(-1) },
+            lease with { ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(10) },
+            lease with { Credential = "bad\ncredential" }
+        })
+        {
+            using var invalidClient = new HttpClient(new StubHandler(_ =>
+            {
+                var response = new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(Json.Write(invalidLease), Encoding.UTF8, "application/json")
+                };
+                response.Headers.CacheControl = new CacheControlHeaderValue { NoStore = true };
+                return response;
+            }));
+            var error = await Assert.ThrowsAsync<InvalidDataException>(() =>
+                AssetService.FetchJpVersionBroker(invalidClient, config, source, CancellationToken.None));
+            Assert.DoesNotContain(credential, error.Message);
+        }
+
+        using var cacheableClient = new HttpClient(new StubHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(Json.Write(lease), Encoding.UTF8, "application/json")
+        }));
+        await Assert.ThrowsAsync<InvalidDataException>(() =>
+            AssetService.FetchJpVersionBroker(cacheableClient, config, source, CancellationToken.None));
+
+        using var unauthorizedClient = new HttpClient(new StubHandler(_ => new HttpResponseMessage(HttpStatusCode.Unauthorized)
+        {
+            Content = new StringContent(credential)
+        }));
+        var unauthorized = await Assert.ThrowsAsync<InvalidDataException>(() =>
+            AssetService.FetchJpVersionBroker(unauthorizedClient, config, source, CancellationToken.None));
+        Assert.DoesNotContain(credential, unauthorized.Message);
+
+        using var redirectClient = new HttpClient(new StubHandler(_ =>
+        {
+            var response = new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                RequestMessage = new HttpRequestMessage(HttpMethod.Post, "https://attacker.invalid/lease"),
+                Content = new StringContent(Json.Write(lease), Encoding.UTF8, "application/json")
+            };
+            response.Headers.CacheControl = new CacheControlHeaderValue { NoStore = true };
+            return response;
+        }));
+        var redirected = await Assert.ThrowsAsync<InvalidDataException>(() =>
+            AssetService.FetchJpVersionBroker(redirectClient, config, source, CancellationToken.None));
+        Assert.DoesNotContain(credential, redirected.Message);
     }
 
     [Fact]

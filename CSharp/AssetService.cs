@@ -27,6 +27,21 @@ public sealed partial class AssetService : IAsyncDisposable
     private Task storageSweep = Task.CompletedTask;
     private sealed record Download(WorkerInput Input, string Hash, string PlainHash, string Directory);
     public static long Now => DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+    internal static SocketsHttpHandler CreateJpHttpHandler(Config config)
+    {
+        // Broker mode obtains only the Version credential; JP CDN traffic stays direct.
+        var proxy = config.JpVersionBrokerUri() == null ? config.JpProxyUri() : null;
+        var proxyHandler = proxy == null ? null : new WebProxy(proxy);
+        if (proxyHandler != null && config.JpProxyUser.Length > 0)
+            proxyHandler.Credentials = new NetworkCredential(config.JpProxyUser, config.JpProxyPassword);
+        return new SocketsHttpHandler
+        {
+            AllowAutoRedirect = false,
+            UseProxy = proxy != null,
+            Proxy = proxyHandler,
+            AutomaticDecompression = DecompressionMethods.None
+        };
+    }
     public AssetService(Config config)
     {
         config.Validate(); Config = config with { DataDir = Path.GetFullPath(config.DataDir) };
@@ -61,18 +76,7 @@ public sealed partial class AssetService : IAsyncDisposable
             Phase("tmp");
             Console.Error.WriteLine($"[startup] storage recovery {string.Join(' ', phases)}");
             http = new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false, UseProxy = false, AutomaticDecompression = DecompressionMethods.None }) { Timeout = Timeout.InfiniteTimeSpan };
-            var jpProxy = Config.JpProxyUri();
-            var jpProxyHandler = jpProxy == null ? null : new WebProxy(jpProxy);
-            if (jpProxyHandler != null && Config.JpProxyUser.Length > 0)
-                jpProxyHandler.Credentials = new NetworkCredential(Config.JpProxyUser, Config.JpProxyPassword);
-            jpHttp = new HttpClient(new SocketsHttpHandler
-            {
-                AllowAutoRedirect = false,
-                UseProxy = jpProxy != null,
-                Proxy = jpProxyHandler,
-                AutomaticDecompression = DecompressionMethods.None
-            })
-            { Timeout = Timeout.InfiniteTimeSpan };
+            jpHttp = new HttpClient(CreateJpHttpHandler(Config)) { Timeout = Timeout.InfiniteTimeSpan };
             downloads = new(config.Downloads); workers = new(config.Workers); videos = new(config.Videos); queue = new(config.QueueLimit);
             Budget = new(config.TempBytes);
             downloadWork = new(d => RemoveTree(d.Directory));
@@ -351,32 +355,56 @@ public sealed partial class AssetService : IAsyncDisposable
             Require(options.Size > 0 && options.Size <= Config.InputBytes, "Input size budget");
             directory = Path.Combine(Config.DataDir, "tmp", "download-" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(directory);
             var path = Path.Combine(directory, "payload");
-            var uri = snapshot.Assets?.AssetUri(location.Internal) ?? (Config with { CdnRoot = snapshot.CdnRoot }).AssetUri(location.Internal);
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token); timeout.CancelAfter(TimeSpan.FromSeconds(Config.DownloadTimeoutSecs));
-            using var response = await SendAsset(uri, snapshot.Assets, false, timeout.Token);
-            Require(response.StatusCode == HttpStatusCode.OK, $"CDN HTTP {(int)response.StatusCode}");
-            Require(response.Content.Headers.ContentLength is null || response.Content.Headers.ContentLength == options.Size, "Content-Length mismatch");
-            await using var source = await response.Content.ReadAsStreamAsync(timeout.Token);
-            await using var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536, true);
-            using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-            using var plainHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-            var buffer = new byte[65536]; long received = 0; int n;
-            var name = location.Internal.Split('/').Last();
-            var encrypted = location.Provider == Catalog.Crypt && !Crypto.Builtin(name);
-            while ((n = received == 0 ? await source.ReadAtLeastAsync(buffer, (int)Math.Min(8, options.Size), false, timeout.Token) : await source.ReadAsync(buffer, timeout.Token)) > 0)
+            Uri uri;
+            if (snapshot.Assets != null && Catalog.IsAddressablesRuntime(location.Internal))
             {
-                Require(received + n <= options.Size, "Download exceeds catalog size");
-                hash.AppendData(buffer, 0, n);
-                if (received == 0 && buffer.AsSpan(0, n).StartsWith("UnityFS\0"u8)) encrypted = false;
-                if (encrypted) Crypto.Decrypt(buffer.AsSpan(0, n), name, received);
-                plainHash.AppendData(buffer, 0, n);
-                await output.WriteAsync(buffer.AsMemory(0, n), timeout.Token); received += n;
+                var relative = location.Internal[Catalog.AddressablesRuntimePath.Length..];
+                Require(relative.StartsWith("Android/", StringComparison.Ordinal) && relative.Length > "Android/".Length,
+                    "Invalid JP Addressables runtime asset path");
+                uri = snapshot.Assets.AssetUri(JpAssetSource.Placeholder + relative["Android/".Length..]);
             }
-            Require(received == options.Size, "Truncated download");
-            await output.FlushAsync(timeout.Token);
-            var rawDigest = Convert.ToHexStringLower(hash.GetHashAndReset()); var plainDigest = Convert.ToHexStringLower(plainHash.GetHashAndReset());
-            Store.Observe(snapshot.Id, location, rawDigest, plainDigest);
-            return new(new(location, path), rawDigest, plainDigest, directory);
+            else uri = snapshot.Assets?.AssetUri(location.Internal) ?? (Config with { CdnRoot = snapshot.CdnRoot }).AssetUri(location.Internal);
+            for (var attempt = 1; ; attempt++)
+            {
+                try
+                {
+                    if (File.Exists(path)) File.Delete(path);
+                    using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token); timeout.CancelAfter(TimeSpan.FromSeconds(Config.DownloadTimeoutSecs));
+                    if (updaterSession != null) Interlocked.Increment(ref updaterSession.Downloads);
+                    using var response = await SendAsset(uri, snapshot.Assets, false, timeout.Token);
+                    if ((int)response.StatusCode is 429 or >= 500) throw new HttpRequestException($"CDN HTTP {(int)response.StatusCode}", null, response.StatusCode);
+                    Require(response.StatusCode == HttpStatusCode.OK, $"CDN HTTP {(int)response.StatusCode}");
+                    Require(response.Content.Headers.ContentLength is null || response.Content.Headers.ContentLength == options.Size, "Content-Length mismatch");
+                    await using var source = await response.Content.ReadAsStreamAsync(timeout.Token);
+                    await using var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536, true);
+                    using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                    using var plainHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                    var buffer = new byte[65536]; long received = 0; int n;
+                    var name = location.Internal.Split('/').Last();
+                    var encrypted = location.Provider == Catalog.Crypt && !Crypto.Builtin(name);
+                    while ((n = received == 0 ? await source.ReadAtLeastAsync(buffer, (int)Math.Min(8, options.Size), false, timeout.Token) : await source.ReadAsync(buffer, timeout.Token)) > 0)
+                    {
+                        if (updaterSession != null) Interlocked.Add(ref updaterSession.DownloadBytes, n);
+                        Require(received + n <= options.Size, "Download exceeds catalog size");
+                        hash.AppendData(buffer, 0, n);
+                        if (received == 0 && buffer.AsSpan(0, n).StartsWith("UnityFS\0"u8)) encrypted = false;
+                        if (encrypted) Crypto.Decrypt(buffer.AsSpan(0, n), name, received);
+                        plainHash.AppendData(buffer, 0, n);
+                        await output.WriteAsync(buffer.AsMemory(0, n), timeout.Token); received += n;
+                    }
+                    if (received != options.Size) throw new IOException($"Truncated download ({received}/{options.Size})");
+                    await output.FlushAsync(timeout.Token);
+                    var rawDigest = Convert.ToHexStringLower(hash.GetHashAndReset()); var plainDigest = Convert.ToHexStringLower(plainHash.GetHashAndReset());
+                    Store.Observe(snapshot.Id, location, rawDigest, plainDigest);
+                    return new(new(location, path), rawDigest, plainDigest, directory);
+                }
+                catch (Exception error) when (attempt < 3 && !token.IsCancellationRequested &&
+                    (error is TaskCanceledException or HttpRequestException or IOException))
+                {
+                    if (File.Exists(path)) File.Delete(path);
+                    await Task.Delay(TimeSpan.FromSeconds(attempt == 1 ? 2 : 5), token);
+                }
+            }
         }
         catch { if (directory != null) RemoveTree(directory); throw; }
         finally { downloads.Release(); }
@@ -397,6 +425,7 @@ public sealed partial class AssetService : IAsyncDisposable
         SemaphoreSlim? conversionGate = null; var conversionHeld = false;
         var leases = new List<SharedWork<Download>.Lease>(); string? stage = null;
         IDisposable? reservation = null;
+        var exportStage = "export.lookup";
         try
         {
             var existing = Store.Get<Manifest>("export", id);
@@ -411,7 +440,8 @@ public sealed partial class AssetService : IAsyncDisposable
                 var reused = new Manifest(id, snapshot.Id, key, profile, sources, copied, snapshot.Region, previous.Id);
                 token.ThrowIfCancellationRequested();
                 lock (storageGate) Store.Publish(reused, true);
-                MaterializePaths(reused); return reused;
+                if (updaterSession == null) MaterializePaths(reused);
+                return reused;
             }
             // A new catalog version usually keeps most bundles byte-identical. When every
             // dependency has the same catalog identity as an earlier export, reuse it without downloading.
@@ -422,7 +452,9 @@ public sealed partial class AssetService : IAsyncDisposable
             }
             // Admit the complete dependency set and workspace atomically. Waiting
             // while holding partial downloads could otherwise deadlock the budget.
+            exportStage = "download.reserve";
             reservation = await Budget.ReserveAsync(locations.Sum(l => l.Options!.Size) + Config.OutputBytes + Config.ExpandedBytes * 2, token);
+            exportStage = "download.fetch";
             foreach (var location in locations)
                 leases.Add(await downloadWork.Join(snapshot.Id + ":" + location.Id, ct => DownloadOne(snapshot, location, ct), token));
             // Index new bundles while they are on disk; the automatic scan waits for the release and then skips them.
@@ -445,6 +477,7 @@ public sealed partial class AssetService : IAsyncDisposable
                 return Reuse(previous, leases.Select(l => new Source(l.Value.Input.Location, l.Value.Hash, l.Value.PlainHash)).ToArray());
             stage = Path.Combine(Config.DataDir, "tmp", "job-" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(stage);
             var output = Path.Combine(stage, "out");
+            exportStage = "worker.queue";
             await workers.WaitAsync(token);
             Artifact[] files;
             try
@@ -456,10 +489,14 @@ public sealed partial class AssetService : IAsyncDisposable
                     video |= magic.AsSpan().SequenceEqual("CRID"u8);
                 }
                 if (video) await videos.WaitAsync(token);
-                try { files = await Processes.Worker(new(Config.ForSnapshot(snapshot), target, leases.Select(l => l.Value.Input).ToArray(), output), stage, token); }
+                if (updaterSession != null) Interlocked.Increment(ref updaterSession.Extractions);
+                var mode = updaterSession == null ? null : key.StartsWith("Live/MusicScore/", StringComparison.Ordinal) ? "score" : "jacket";
+                exportStage = "worker.convert";
+                try { files = await Processes.Worker(new(Config.ForSnapshot(snapshot), target, leases.Select(l => l.Value.Input).ToArray(), output, Mode: mode), stage, token); }
                 finally { if (video) videos.Release(); }
             }
             finally { workers.Release(); }
+            exportStage = "output.validate";
             long total = 0;
             foreach (var file in files)
             {
@@ -474,13 +511,18 @@ public sealed partial class AssetService : IAsyncDisposable
             var published = files.Select(f => new PublishedFile(Crypto.Identity(id, f.Name), f.Name, f.Label, f.MediaType, f.Bytes, f.Sha256, f.Metadata)).ToArray();
             var manifest = new Manifest(id, snapshot.Id, key, profile, leases.Select(l => new Source(l.Value.Input.Location, l.Value.Hash, l.Value.PlainHash)).ToArray(), published, snapshot.Region);
             token.ThrowIfCancellationRequested();
+            exportStage = "output.publish";
             lock (storageGate)
             {
                 Blobs.PublishBatch(files.Select(f => (Path.Combine(output, f.Name), f.Sha256, f.Bytes)));
                 Store.Publish(manifest, true);
             }
-            MaterializePaths(manifest);
+            if (updaterSession == null) MaterializePaths(manifest);
             Store.Put("conversion", conversionId, manifest.Id); return manifest;
+        }
+        catch (Exception error) when (updaterSession != null && error is not OperationCanceledException)
+        {
+            throw new SourceStageException(exportStage, error);
         }
         finally
         {

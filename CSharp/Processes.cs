@@ -7,6 +7,7 @@ public static class Processes
     public static async Task<string> Run(string executable, IEnumerable<string> arguments, CancellationToken token, long outputLimit = 1 << 20, WorkerJob? limits = null)
     {
         var info = new ProcessStartInfo(executable) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true, RedirectStandardInput = true };
+        info.Environment.Remove("MOENOTES_JP_VERSION_BROKER_TOKEN");
         foreach (var argument in arguments) info.ArgumentList.Add(argument);
         using var process = Process.Start(info) ?? throw new IOException("Could not start process");
         using var guard = limits == null ? null : new WorkerGuard(limits, process);
@@ -39,7 +40,11 @@ public static class Processes
     public static async Task<Artifact[]> Worker(WorkerJob job, string stage, CancellationToken token)
     {
         var request = Path.Combine(stage, "job.json");
-        await File.WriteAllTextAsync(request, Json.Write(job with { ParentPid = Environment.ProcessId }), token);
+        // The converter worker only handles already-downloaded bytes; it never calls the JP version broker.
+        // Do not pass a broker URL without its intentionally withheld token into worker Config.Validate().
+        var workerConfig = job.Config with { JpVersionBrokerUrl = "", JpVersionBrokerToken = "" };
+        var workerJob = job with { Config = workerConfig, ParentPid = Environment.ProcessId };
+        await File.WriteAllTextAsync(request, Json.Write(workerJob), token);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
         timeout.CancelAfter(TimeSpan.FromSeconds(job.Config.WorkerTimeoutSecs));
         var executable = Environment.ProcessPath!;

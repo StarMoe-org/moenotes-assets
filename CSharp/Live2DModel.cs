@@ -685,7 +685,7 @@ sealed class Live2DExporter
     }
 
     /// <summary>Mecanim StreamedClip words -> [[time, [[curve, c0, c1, c2, c3], ...]], ...] without the closing +inf frame.</summary>
-    static List<object?> StreamedFrames(List<object?> words)
+    internal static List<object?> StreamedFrames(List<object?> words)
     {
         var frames = new List<object?>();
         if (words.Count == 0) return frames;

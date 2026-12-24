@@ -1,0 +1,1 @@
+"""Static release deployment protocol."""

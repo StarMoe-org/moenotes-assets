@@ -187,6 +187,18 @@ public sealed partial class ChartSite(string root, string baseDir, Func<string, 
             yield return (id, manifest, bytes);
         }
     }
+    public string LocalBaseIdentity()
+    {
+        // Template manifests name shared assets by digest. Package statistics alone miss equal-size replacements.
+        var parts = new List<string> { IsPackage ? Crypto.Sha256(File.ReadAllBytes(Path.Combine(BaseDir, "base.json"))) : "nnnotes-site" };
+        foreach (var (id, _, bytes) in BaseManifests())
+        {
+            parts.Add(id);
+            parts.Add(Crypto.Sha256(bytes));
+        }
+        return Crypto.Identity([.. parts]);
+    }
+
     public bool IsBase(string id) => Has(id) && Parse(File.ReadAllBytes(ManifestPath(id)))["builder"] is null;
 
     /// <summary>The paths of a chart that belong to its song: they are never taken from another chart.</summary>

@@ -1,0 +1,234 @@
+"""Export one immutable asset and music site from the active publication root."""
+import argparse
+import json
+import sys
+from pathlib import Path
+
+from . import companions, player_site
+from .assets import check_output
+from .music_site import MARKER, immutable, outputs
+from .pipeline import SOURCES
+from .publication import ROOT, IntegrityError, digest, encode, object_key, root_collections, root_pointer
+from .release import COLLECTIONS, validate_assets
+from .storage import Conflict, LocalStore, _validate_key
+
+
+FORMAT = "moenotes.site/1"
+LINKS_FILE = "links.json"
+LINKS_FORMAT = "moenotes.site-links/1"
+LOCALES = [locale for region, locale in SOURCES.values()]
+
+
+def routes(publications):
+    files = {}
+    spellings = {}
+    shared = {}
+
+    def add(path, ref):
+        _validate_key(path)
+        if spellings.setdefault(path.casefold(), path) != path or files.setdefault(path, ref) != ref:
+            raise IntegrityError(f"Conflicting release path: {path}")
+
+    for pub in publications:
+        if pub.collection == "companions":
+            for name, sha in pub.files.items():
+                add(name, {"sha256": sha, "_companions": True})
+            continue
+        for language, scope in pub.languages.items():
+            region, locale = SOURCES[language]
+            prefix = "" if region == "tw" else region + "/"
+            for key, entry in scope["entries"].items():
+                if pub.collection == "assets":
+                    asset, converter = entry, entry["converter"]
+                else:
+                    asset = entry["asset"]
+                    converter = "image" if pub.collection == "jackets" else "text"
+                for name, ref in asset["files"].items():
+                    check_output(converter, name, ref)
+                    suffix = f"/{key}/{name}"
+                    add(prefix + locale + suffix, ref)
+                    if converter == "image":
+                        add(language + suffix, ref)
+                    if converter in ("audio", "video", "cri") or key.startswith(("Live/MusicScore/", "Image/Jacket/")):
+                        shared.setdefault((region, suffix), {})[locale] = ref
+
+    # The UI can request a score or a clip in another UI language, within the same catalog region.
+    for (region, suffix), choices in shared.items():
+        if region == "jp":
+            continue
+        prefix = "" if region == "tw" else region + "/"
+        default = next(choices[locale] for locale in LOCALES if locale in choices)
+        for locale in LOCALES:
+            add(prefix + locale + suffix, choices.get(locale, default))
+        # The chart sheet always requests TW jacket PNGs through the default UI locale.
+        if region == "tw" and suffix.startswith("/Image/Jacket/") and suffix.endswith(".png"):
+            add("zh-cn" + suffix, choices.get("zh-Hans", default))
+    return files
+
+
+def browser_documents(publications):
+    """Build immutable source and catalog indexes for the static browser client."""
+    by_collection = {publication.collection: publication for publication in publications}
+    languages = sorted(by_collection["scores"].languages)
+    sources, documents = [], {}
+    for language in languages:
+        region, locale = SOURCES[language]
+        prefix = "" if region == "tw" else region + "/"
+        source = by_collection["scores"].languages[language]["source"]
+        resource_version, snapshot = source.get("resource_version"), source.get("snapshot")
+        if not isinstance(resource_version, str) or not isinstance(snapshot, str) or not snapshot:
+            raise IntegrityError("Catalog source is missing browser version identity")
+        entries = []
+        for collection in ("jackets", "scores", "assets"):
+            publication = by_collection.get(collection)
+            selected = publication.languages.get(language) if publication is not None else None
+            if selected is None:
+                continue
+            types = selected.get("inventory", {}).get("types", {})
+            for stored_key, record in selected["entries"].items():
+                if collection == "assets":
+                    key, asset = record.get("key"), record
+                    resource_type = types.get(key, record.get("converter"))
+                else:
+                    key, asset = stored_key, record["asset"]
+                    resource_type = "image" if collection == "jackets" else "text"
+                if not isinstance(key, str) or not isinstance(resource_type, str) or not isinstance(asset.get("files"), dict):
+                    raise IntegrityError("Invalid browser catalog asset record")
+                inputs = asset.get("inputs", [])
+                if not isinstance(inputs, list):
+                    raise IntegrityError("Invalid browser catalog dependencies")
+                dependencies = sorted({item["id"] for item in inputs
+                                       if isinstance(item, dict) and isinstance(item.get("id"), str)})
+                files = []
+                for name, ref in sorted(asset["files"].items()):
+                    path = f"{prefix}{locale}/{key}/{name}"
+                    _validate_key(path)
+                    files.append(dict(name=name, path=path, bytes=ref["bytes"], sha256=ref["sha256"],
+                                      media_type=ref["media_type"]))
+                entries.append(dict(key=key, type=resource_type, dependencies=dependencies, files=files))
+        entries.sort(key=lambda item: item["key"])
+        path = f"browser/{language}.json"
+        documents[path] = encode(dict(format="moenotes.browser-catalog/1", entries=entries))
+        sources.append(dict(region=region, locale=locale, language=language, resource_version=resource_version,
+                            snapshot=snapshot, path=path))
+    documents["browser/index.json"] = encode(dict(format="moenotes.browser/1", sources=sources))
+    return documents
+
+
+def publish(store, output, *, player=None, link_manifest=False):
+    if not store.is_dir() or store.resolve().is_relative_to(output.resolve()) or output.resolve().is_relative_to(store.resolve()):
+        raise ValueError("Expected an existing store and an independent output directory")
+    if player is not None and (player.resolve().is_relative_to(output.resolve()) or output.resolve().is_relative_to(player.resolve())):
+        raise ValueError("Expected independent player input and output directories")
+    source, site = LocalStore(store), LocalStore(output)
+    previous = site.read(MARKER)
+    old = json.loads(previous[0]) if previous else {}
+    if previous and old.get("format") != FORMAT:
+        raise IntegrityError("Output already contains a different site")
+    prior_player = old.get("player", {})
+    initial = source.read(ROOT)
+    root, generation = root_pointer(initial)
+    if not root:
+        raise IntegrityError("Missing publication root")
+    refs = root_collections(source, root)
+    pinned = refs.get("player")
+    if pinned and player is not None:
+        raise IntegrityError("Cannot override the player pinned in the publication root")
+    if not pinned and player is None and prior_player:
+        raise IntegrityError("Missing previously included player site")
+    pubs = {cls.collection: cls(source, revision=refs[cls.collection]) for cls in COLLECTIONS if cls.collection in refs}
+    scores, jackets = pubs["scores"], pubs["jackets"]
+    if not scores.languages or scores.languages.keys() != jackets.languages.keys():
+        raise IntegrityError("Expected matching music languages")
+    verify_blobs = not link_manifest
+    validate_assets(scores, pubs.get("assets"), verify_blobs=verify_blobs)
+    paths = routes(pubs.values())
+    music = {}
+    servers = {}
+    data = {}
+    for language, (region, _) in SOURCES.items():
+        if language not in scores.languages:
+            continue
+        _, files = outputs(scores, jackets, language, root, verify_blobs=verify_blobs)
+        music[language] = f"music/{language}"
+        servers.setdefault(region, music[language])
+        data.update({f"{music[language]}/{name}": value for name, value in files.items()})
+    data.update(browser_documents(pubs.values()))
+    hashes = {name: ref["sha256"] for name, ref in paths.items()}
+    hashes.update({name: digest(value) for name, value in data.items()})
+    player_files = {}
+    extra = {}
+    if pinned or player is not None:
+        player_files, counts = player_site.restore(source, pinned) if pinned else player_site.verify(player)
+        for kind in ("charts", "models", "apk_data"):
+            if prior_player.get(kind) and not counts.get(kind):
+                raise IntegrityError(f"Missing previously included player {kind}")
+        hashes.update({f"chart-site/{name}": sha for name, sha in player_files.items()})
+        extra["player"] = dict(path="chart-site", **counts)
+        if pinned:
+            extra["player"]["revision"] = pinned
+    companion = pubs.get("companions")
+    if companion is not None:
+        extra["companions"] = dict(companion.metadata, revision=companion.revision)
+    index = encode(dict(format=FORMAT, root=root, music=music, servers=servers, files=hashes, **extra))
+    directory = f"versions/{digest(index)}"
+    links = {}
+    for name, ref in paths.items():
+        target_rel = f"{directory}/{name}"
+        if link_manifest:
+            links[target_rel] = companions.blob_key(ref["sha256"]) if ref.get("_companions") else object_key(ref)
+        else:
+            if ref.get("_companions"):
+                value = companions.load(source, ref["sha256"])
+                if digest(value) != ref["sha256"]:
+                    raise IntegrityError(f"Companion object changed during export: {name}")
+            else:
+                value = scores.load(ref)
+            immutable(site, target_rel, value)
+    for name, value in data.items():
+        immutable(site, f"{directory}/{name}", value)
+    for name, sha in player_files.items():
+        target_rel = f"{directory}/chart-site/{name}"
+        if link_manifest and pinned:
+            links[target_rel] = player_site.blob_key(sha)
+        else:
+            value = player_site.load(source, sha) if pinned else player_site.read_file(player, name)
+            if digest(value) != sha:
+                raise Conflict(f"Player file changed during export: {name}")
+            immutable(site, target_rel, value)
+    immutable(site, f"{directory}/index.json", index)
+    if link_manifest:
+        site.write(LINKS_FILE, encode(dict(format=LINKS_FORMAT, links=links)),
+                   site.read(LINKS_FILE)[1] if site.read(LINKS_FILE) else None)
+    marker = dict(format=FORMAT, root=root, generation=generation, siteRoot=directory, music=music,
+                  servers=servers, assets=len(paths), files=len(hashes), **extra)
+    if source.read(ROOT) != initial:
+        raise Conflict("Root changed during export")
+    encoded = encode(marker)
+    changed = not previous or previous[0] != encoded
+    if changed:
+        site.write(MARKER, encoded, previous[1] if previous else None)
+    elif site.read(MARKER) != previous:
+        raise Conflict("Site changed during export")
+    return dict(marker, published=changed)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--store", required=True, type=Path)
+    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--player", type=Path, help="Include an existing local format 2 chart/model site")
+    parser.add_argument("--link-manifest", action="store_true",
+                        help="Emit links.json referencing store/ blobs instead of copying large blobs into output")
+    args = parser.parse_args()
+    try:
+        print(json.dumps(publish(args.store, args.output, player=args.player, link_manifest=args.link_manifest),
+                         sort_keys=True))
+    except Exception as error:
+        print(f"Site export aborted ({type(error).__name__}): {error}", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -71,6 +71,30 @@ public sealed class ModelSiteTests
     }
 
     [Fact]
+    public void ModelBundlesTreatsJpRemoteAssetDirAsRemoteButRejectsOtherLocalInputs()
+    {
+        const string key = "Character/Live2D/003_adv/m/model/m";
+        var options = new BundleOptions(new string('a', 32), "model", 1, 100);
+        var catalog = new Catalog
+        {
+            Keys = new SortedDictionary<string, List<uint>>(StringComparer.Ordinal) { [key] = [1] },
+            Locations = new Dictionary<uint, Location>
+            {
+                [1] = new(1, key, "https://cdn.example.invalid/model.bundle", Catalog.Crypt, "bundle", [2, 3], options),
+                [2] = new(2, "jp-model-dependency", JpAssetSource.Placeholder + "character-live2d.bundle", Catalog.Crypt, "bundle", [], options),
+                [3] = new(3, "apk-scripts", "{UnityEngine.AddressableAssets.Addressables.RuntimePath}/Android/shared_monoscripts.bundle", Catalog.Crypt, "bundle", [], options),
+            },
+        };
+
+        Assert.Equal(new uint[] { 1, 2 }, AssetService.ModelBundles(catalog, key).Select(location => location.Id));
+
+        catalog.Locations.Add(4, new(4, "other-local", "{UnityEngine.AddressableAssets.Addressables.RuntimePath}/Android/unsupported.bundle", Catalog.Crypt, "bundle", [], options));
+        catalog.Locations[1] = catalog.Locations[1] with { Dependencies = [2, 3, 4] };
+        var error = Assert.Throws<InvalidDataException>(() => AssetService.ModelBundles(catalog, key));
+        Assert.Contains("Unsupported local dependency: {UnityEngine.AddressableAssets.Addressables.RuntimePath}/Android/unsupported.bundle", error.Message);
+    }
+
+    [Fact]
     public void NamesModelsFromMasterData()
     {
         var master = new Dictionary<string, JsonArray>
@@ -106,6 +130,53 @@ public sealed class ModelSiteTests
         Assert.Equal(new[] { "S.json", "S/gles3/s0p0_vertex_0.glsl", "S/gles3/s0p0_vertex_3.glsl" },
             ShaderDump.Files(dumps, [M(), M("CUBISM_MASK_ON", "CUBISM_INVERT_ON"), M("_OTHER")]));
         Assert.Throws<InvalidDataException>(() => ShaderDump.Files(dumps, [new PyObject { ["shader"] = new PyObject { ["shader"] = "T" }, ["keywords"] = new List<object?>() }]));
+    }
+
+    [Fact]
+    public async Task RechecksApkContentWhenLengthAndTimestampAreUnchanged()
+    {
+        using var dir = new TempDirectory();
+        var apk = Path.Combine(dir.Path, "base.apk");
+        await using var service = new AssetService(new Config
+        {
+            DataDir = Path.Combine(dir.Path, "data"),
+            Apk = apk,
+            CdnRoot = "https://cdn.example.invalid/prod"
+        });
+        var stamp = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        foreach (var bytes in new[] { "one"u8.ToArray(), "two"u8.ToArray() })
+        {
+            File.WriteAllBytes(apk, bytes);
+            File.SetLastWriteTimeUtc(apk, stamp);
+            var hash = Crypto.Sha256(bytes);
+            var cached = Path.Combine(service.ApkDataRoot, hash);
+            Directory.CreateDirectory(cached);
+            File.WriteAllText(Path.Combine(cached, ApkData.Manifest), new JsonObject
+            {
+                ["format"] = ApkData.Format,
+                ["apk"] = new JsonObject { ["sha256"] = hash }
+            }.ToJsonString());
+            Assert.Equal((cached, hash), await service.EnsureApkData(CancellationToken.None));
+            Assert.Equal((cached, hash), await service.EnsureApkData(CancellationToken.None));
+        }
+    }
+
+    [Fact]
+    public void ModelInputsTrackCatalogHashAndApkIndependentlyOfBundleOrder()
+    {
+        using var dir = new TempDirectory();
+        var target = new Location(0, "Character/Live2D/003_adv/m/model/m", "m.prefab", "", "", [], null);
+        var options = new BundleOptions(new string('a', 32), "model", 0, 100);
+        var model = new Location(1, "model", "model.bundle", Catalog.Plain, "", [], options);
+        var shared = model with { Id = 2, Internal = "shared.bundle" };
+        var changed = model with { Options = options with { Hash = new string('b', 32) } };
+        var apk = Crypto.Sha256("apk"u8);
+        var inputs = ModelSite.Inputs(apk, target, [model, shared]);
+        Directory.CreateDirectory(Path.Combine(dir.Path, "models"));
+        File.WriteAllText(Path.Combine(dir.Path, "models", "m.json"), new JsonObject { ["inputs"] = inputs }.ToJsonString());
+        Assert.False(ModelSite.NeedsBuild(dir.Path, "m", false, ModelSite.Inputs(apk, target, [shared, model])));
+        Assert.True(ModelSite.NeedsBuild(dir.Path, "m", false, ModelSite.Inputs(Crypto.Sha256("new"u8), target, [model, shared])));
+        Assert.True(ModelSite.NeedsBuild(dir.Path, "m", false, ModelSite.Inputs(apk, target, [changed, shared])));
     }
 
     [Fact]

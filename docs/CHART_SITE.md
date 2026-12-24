@@ -100,10 +100,13 @@ in the tag. Charts the sources no longer list are kept, as before.
 ## Stale charts and automatic builds
 
 Every chart built here records `inputs` in its manifest: a hash of the build version (`ChartSite.BuildVersion`), the
-static base (`chart_base_sha256`, or the package's `base.json`), the locale, the song's master rows (MasterLiveMusic,
+static base, the locale, the song's master rows (MasterLiveMusic,
 MasterLiveMusicScore, MasterSound, texts, stage band) and the sha256 of its published score, BGM files, the BGM cue
-sheet's plaintext source (which holds the ACB) and jacket. A build first computes these from export manifests and
-master data only, then composes the charts the site lacks and those whose recorded `inputs` differ: a new score,
+sheet's plaintext source (which holds the ACB) and jacket. For downloads the base identity is `chart_base_sha256`.
+For local bases it includes every template ID and manifest digest in ordinal order, plus the package's `base.json`
+digest or an nnnotes site marker. A change to the local template set invalidates all locally composed charts,
+including when a replacement asset has the same size and its manifest records a new digest. The first run after
+upgrading also refreshes charts composed with the old local identity. A build composes missing or stale charts. A new score,
 BGM, jacket, level or title rebuilds just the affected charts. Charts built before `inputs` were recorded are
 rebuilt once. Charts taken from an nnnotes site are never rebuilt; `--force` still rebuilds every built chart.
 

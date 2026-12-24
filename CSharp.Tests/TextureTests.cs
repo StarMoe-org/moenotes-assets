@@ -24,18 +24,27 @@ public class TextureTests
             }
         }
     }
-    [Fact]
-    public async Task RgbaTextureToPngHasCorrectDimensionsAndOrientation()
+    internal static byte[] CheckerTexture() => SerializedTexture(2, 2, 4,
+        [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255]);
+
+    internal static byte[] SerializedTexture(int width, int height, int format, byte[] image)
     {
-        using var dir = new TempDirectory(); var manager = new AssetsManager();
+        var manager = new AssetsManager();
         using var package = typeof(Worker).Assembly.GetManifestResourceStream("MoenotesAssets.Resources.classdata.tpk")!;
         manager.LoadClassPackage(package); manager.LoadClassDatabaseFromPackage("6000.3.12f1");
         var source = manager.LoadAssetsFile(new MemoryStream(Fixture.Serialized()), "fixture", false);
         var field = manager.CreateValueBaseField(source, (int)AssetClassID.Texture2D);
-        field["m_Name"].AsString = "checker"; field["m_Width"].AsInt = 2; field["m_Height"].AsInt = 2; field["m_CompleteImageSize"].AsInt = 16;
-        field["m_TextureFormat"].AsInt = 4; field["m_MipCount"].AsInt = 1; field["m_ImageCount"].AsInt = 1; field["m_TextureDimension"].AsInt = 2;
-        field["image data"].AsByteArray = [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255];
+        field["m_Name"].AsString = "checker"; field["m_Width"].AsInt = width; field["m_Height"].AsInt = height; field["m_CompleteImageSize"].AsInt = image.Length;
+        field["m_TextureFormat"].AsInt = format; field["m_MipCount"].AsInt = 1; field["m_ImageCount"].AsInt = 1; field["m_TextureDimension"].AsInt = 2;
+        field["image data"].AsByteArray = image;
         var serialized = Fixture.Serialized(field.WriteToByteArray(), 28); manager.UnloadAll(true);
+        return serialized;
+    }
+
+    [Fact]
+    public async Task RgbaTextureToPngHasCorrectDimensionsAndOrientation()
+    {
+        using var dir = new TempDirectory(); var serialized = CheckerTexture();
         var path = Path.Combine(dir.Path, "texture.bundle"); var bundle = Fixture.Bundle(serialized); File.WriteAllBytes(path, bundle);
         var catalog = Catalog.Parse(Fixture.Catalog(bundle.Length, ~BinaryTools.Crc32(serialized))); var location = catalog.Closure(Fixture.Key)[0];
         var job = new WorkerJob(new Config { CdnRoot = "https://cdn.invalid" }, catalog.Target(Fixture.Key), [new(location, path)], Path.Combine(dir.Path, "out"));

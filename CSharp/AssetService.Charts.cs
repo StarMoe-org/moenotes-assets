@@ -40,8 +40,7 @@ public sealed partial class AssetService
                 Console.Error.WriteLine($"[chart-site] base {site.BaseDir} ({(site.IsPackage ? "static package" : "nnnotes site")}), imported {imported.Length} charts");
                 var sources = await ChartSources(snapshot, catalog, token);
                 var merged = ChartMaster.Merge([.. sources.Select(s => (s.Region, ChartMaster.Charts(s.Master)))]);
-                var baseIdentity = Config.ChartBaseUrl.Length > 0 ? Config.ChartBaseSha256
-                    : site.IsPackage ? Crypto.Sha256(File.ReadAllBytes(Path.Combine(site.BaseDir, "base.json"))) : "nnnotes-site";
+                var baseIdentity = Config.ChartBaseUrl.Length > 0 ? Config.ChartBaseSha256 : site.LocalBaseIdentity();
                 // Plan from the cheap inputs (export manifests and master rows) before composing anything. Titles use the
                 // default snapshot's locale whichever server a song comes from.
                 var results = new List<ItemResult>(); var plan = new List<(ChartSource Source, List<ChartMaster.Chart> Charts, Dictionary<string, string> Inputs)>();
@@ -151,14 +150,16 @@ public sealed partial class AssetService
         foreach (var name in names ?? MasterTables)
         {
             var bytes = await Fetch(new Uri(root.AbsoluteUri.TrimEnd('/') + "/" + name + ".json"), 256 << 20, token);
-            var node = JsonNode.Parse(bytes);
-            tables[name] = (node is JsonObject o ? o["_allData"] : node) as JsonArray ?? throw new InvalidDataException($"{name}: no rows");
+            tables[name] = MasterRows(name, JsonNode.Parse(bytes));
         }
         return tables;
     }
 
+    private static JsonArray MasterRows(string name, JsonNode? node) =>
+        (node is JsonObject o ? o["_allData"] : node) as JsonArray ?? throw new InvalidDataException($"{name}: no rows");
+
     /// <summary>One server the chart site takes songs from: its snapshot and catalog, and its master data.</summary>
-    private sealed record ChartSource(string Region, Snapshot Snapshot, Catalog Catalog, Dictionary<string, JsonArray> Master);
+    internal sealed record ChartSource(string Region, Snapshot Snapshot, Catalog Catalog, Dictionary<string, JsonArray> Master);
 
     /// <summary>
     /// The chart site's servers, in the order charts are taken from them: the build's snapshot (the default region's), then
@@ -183,10 +184,10 @@ public sealed partial class AssetService
     /// What each chart of one song is built from, hashed: the build version, static base and locale, the master rows, and
     /// the published score, BGM (with the cue sheet's plaintext sources, which hold its ACB) and jacket.
     /// </summary>
-    private async Task<Dictionary<string, string>> ChartInputs(Snapshot snapshot, Catalog catalog, Dictionary<string, JsonArray> master, List<ChartMaster.Chart> charts, string baseIdentity, string locale, CancellationToken token)
+    private async Task<Dictionary<string, string>> ChartInputs(Snapshot snapshot, Catalog catalog, Dictionary<string, JsonArray> master, List<ChartMaster.Chart> charts, string baseIdentity, string locale, CancellationToken token, ChartMaster.SongRows? song = null)
     {
         static string Files(Manifest export) => string.Join(',', export.Files.Select(f => f.Sha256));
-        var song = ChartMaster.Song(master, charts[0].MusicId, locale);
+        song ??= ChartMaster.Song(master, charts[0].MusicId, locale);
         var bgm = await ExportKey(snapshot, catalog, $"Cri/Sound/{song.Sheet}", token);
         string[] common = [ChartSite.BuildVersion.ToString(CultureInfo.InvariantCulture), baseIdentity, locale, Json.Write(song),
             Files(bgm), string.Join(',', bgm.Sources.Select(s => s.PlainSha256 ?? s.DownloadSha256)),
@@ -232,17 +233,17 @@ public sealed partial class AssetService
     }
 
     /// <summary>What each chart of one song needs, from the song's exports in the snapshot.</summary>
-    private async Task<List<ChartSite.ChartInput>> SongInputs(Snapshot snapshot, Catalog catalog, Dictionary<string, JsonArray> master, List<ChartMaster.Chart> charts, string locale, CancellationToken token)
+    private async Task<List<ChartSite.ChartInput>> SongInputs(Snapshot snapshot, Catalog catalog, Dictionary<string, JsonArray> master, List<ChartMaster.Chart> charts, string locale, CancellationToken token, ChartMaster.SongRows? song = null)
     {
-        var song = ChartMaster.Song(master, charts[0].MusicId, locale);
+        song ??= ChartMaster.Song(master, charts[0].MusicId, locale);
         var bgm = await ExportKey(snapshot, catalog, $"Cri/Sound/{song.Sheet}", token);
-        var acb = AcbCues.Parse(await ReadCueSheet(snapshot, catalog, $"Cri/Sound/{song.Sheet}", token));
+        var acb = AcbCues.Parse((await ReadCueSheet(snapshot, catalog, $"Cri/Sound/{song.Sheet}", token)).Bytes);
         var cue = acb.TryGetValue(song.Cue, out var c) ? c : throw new InvalidDataException($"{song.Sheet}: cue {song.Cue} missing");
         var layers = await BgmLayers(bgm, acb, cue, token);
         // The key holds the jacket Texture2D (named like the asset) and its Sprite; the stage samples the texture.
-        var pngs = (await ExportKey(snapshot, catalog, $"Image/Jacket/{song.Jacket}", token)).Files.Where(f => f.MediaType == "image/png").ToArray();
-        var jacket = pngs.FirstOrDefault(f => f.Label == song.Jacket) ?? pngs.FirstOrDefault()
-            ?? throw new InvalidDataException($"Image/Jacket/{song.Jacket}: no PNG");
+        var jacketExport = await ExportKey(snapshot, catalog, $"Image/Jacket/{song.Jacket}", token);
+        var pngs = jacketExport.Files.Where(f => f.MediaType == "image/png");
+        var jacket = JacketTexture(jacketExport, song.Jacket);
         var sprite = pngs.FirstOrDefault(f => f.Label != jacket.Label)?.Label ?? jacket.Label;
         var png = await ReadBlob(jacket, token);
         var (width, height) = PngSize(png);
@@ -344,13 +345,17 @@ public sealed partial class AssetService
         return lease.Value;
     }
 
-    /// <summary>The ACB bytes of a cue sheet key, from a worker in "acb" mode (nothing is published).</summary>
-    private async Task<byte[]> ReadCueSheet(Snapshot snapshot, Catalog catalog, string key, CancellationToken token)
+    private static Location[] CueSheetDependencies(Catalog catalog, string key)
     {
-        var target = catalog.Target(key); var locations = ExportSelection.Dependencies(catalog, key);
+        var locations = ExportSelection.Dependencies(catalog, key);
         var raw = locations.Where(l => l.Provider == Catalog.Cri).ToArray();
         Require(raw.Length <= 1, "Ambiguous CRI dependencies");
-        if (raw.Length == 1) locations = raw;
+        return raw.Length == 1 ? raw : locations;
+    }
+
+    private async Task<(byte[] Bytes, Source[] Sources)> ReadCueSheet(Snapshot snapshot, Catalog catalog, string key, CancellationToken token)
+    {
+        var target = catalog.Target(key); var locations = CueSheetDependencies(catalog, key);
         var inputBytes = locations.Sum(l => l.Options!.Size);
         Require(inputBytes <= Config.ExpandedBytes, "Dependency set budget");
         using var reservation = await Budget.ReserveAsync(inputBytes + Config.InputBytes + Config.ExpandedBytes, token);
@@ -361,12 +366,16 @@ public sealed partial class AssetService
             Directory.CreateDirectory(stage); var output = Path.Combine(stage, "out");
             Artifact[] files;
             await workers.WaitAsync(token);
-            try { files = await Processes.Worker(new(Config.ForSnapshot(snapshot), target, leases.Select(l => l.Value.Input).ToArray(), output, Mode: "acb"), stage, token); }
+            try
+            {
+                if (updaterSession != null) Interlocked.Increment(ref updaterSession.Extractions);
+                files = await Processes.Worker(new(Config.ForSnapshot(snapshot), target, leases.Select(l => l.Value.Input).ToArray(), output, Mode: "acb"), stage, token);
+            }
             finally { workers.Release(); }
             Require(files.Length == 1 && files[0].Name == Path.GetFileName(files[0].Name), "Invalid cue sheet output");
             var bytes = await File.ReadAllBytesAsync(Path.Combine(output, files[0].Name), token);
-            Require(Convert.ToHexStringLower(SHA256.HashData(bytes)) == files[0].Sha256, "Cue sheet hash mismatch");
-            return bytes;
+            Require(bytes.LongLength == files[0].Bytes && Crypto.Sha256(bytes) == files[0].Sha256, "Cue sheet hash mismatch");
+            return (bytes, leases.Select(l => new Source(l.Value.Input.Location, l.Value.Hash, l.Value.PlainHash)).ToArray());
         }
         finally
         {
@@ -387,14 +396,31 @@ public static class ChartMaster
         master[table].Select(r => r!.AsObject()).ToDictionary(r => ChartSite.Integer(r["_id"]));
 
     /// <summary>Every MasterLiveMusic x difficulty with a MasterLiveMusicScore row, in music id order (nnnotes web.all_pairs).</summary>
-    public static List<Chart> Charts(Dictionary<string, JsonArray> master)
+    public static List<Chart> Charts(Dictionary<string, JsonArray> master) => Charts(master, strict: false);
+
+    internal static List<Chart> Charts(Dictionary<string, JsonArray> master, bool strict)
     {
         var scores = ById(master, "MasterLiveMusicScore"); var output = new List<Chart>();
+        var seen = new HashSet<long>();
         foreach (var music in master["MasterLiveMusic"].Select(r => r!.AsObject()).OrderBy(r => ChartSite.Integer(r["_id"])))
+        {
+            var id = ChartSite.Integer(music["_id"]);
+            if (strict) Require(id is > 0 and <= int.MaxValue && seen.Add(id), $"Invalid or duplicate MasterLiveMusic {id}");
             foreach (var difficulty in ChartScore.Difficulties)
-                if (music[$"_{difficulty}ID"] is JsonValue scoreId && scoreId.GetValueKind() == System.Text.Json.JsonValueKind.Number && scores.TryGetValue(ChartSite.Integer(scoreId), out var score))
-                    output.Add(new((int)ChartSite.Integer(music["_id"]), difficulty, ChartSite.Integer(score["_id"]), (string)score["_musicScoreTextFileName"]!,
-                        score["_musicScoreLevel"]?.DeepClone(), score["_musicScoreDisplayLevel"]?.DeepClone(), ChartSite.Integer(score["_fullComboCount"])));
+            {
+                if (music[$"_{difficulty}ID"] is not { } scoreId) continue;
+                if (scoreId.GetValueKind() != System.Text.Json.JsonValueKind.Number || !scores.TryGetValue(ChartSite.Integer(scoreId), out var score))
+                {
+                    // A null or zero binding means that the song has no such difficulty. A dangling binding is different.
+                    if (strict) Require(ChartSite.Integer(scoreId) == 0, $"{id}_{difficulty}: missing MasterLiveMusicScore {scoreId}");
+                    continue;
+                }
+                var file = (string)score["_musicScoreTextFileName"]!;
+                if (strict) Require(!string.IsNullOrWhiteSpace(file), $"{id}_{difficulty}: missing score file");
+                output.Add(new((int)id, difficulty, ChartSite.Integer(score["_id"]), file,
+                    score["_musicScoreLevel"]?.DeepClone(), score["_musicScoreDisplayLevel"]?.DeepClone(), ChartSite.Integer(score["_fullComboCount"])));
+            }
+        }
         return output;
     }
 
