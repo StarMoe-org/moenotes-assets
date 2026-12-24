@@ -136,11 +136,13 @@ def publish(store, output, *, player=None, link_manifest=False):
         raise IntegrityError("Cannot override the player pinned in the publication root")
     if not pinned and player is None and prior_player:
         raise IntegrityError("Missing previously included player site")
-    pubs = {cls.collection: cls(source, revision=refs[cls.collection]) for cls in COLLECTIONS if cls.collection in refs}
+    verify_blobs = not link_manifest
+    pubs = {cls.collection: (cls(source, revision=refs[cls.collection], verify_blobs=verify_blobs)
+                             if cls.collection == "companions" else cls(source, revision=refs[cls.collection]))
+            for cls in COLLECTIONS if cls.collection in refs}
     scores, jackets = pubs["scores"], pubs["jackets"]
     if not scores.languages or scores.languages.keys() != jackets.languages.keys():
         raise IntegrityError("Expected matching music languages")
-    verify_blobs = not link_manifest
     validate_assets(scores, pubs.get("assets"), verify_blobs=verify_blobs)
     paths = routes(pubs.values())
     music = {}

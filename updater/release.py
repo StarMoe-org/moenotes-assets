@@ -18,13 +18,17 @@ class CompanionPublication:
 
     collection = "companions"
 
-    def __init__(self, store, *, revision=None):
+    def __init__(self, store, *, revision=None, verify_blobs=True):
         self.store = store
         self.revision = checked_hash(revision) if revision is not None else None
         self.files = {}
         self.metadata = {}
+        self.verify_blobs = verify_blobs
         if self.revision is not None:
-            self.files, self.metadata = companions.restore(store, self.revision)
+            if verify_blobs:
+                self.files, self.metadata = companions.restore(store, self.revision)
+            else:
+                self.files, self.metadata = companions.restore(store, self.revision, verify_blobs=False)
 
 
 COLLECTIONS = (Publication, ScorePublication, AssetPublication, CompanionPublication)
@@ -58,7 +62,9 @@ def validate_companion_transition(previous, current):
     new_ui = set(current.metadata.get("game_ui", {}))
     old_counts = previous.metadata.get("counts", {})
     new_counts = current.metadata.get("counts", {})
-    if not old_ui <= new_ui or (old_counts.get("recognition") and not new_counts.get("recognition")):
+    if (not old_ui <= new_ui
+            or any(old_counts.get(family) and not new_counts.get(family)
+                   for family in ("recognition", "story_site", "songs", "slidepuzzle"))):
         raise IntegrityError("Missing previously published companion family or region")
 
 
@@ -88,13 +94,14 @@ def publish(store, rollback=None, *, player=None, player_revision=None, companio
                         raise IntegrityError(f"Missing previously published player {kind}")
             refs["player"] = player_revision
         if companions_revision is not None:
-            companion = CompanionPublication(store, revision=companions_revision)
+            companion = CompanionPublication(store, revision=companions_revision, verify_blobs=verify_blobs)
             if prior.get("companions"):
-                validate_companion_transition(CompanionPublication(store, revision=prior["companions"]), companion)
+                validate_companion_transition(
+                    CompanionPublication(store, revision=prior["companions"], verify_blobs=verify_blobs), companion)
             refs["companions"] = companion.revision
             pubs["companions"] = companion
         elif prior.get("companions"):
-            companion = CompanionPublication(store, revision=prior["companions"])
+            companion = CompanionPublication(store, revision=prior["companions"], verify_blobs=verify_blobs)
             refs["companions"] = companion.revision
             pubs["companions"] = companion
         if not prior.keys() <= refs.keys():
@@ -106,7 +113,8 @@ def publish(store, rollback=None, *, player=None, player_revision=None, companio
             raise IntegrityError("No active root to roll back")
         revision = checked_hash(rollback)
         refs = root_collections(store, revision)
-        pubs = {cls.collection: cls(store, revision=refs[cls.collection])
+        pubs = {cls.collection: (cls(store, revision=refs[cls.collection], verify_blobs=verify_blobs)
+                                 if cls is CompanionPublication else cls(store, revision=refs[cls.collection]))
                 for cls in COLLECTIONS if cls.collection in refs}
 
     validate(**pubs, verify_blobs=verify_blobs)

@@ -25,15 +25,15 @@ from io import BytesIO
 from collections import Counter
 from pathlib import Path
 
-from .publication import IntegrityError, checked_hash, digest, encode, version_key
+from .publication import IntegrityError, checked_hash, digest, encode, read_version, version_key
 from .storage import Conflict, _reject_links, _validate_key
 
 
 FORMAT = "moenotes.companions/1"
 LOCK_FORMAT = "moenotes.companions-input/1"
-MAX_FILES = 100_000
+MAX_FILES = 2_000_000
 MAX_FILE_BYTES = 256 << 20
-MAX_TOTAL_BYTES = 4 << 30
+MAX_TOTAL_BYTES = 128 << 30
 MAX_JSON_BYTES = 16 << 20
 _PATH = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_][A-Za-z0-9_.-]*)*\Z")
 _ASSET = re.compile(r"assets/([0-9a-f]{64})\.(json|onnx|bin|js|mjs|wasm)\Z")
@@ -1777,7 +1777,7 @@ class _Closure:
         return {"files": len(expected)}
 
 
-def _verify(read, names):
+def _verify_full(read, names):
     names = set(names)
     if not names or len(names) > MAX_FILES:
         raise CompanionError("Missing or oversized companion inventory")
@@ -1836,15 +1836,31 @@ def _verify(read, names):
         metadata["songs"] = songs
     if "slidepuzzle" in families:
         metadata["slidepuzzle"] = puzzle
-    return dict(sorted(closure.hashes.items())), metadata
+    return dict(sorted(closure.hashes.items())), metadata, dict(closure.sizes)
+
+
+def _verify(read, names):
+    files, metadata, _ = _verify_full(read, names)
+    return files, metadata
 
 
 def verify(root):
     names = inventory(root)
-    result = _verify(lambda name: read_file(root, name), names)
+    try:
+        files, metadata, _ = _verify_full(lambda name: read_file(root, name), names)
+    finally:
+        pass
     if inventory(root) != names:
         raise CompanionError("Companion inventory changed while validating")
-    return result
+    return files, metadata
+
+
+def verify_with_sizes(root):
+    names = inventory(root)
+    files, metadata, sizes = _verify_full(lambda name: read_file(root, name), names)
+    if inventory(root) != names:
+        raise CompanionError("Companion inventory changed while validating")
+    return files, metadata, sizes
 
 
 def blob_key(sha):
@@ -1869,40 +1885,685 @@ def _immutable(store, key, data):
         raise CompanionError("Immutable companion object differs")
 
 
-def stage(store, root, previous=None):
-    files, metadata = verify(root)
-    if previous is not None:
-        _, prior = restore(store, checked_hash(previous))
-        if (not set(prior["game_ui"]) <= set(metadata["game_ui"])
-                or any(prior["counts"].get(family) and not metadata["counts"].get(family)
-                       for family in ("recognition", "story_site", "songs", "slidepuzzle"))):
-            raise CompanionError("Missing previously included companion family or region")
+
+def _family_set(metadata):
+    families = set(metadata.get("families", ()))
+    counts = metadata.get("counts", {})
+    for family in ("recognition", "songs", "game_ui", "story_site", "slidepuzzle"):
+        if counts.get(family):
+            families.add(family)
+    return families
+
+
+def _story_prefixes(metadata):
+    return tuple(prefix for prefix in ("", "jp/")
+                 if prefix + "stories.json" in metadata.get("roots", ()))
+
+
+def _story_page_name(name, prefix):
+    if prefix == "jp/":
+        if not name.startswith("jp/"):
+            return False
+        rel = name[3:]
+    else:
+        if name.startswith("jp/"):
+            return False
+        rel = name
+    return (rel.startswith(("story/", "live2d/")) or rel in _PLAYER_BUNDLES
+            or (rel.endswith(".js.map") and rel[:-4] in _PLAYER_BUNDLES))
+
+
+def _story_pages(prefix, files, sizes, read_bytes):
+    pages = {}
     for name, sha in files.items():
-        data = read_file(root, name)
+        if not _story_page_name(name, prefix):
+            continue
+        if sizes is not None and name in sizes:
+            size = sizes[name]
+        else:
+            data = read_bytes(name)
+            if digest(data) != sha:
+                raise CompanionError(f"Companion file digest mismatch: {name}")
+            size = len(data)
+        pages[name] = (sha, size)
+    return pages
+
+
+def _entry_asset_refs(entry, label):
+    if not isinstance(entry, dict):
+        raise CompanionError(f"Invalid {label} file entry")
+    if "asset" in entry and "parts" not in entry:
+        raw, size = entry.get("asset"), entry.get("size")
+        stored = entry.get("stored")
+        if not isinstance(raw, str) or type(size) is not int or size < 0:
+            raise CompanionError(f"Invalid {label} asset entry")
+        if stored is not None and (type(stored) is not int or stored < 0):
+            raise CompanionError(f"Invalid {label} stored size")
+        return [(raw, size, stored)]
+    if "parts" in entry and "asset" not in entry:
+        parts = entry.get("parts")
+        if not isinstance(parts, list) or not parts:
+            raise CompanionError(f"Invalid {label} parts entry")
+        refs = []
+        for part in parts:
+            if not isinstance(part, list) or len(part) not in (3, 4):
+                raise CompanionError(f"Invalid {label} part entry")
+            _, raw, size = part[:3]
+            stored = part[3] if len(part) == 4 else None
+            if not isinstance(raw, str) or type(size) is not int or size < 0:
+                raise CompanionError(f"Invalid {label} part entry")
+            if stored is not None and (type(stored) is not int or stored < 0):
+                raise CompanionError(f"Invalid {label} stored part size")
+            refs.append((raw, size, stored))
+        return refs
+    raise CompanionError(f"Invalid {label} file entry")
+
+
+def _decode_descriptor(raw, stored):
+    if raw.endswith(".gz"):
+        try:
+            return gzip.decompress(stored)
+        except Exception:
+            raise CompanionError("Invalid compressed story resource descriptor") from None
+    if raw.endswith(".br"):
+        try:
+            import brotli
+            return brotli.decompress(stored)
+        except Exception:
+            raise CompanionError("Invalid compressed story resource descriptor") from None
+    return stored
+
+
+def _story_document_from_bytes(data, name):
+    doc = parse_json(data, name)
+    if not isinstance(doc, dict):
+        raise CompanionError(f"Invalid {name}")
+    return doc
+
+
+def _story_index_documents(prefix, read_bytes, available):
+    out = {}
+    for index_name, version in (("stories.json", "ournotes.stories/1"), ("models.json", 2),
+                                ("charts.json", 2)):
+        name = prefix + index_name
+        if name not in available:
+            raise CompanionError(f"Story site is missing {name}")
+        data = read_bytes(name)
+        doc = _story_document_from_bytes(data, name)
+        if doc.get("format") != version:
+            raise CompanionError(f"Unexpected {name} format")
+        if index_name == "stories.json":
+            if set(doc) != {"format", "stories"} or not isinstance(doc["stories"], list):
+                raise CompanionError("Invalid stories.json")
+        elif index_name == "models.json":
+            if set(doc) != {"format", "models"} or not isinstance(doc["models"], list):
+                raise CompanionError("Invalid models.json")
+        else:
+            if set(doc) != {"format", "charts"} or doc["charts"] != []:
+                raise CompanionError("Invalid story-site charts.json")
+        out[index_name] = (doc, data)
+    return out
+
+
+def _story_closure_files(prefix, stories_doc, models_doc, available, read_bytes,
+                         file_shas, sizes, pages):
+    result = dict(pages)
+    asset_files = {}
+    seen_story_ids = set()
+    seen_manifests = set()
+
+    def record_manifest(name, data, label):
+        if name not in available or name not in file_shas:
+            raise CompanionError(f"Missing story manifest: {name}")
+        sha = file_shas[name]
         if digest(data) != sha:
-            raise Conflict("Companion file changed during staging")
-        _immutable(store, blob_key(sha), data)
-    if inventory(root) != set(files):
+            raise CompanionError(f"Companion file digest mismatch: {name}")
+        if sizes is not None and name in sizes and sizes[name] != len(data):
+            raise CompanionError(f"Companion file size mismatch: {name}")
+        if name in seen_manifests:
+            raise CompanionError("Duplicate story manifest")
+        seen_manifests.add(name)
+        result[name] = (sha, len(data))
+
+    def record_asset(raw, declared, stored):
+        match = _SITE_ASSET.fullmatch(raw) if isinstance(raw, str) else None
+        if match is None:
+            raise CompanionError(f"Invalid story asset path: {raw}")
+        full = prefix + raw
+        if full not in available or full not in file_shas:
+            raise CompanionError(f"Missing story asset: {full}")
+        sha = file_shas[full]
+        compression = match[3]
+        if stored is not None:
+            expected = stored
+        else:
+            expected = declared
+        if sizes is not None and full in sizes:
+            actual = sizes[full]
+            if stored is not None and actual != stored:
+                raise CompanionError(f"Story stored asset size mismatch: {full}")
+            if stored is None and compression is None and actual != declared:
+                raise CompanionError(f"Story asset size mismatch: {full}")
+        else:
+            if compression is not None and stored is None:
+                raise CompanionError(f"Missing stored size for compressed story asset: {full}")
+            actual = expected
+        if compression is None and sha != match[1]:
+            raise CompanionError(f"Story asset digest differs from content address: {full}")
+        previous = asset_files.get(full)
+        if previous is not None and previous != (sha, actual):
+            raise CompanionError(f"Conflicting story asset: {full}")
+        asset_files[full] = (sha, actual)
+
+    def load_manifest_entries(name, data, label, descriptors):
+        doc = _story_document_from_bytes(data, name)
+        maps = [doc.get("files")]
+        languages = doc.get("languages", {})
+        if not isinstance(languages, dict):
+            raise CompanionError(f"Invalid {label} languages")
+        for group in languages.values():
+            if not isinstance(group, dict) or not isinstance(group.get("files"), dict):
+                raise CompanionError(f"Invalid {label} language files")
+            maps.append(group["files"])
+        for entries in maps:
+            if not isinstance(entries, dict):
+                raise CompanionError(f"Invalid {label} file map")
+            for logical, entry in entries.items():
+                refs = _entry_asset_refs(entry, label)
+                for raw, declared, stored in refs:
+                    record_asset(raw, declared, stored)
+                if descriptors and isinstance(logical, str) and logical.startswith("resources/") and "asset" in entry:
+                    descriptor_name = prefix + entry["asset"]
+                    if descriptor_name not in available or descriptor_name not in file_shas:
+                        raise CompanionError(f"Missing story resource descriptor: {descriptor_name}")
+                    raw_data = read_bytes(descriptor_name)
+                    if digest(raw_data) != file_shas[descriptor_name]:
+                        raise CompanionError(f"Companion file digest mismatch: {descriptor_name}")
+                    decoded = _decode_descriptor(entry["asset"], raw_data)
+                    descriptor = _story_document_from_bytes(decoded, descriptor_name)
+                    artifacts = descriptor.get("artifacts")
+                    if not isinstance(artifacts, list) or not artifacts:
+                        raise CompanionError(f"Invalid story resource descriptor: {descriptor_name}")
+                    for artifact in artifacts:
+                        if not isinstance(artifact, dict) or not isinstance(artifact.get("asset"), str):
+                            raise CompanionError(f"Invalid story resource artifact: {descriptor_name}")
+                        size = artifact.get("bytes")
+                        if type(size) is not int or size < 1:
+                            raise CompanionError(f"Invalid story resource artifact size: {descriptor_name}")
+                        record_asset(artifact["asset"], size, None)
+
+    for row in stories_doc["stories"]:
+        if not isinstance(row, dict):
+            raise CompanionError("Invalid story index row")
+        rel = path_name(row.get("manifest"))
+        if not _STORY_MANIFEST.fullmatch(rel):
+            raise CompanionError("Invalid story manifest path")
+        key = str(row.get("advId"))
+        if key in seen_story_ids:
+            raise CompanionError("Duplicate story id")
+        seen_story_ids.add(key)
+        full = prefix + rel
+        data = read_bytes(full)
+        record_manifest(full, data, "story")
+        load_manifest_entries(full, data, "story", True)
+
+    for row in models_doc["models"]:
+        if not isinstance(row, dict) or not isinstance(row.get("id"), str):
+            raise CompanionError("Invalid model index row")
+        rel = path_name(row.get("manifest"))
+        if not _MODEL_MANIFEST.fullmatch(rel) or rel != f"models/{row['id']}.json":
+            raise CompanionError("Invalid model manifest path")
+        full = prefix + rel
+        data = read_bytes(full)
+        record_manifest(full, data, "model")
+        load_manifest_entries(full, data, "model", False)
+
+    result.update(asset_files)
+    return result
+
+
+def _read_previous_story_roots(store, prev_files, prev_sizes, prev_meta):
+    result = {}
+    prefixes = _story_prefixes(prev_meta)
+    if not prefixes:
+        return result
+    def read_prev(name):
+        if name not in prev_files:
+            raise CompanionError(f"Missing previous companion file: {name}")
+        return load(store, prev_files[name])
+    for prefix in prefixes:
+        indexes = _story_index_documents(prefix, read_prev, prev_files)
+        stories_doc, stories_bytes = indexes["stories.json"]
+        models_doc, models_bytes = indexes["models.json"]
+        pages = _story_pages(prefix, prev_files, prev_sizes, read_prev)
+        files = _story_closure_files(prefix, stories_doc, models_doc, prev_files, read_prev,
+                                     prev_files, prev_sizes, pages)
+        for index_name, (_, data) in indexes.items():
+            name = prefix + index_name
+            sha = prev_files[name]
+            if digest(data) != sha:
+                raise CompanionError(f"Companion file digest mismatch: {name}")
+            if prev_sizes is not None and name in prev_sizes and prev_sizes[name] != len(data):
+                raise CompanionError(f"Companion file size mismatch: {name}")
+            files[name] = (sha, len(data))
+        result[prefix] = {
+            "files": files,
+            "stories": stories_doc,
+            "models": models_doc,
+            "stories_count": len(stories_doc["stories"]),
+            "models_count": len(models_doc["models"]),
+            "roots": [prefix + name for name in ("stories.json", "models.json", "charts.json")],
+        }
+    return result
+
+
+def _merge_story_rows(old_doc, new_doc, kind):
+    rows = {}
+    for row in old_doc.get(kind, []):
+        if not isinstance(row, dict):
+            raise CompanionError("Invalid story index row")
+        key = str(row.get("advId")) if kind == "stories" else row.get("id")
+        if not isinstance(key, str) or key in rows:
+            raise CompanionError("Invalid or duplicate story index row")
+        rows[key] = row
+    for row in new_doc.get(kind, []):
+        if not isinstance(row, dict):
+            raise CompanionError("Invalid story index row")
+        key = str(row.get("advId")) if kind == "stories" else row.get("id")
+        if not isinstance(key, str):
+            raise CompanionError("Invalid story index row")
+        old = rows.get(key)
+        if kind == "models" and old is not None and old.get("key") != row.get("key"):
+            raise CompanionError("Story model key changed for an existing model id")
+        rows[key] = row
+    field = "manifest"
+    ordered = sorted(rows.values(), key=lambda row: (str(row.get(field)), str(row.get("id", row.get("advId")))))
+    return {"stories" if kind == "stories" else "models": ordered,
+            "format": "ournotes.stories/1" if kind == "stories" else 2}
+
+
+def _combine_metadata(local_meta, story_counts, story_roots, has_story, files_count, total_bytes):
+    metadata = dict(local_meta)
+    counts = dict(local_meta["counts"])
+    if has_story:
+        counts["story_site"] = 1
+        counts["stories"] = story_counts[0]
+        counts["models"] = story_counts[1]
+    else:
+        for key in ("story_site", "stories", "models"):
+            counts.pop(key, None)
+    metadata["counts"] = counts
+    story_root_names = {prefix + "stories.json" for prefix in story_roots}
+    roots = [root for root in local_meta["roots"] if root not in story_root_names]
+    if has_story:
+        roots.extend(story_root_names)
+    metadata["roots"] = sorted(set(roots))
+    families = _family_set(local_meta)
+    if has_story:
+        families.add("story_site")
+    else:
+        families.discard("story_site")
+    if families - {"recognition", "game_ui"}:
+        metadata["families"] = sorted(families)
+    else:
+        metadata.pop("families", None)
+    metadata["files"] = files_count
+    metadata["bytes"] = total_bytes
+    return metadata
+
+
+def stage_incremental(store, root, previous):
+    """Stage a complete local closure while carrying verified immutable previous story files.
+
+    Every local file is fully verified by verify_with_sizes(). Previous non-story families must be
+    covered by the local closure. Previous story_site files are carried by SHA-256 reference; when
+    local root also contains story_site, the story model and story indexes are merged and old
+    content-addressed assets are only carried if still reachable from the merged manifests.
+    """
+    if previous is None:
+        return stage(store, root, None)
+    prev_files, prev_meta, prev_sizes = _read_revision(store, checked_hash(previous))
+    local_files, local_meta, local_sizes = verify_with_sizes(root)
+    prev_families = _family_set(prev_meta)
+    local_families = _family_set(local_meta)
+    if not (set(prev_meta["game_ui"]) <= set(local_meta["game_ui"])):
+        raise CompanionError("Missing previously included companion family or region")
+    missing = (prev_families - {"story_site"}) - local_families
+    if missing:
+        raise CompanionError("Missing previously included companion family or region")
+
+    prev_story = _read_previous_story_roots(store, prev_files, prev_sizes, prev_meta) if "story_site" in prev_families else {}
+    local_has_story = "story_site" in local_families
+    local_story_files = {}
+    generated = {}
+    final_files = {}
+    final_sizes = {}
+    final_story = {}
+    story_counts = (0, 0)
+    story_roots = ()
+
+    if not local_has_story:
+        # Keep the previous story site untouched; replace songs/recognition from the local closure.
+        if prev_story:
+            for prefix, info in prev_story.items():
+                final_story.update(info["files"])
+            counts = prev_meta["counts"]
+            story_counts = (sum(info["stories_count"] for info in prev_story.values()),
+                            sum(info["models_count"] for info in prev_story.values()))
+            story_roots = tuple(prev_story)
+        final_files.update(local_files)
+        final_sizes.update(local_sizes)
+        for name, (sha, size) in final_story.items():
+            if name in final_files:
+                if final_files[name] != sha:
+                    raise CompanionError(f"Conflicting local and carried companion file: {name}")
+                continue
+            if name not in prev_files or prev_files[name] != sha:
+                raise CompanionError(f"Carried companion file differs from previous revision: {name}")
+            final_files[name] = sha
+            final_sizes[name] = size
+    elif not prev_story:
+        # No previous story site to merge; the local closure is complete.
+        final_files.update(local_files)
+        final_sizes.update(local_sizes)
+        story_counts = (local_meta["counts"].get("stories", 0), local_meta["counts"].get("models", 0))
+        story_roots = _story_prefixes(local_meta)
+    else:
+        # Merge the local story subset with the previous story closure.
+        local_prefixes = set(_story_prefixes(local_meta))
+        prefixes = sorted(set(prev_story) | local_prefixes,
+                          key=lambda value: (value != "", value))
+        # Read the local story indexes and compute the exact local story file set for provenance.
+        local_indexes = {prefix: _story_index_documents(prefix, lambda name: read_file(root, name),
+                                                         local_files) for prefix in local_prefixes}
+        local_story_closure = {}
+        for prefix in local_prefixes:
+            stories_doc, _ = local_indexes[prefix]["stories.json"]
+            models_doc, _ = local_indexes[prefix]["models.json"]
+            pages = _story_pages(prefix, local_files, local_sizes, lambda name: read_file(root, name))
+            files = _story_closure_files(prefix, stories_doc, models_doc, local_files,
+                                         lambda name: read_file(root, name), local_files,
+                                         local_sizes, pages)
+            for index_name, (_, data) in local_indexes[prefix].items():
+                name = prefix + index_name
+                sha = local_files[name]
+                if digest(data) != sha:
+                    raise CompanionError(f"Companion file digest mismatch: {name}")
+                if local_sizes[name] != len(data):
+                    raise CompanionError(f"Companion file size mismatch: {name}")
+                files[name] = (sha, len(data))
+            local_story_closure.update(files)
+        # Non-story files from the local closure (songs, recognition, other preserved families).
+        for name, sha in local_files.items():
+            if name in local_story_closure:
+                continue
+            final_files[name] = sha
+            final_sizes[name] = local_sizes[name]
+
+        available = set(prev_files) | set(local_files)
+        file_shas = dict(prev_files)
+        file_shas.update(local_files)
+        # Existing old files that are carried keep previous sizes; new files use local sizes.
+        known_sizes = dict(prev_sizes) if prev_sizes is not None else {}
+        known_sizes.update(local_sizes)
+        # For old revisions without a size map, derive manifest/model sizes by reading the small JSON.
+        def old_size(name):
+            if prev_sizes is not None and name in prev_sizes:
+                return prev_sizes[name]
+            if name in prev_files:
+                return len(load(store, prev_files[name]))
+            return None
+
+        merged_docs = {}
+        total_stories = total_models = 0
+        for prefix in prefixes:
+            old_info = prev_story.get(prefix)
+            new_info = None
+            if prefix in local_prefixes:
+                new_info = local_indexes[prefix]
+            old_stories = old_info["stories"] if old_info else {"format": "ournotes.stories/1", "stories": []}
+            old_models = old_info["models"] if old_info else {"format": 2, "models": []}
+            new_stories = new_info["stories.json"][0] if new_info else {"format": "ournotes.stories/1", "stories": []}
+            new_models = new_info["models.json"][0] if new_info else {"format": 2, "models": []}
+            stories_doc = _merge_story_rows(old_stories, new_stories, "stories")
+            models_doc = _merge_story_rows(old_models, new_models, "models")
+            encoded_stories = encode(stories_doc)
+            encoded_models = encode(models_doc)
+            encoded_charts = encode({"format": 2, "charts": []})
+            merged_docs[prefix] = (stories_doc, models_doc)
+
+            def read_merged(name, _prefix=prefix):
+                if name in generated:
+                    return generated[name]
+                if name in local_files:
+                    return read_file(root, name)
+                if name in prev_files:
+                    return load(store, prev_files[name])
+                raise CompanionError(f"Missing story dependency: {name}")
+
+            # Local story pages replace old ones when local provides them; otherwise carry previous pages.
+            local_pages = _story_pages(prefix, local_files, local_sizes, lambda name: read_file(root, name))
+            if local_pages:
+                pages = local_pages
+            elif old_info:
+                pages = {name: value for name, value in old_info["files"].items()
+                         if _story_page_name(name, prefix)}
+            else:
+                pages = {}
+            names = {
+                prefix + "stories.json": encoded_stories,
+                prefix + "models.json": encoded_models,
+                prefix + "charts.json": encoded_charts,
+            }
+            merged_index_shas = {}
+            for name, data in names.items():
+                generated[name] = data
+                sha = digest(data)
+                available.add(name)
+                file_shas[name] = sha
+                merged_index_shas[name] = sha
+                known_sizes[name] = len(data)
+            # Total size lookup: prefer explicit old/local sizes; fall back to old_size for pages.
+            lookup_sizes = dict(known_sizes)
+            for name in list(pages):
+                if name not in lookup_sizes:
+                    if name in local_sizes:
+                        lookup_sizes[name] = local_sizes[name]
+                    else:
+                        value = old_size(name)
+                        if value is None:
+                            raise CompanionError(f"Missing size for story page: {name}")
+                        lookup_sizes[name] = value
+            files = _story_closure_files(prefix, stories_doc, models_doc, available, read_merged,
+                                         file_shas, lookup_sizes, pages)
+            for name, data in names.items():
+                files[name] = (digest(data), len(data))
+            for name, (sha, size) in files.items():
+                if name in final_files:
+                    if final_files[name] != sha:
+                        raise CompanionError(f"Conflicting story companion file: {name}")
+                    continue
+                if name in prev_files and name not in local_files and name not in generated:
+                    if prev_files[name] != sha:
+                        raise CompanionError(f"Carried story file differs from previous revision: {name}")
+                final_files[name] = sha
+                final_sizes[name] = size
+            total_stories += len(stories_doc["stories"])
+            total_models += len(models_doc["models"])
+        story_counts = (total_stories, total_models)
+        story_roots = tuple(prefixes)
+
+    metadata = _combine_metadata(local_meta, story_counts, story_roots,
+                                 bool(story_roots), len(final_files), sum(final_sizes.values()))
+    _validate_metadata(metadata, final_files)
+    if not (set(prev_meta["game_ui"]) <= set(metadata["game_ui"])) or not (prev_families <= _family_set(metadata)):
+        raise CompanionError("Missing previously included companion family or region")
+
+    # Persist new local files and merged indexes; carried prior blobs stay remote-only.
+    for name, sha in sorted(final_files.items()):
+        if name in generated:
+            data = generated[name]
+            if digest(data) != sha:
+                raise Conflict(f"Generated companion file changed: {name}")
+            _immutable(store, blob_key(sha), data)
+        elif name in local_files:
+            data = read_file(root, name)
+            if digest(data) != sha:
+                raise Conflict("Companion file changed during staging")
+            _immutable(store, blob_key(sha), data)
+        else:
+            if name not in prev_files or prev_files[name] != sha:
+                raise CompanionError(f"Carried companion file differs from previous revision: {name}")
+    if inventory(root) != set(local_files):
         raise Conflict("Companion inventory changed during staging")
-    index = encode(dict(format=FORMAT, files=files, metadata=metadata))
+    index = encode(dict(format=FORMAT, files=final_files, metadata=metadata,
+                        sizes={name: final_sizes[name] for name in final_files}))
     revision = digest(index)
     _immutable(store, version_key(revision, "companions"), index)
     return revision
 
 
-def restore(store, revision):
+_METADATA_COUNTS = {
+    "recognition", "recognition_member", "recognition_snap", "game_ui", "story_site",
+    "stories", "models", "songs", "slidepuzzle", "slidepuzzle_files",
+}
+_METADATA_FAMILIES = {"recognition", "game_ui", "story_site", "songs", "slidepuzzle"}
+_METADATA_KEYS = {"roots", "game_ui", "counts", "files", "bytes", "families", "songs", "slidepuzzle"}
+
+
+def _validate_metadata(metadata, files):
+    metadata = _object(metadata, "companions metadata", ("roots", "game_ui", "counts", "files", "bytes"))
+    if set(metadata) - _METADATA_KEYS:
+        raise CompanionError("Unknown companions metadata fields")
+    roots = metadata["roots"]
+    if not isinstance(roots, list):
+        raise CompanionError("Invalid companions metadata roots")
+    for root in roots:
+        allowed_name(root)
+    if roots != sorted(set(roots)):
+        raise CompanionError("Companions metadata roots are not sorted and unique")
+    ui = _object(metadata["game_ui"], "companions metadata game_ui")
+    for region, path in ui.items():
+        if region not in ("tw", "jp") or not isinstance(path, str) or not _UI.fullmatch(path) or path not in files:
+            raise CompanionError("Invalid companions metadata game_ui")
+    counts = _object(metadata["counts"], "companions metadata counts")
+    if set(counts) - _METADATA_COUNTS:
+        raise CompanionError("Unknown companions metadata count")
+    for value in counts.values():
+        if type(value) is not int or value < 0 or value > MAX_FILES:
+            raise CompanionError("Invalid companions metadata count")
+    if _integer(metadata["files"], "companions metadata file count", 0, MAX_FILES) != len(files):
+        raise CompanionError("Companions metadata file count differs")
+    _integer(metadata["bytes"], "companions metadata byte count", 0, MAX_TOTAL_BYTES)
+    if "families" in metadata:
+        families = metadata["families"]
+        if (not isinstance(families, list) or not families or families != sorted(set(families))
+                or any(not isinstance(family, str) or family not in _METADATA_FAMILIES for family in families)):
+            raise CompanionError("Invalid companions metadata families")
+    if "songs" in metadata:
+        songs = _object(metadata["songs"], "companions songs metadata", ("player_commit", "content_sha256"))
+        commit = songs["player_commit"]
+        if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit):
+            raise CompanionError("Invalid companions songs metadata")
+        checked_hash(songs["content_sha256"])
+    if "slidepuzzle" in metadata:
+        puzzle = _object(metadata["slidepuzzle"], "companions slidepuzzle metadata", ("files",))
+        _integer(puzzle["files"], "slidepuzzle metadata file count", 0, MAX_FILES)
+    return metadata
+
+
+def _read_revision(store, revision):
     revision = checked_hash(revision)
-    item = store.read(version_key(revision, "companions"))
-    if not item or digest(item[0]) != revision:
-        raise CompanionError("Missing or damaged companions revision")
-    index = _object(parse_json(item[0]), "companions index", ("format", "files", "metadata"), exact=True)
+    try:
+        index = read_version(store, revision, "companions", FORMAT)
+    except (IntegrityError, ValueError, KeyError, TypeError):
+        raise CompanionError("Missing or damaged companions revision") from None
+    _object(index, "companions index", ("format", "files", "metadata"))
+    if set(index) - {"format", "files", "metadata", "sizes"}:
+        raise CompanionError("Unknown companions index fields")
     if index["format"] != FORMAT:
         raise CompanionError("Unknown companions publication format")
     files = _object(index["files"], "companions SHA map")
+    if not files or len(files) > MAX_FILES:
+        raise CompanionError("Missing or oversized companion SHA map")
     for name, sha in files.items():
         allowed_name(name)
-        checked_hash(sha)
-    actual, metadata = _verify(lambda name: load(store, files[name]), files)
-    if actual != files or metadata != index["metadata"]:
+        try:
+            checked_hash(sha)
+        except IntegrityError:
+            raise CompanionError("Invalid companion file SHA-256") from None
+    metadata = _validate_metadata(index["metadata"], files)
+    sizes = index.get("sizes")
+    if sizes is not None:
+        sizes = _object(sizes, "companions size map", set(files), exact=True)
+        for name, size in sizes.items():
+            _integer(size, "companion file size", 0, MAX_FILE_BYTES)
+        if sum(sizes.values()) != metadata["bytes"]:
+            raise CompanionError("Companion size map differs from metadata bytes")
+    return files, metadata, sizes
+
+
+def restore(store, revision, *, verify_blobs=True):
+    files, metadata, sizes = _read_revision(store, revision)
+    if not verify_blobs:
+        return files, metadata
+    actual, verified, actual_sizes = _verify_full(lambda name: load(store, files[name]), files)
+    if actual != files or verified != metadata:
         raise CompanionError("Companion snapshot metadata or closure differs")
-    return actual, metadata
+    if sizes is not None and actual_sizes != sizes:
+        raise CompanionError("Companion snapshot size map differs")
+    return actual, verified
+
+
+def revision_sizes(store, revision):
+    return _read_revision(store, revision)[2]
+
+
+def published_story_ids(store, revision):
+    """Ids with complete story manifests in both story roots of a verified previous revision."""
+    files, metadata, _ = _read_revision(store, checked_hash(revision))
+    roots = _story_prefixes(metadata)
+    if set(roots) != {"", "jp/"}:
+        return set()
+    found = []
+    for prefix in ("", "jp/"):
+        name = prefix + "stories.json"
+        data = load(store, files[name])
+        if digest(data) != files[name]:
+            raise CompanionError("Damaged previous story index")
+        doc = _story_document_from_bytes(data, name)
+        if doc.get("format") != "ournotes.stories/1" or not isinstance(doc.get("stories"), list):
+            raise CompanionError("Invalid previous story index")
+        ids = set()
+        for row in doc["stories"]:
+            if not isinstance(row, dict) or type(row.get("advId")) is not int:
+                raise CompanionError("Invalid previous story row")
+            manifest = path_name(row.get("manifest"))
+            if prefix + manifest not in files:
+                raise CompanionError("Previous story manifest is missing from its revision")
+            ids.add(row["advId"])
+        found.append(ids)
+    return found[0] & found[1]
+
+
+def stage(store, root, previous=None):
+    files, metadata = verify(root)
+    if previous is not None:
+        _, prior, _ = _read_revision(store, checked_hash(previous))
+        if (not set(prior["game_ui"]) <= set(metadata["game_ui"])
+                or any(prior["counts"].get(family) and not metadata["counts"].get(family)
+                       for family in ("recognition", "story_site", "songs", "slidepuzzle"))):
+            raise CompanionError("Missing previously included companion family or region")
+    sizes = {}
+    for name, sha in files.items():
+        data = read_file(root, name)
+        if digest(data) != sha:
+            raise Conflict("Companion file changed during staging")
+        sizes[name] = len(data)
+        _immutable(store, blob_key(sha), data)
+    if inventory(root) != set(files):
+        raise Conflict("Companion inventory changed during staging")
+    index = encode(dict(format=FORMAT, files=files, metadata=metadata, sizes=sizes))
+    revision = digest(index)
+    _immutable(store, version_key(revision, "companions"), index)
+    return revision
