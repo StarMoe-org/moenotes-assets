@@ -23,6 +23,16 @@ on:
         required: false
         default: false
         type: boolean
+      include_stories:
+        description: "Build and merge incremental ADV story site into companions"
+        required: false
+        default: false
+        type: boolean
+      story_batch_limit:
+        description: "Maximum new ADV episodes per run (0 or empty: all missing)"
+        required: false
+        default: "20"
+        type: string
   repository_dispatch:
     types: [assets-release]
 
@@ -98,6 +108,8 @@ jobs:
           FORCE_PLAYER: ${{ inputs.force_player || false }}
           SKIP_PUBLISH: ${{ inputs.skip_publish || false }}
           INCLUDE_RECOGNITION: ${{ github.event_name != 'workflow_dispatch' || inputs.include_recognition }}
+          INCLUDE_STORIES: ${{ github.event_name == 'workflow_dispatch' && inputs.include_stories }}
+          STORY_BATCH_LIMIT: ${{ inputs.story_batch_limit }}
         run: |
           set -euo pipefail
           : "${MOENOTES_JP_VERSION_BROKER_TOKEN:?Missing GitHub secret MOENOTES_JP_VERSION_BROKER_TOKEN}"
@@ -131,7 +143,11 @@ jobs:
           PYTHON="$MOENOTES_UPDATER_PYTHON"
 
           echo "=== Step 1: Prepare MasterData, prebuilt APK data, player producer, and WASM engines ==="
-          "$PYTHON" -B -m deploy.prepare_masterdata --root "$MASTER"
+          if [ "$INCLUDE_STORIES" = "true" ]; then
+            "$PYTHON" -B -m deploy.prepare_masterdata --root "$MASTER" --include-stories
+          else
+            "$PYTHON" -B -m deploy.prepare_masterdata --root "$MASTER"
+          fi
           "$PYTHON" -B -m deploy.fetch_apk_data fetch \
             --repo "${GITHUB_REPOSITORY}" \
             --tag "${MOENOTES_APK_DATA_TAG:-apk-data-latest}" \
@@ -190,16 +206,20 @@ jobs:
           if [ "$FORCE_PLAYER" = "true" ]; then
             FORCE_PLAYER_ARGS+=(--force-player)
           fi
+          STORY_ARGS=()
+          if [ "$INCLUDE_STORIES" = "true" ]; then
+            STORY_ARGS+=(--story-batch-limit "${STORY_BATCH_LIMIT}")
+          fi
           if [ "$INCLUDE_RECOGNITION" = "true" ]; then
             "$PYTHON" -B -m updater --scope all --replay \
               --replay-engine "$WASM/replay" --recommend-engine "$WASM/recommend" \
-              --companions-source "$RECOGNITION" --skip-stories "${FORCE_PLAYER_ARGS[@]}" \
+              --companions-source "$RECOGNITION" --skip-stories "${FORCE_PLAYER_ARGS[@]}" "${STORY_ARGS[@]}" \
               --config "$WORK/config.gha.toml" --store "$STORE" --master-root "$MASTER" \
               > "$WORK/updater-report.json"
           else
             "$PYTHON" -B -m updater --scope all --replay \
               --replay-engine "$WASM/replay" --recommend-engine "$WASM/recommend" \
-              --skip-stories "${FORCE_PLAYER_ARGS[@]}" \
+              --skip-stories "${FORCE_PLAYER_ARGS[@]}" "${STORY_ARGS[@]}" \
               --config "$WORK/config.gha.toml" --store "$STORE" --master-root "$MASTER" \
               > "$WORK/updater-report.json"
           fi
@@ -229,4 +249,4 @@ jobs:
             --identity "$KEY" \
             --known-hosts "$KNOWN_HOSTS" \
             --remote-root "$MOENOTES_ASSET_DEPLOY_ROOT" \
-            --keep 3 --max-files 500000 --max-bytes "$MOENOTES_ASSET_MAX_BYTES"
+            --keep 3 --max-files 2000000 --max-bytes "$MOENOTES_ASSET_MAX_BYTES"

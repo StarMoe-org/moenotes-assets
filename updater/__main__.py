@@ -2,6 +2,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import sys
 import time
 import traceback
@@ -34,6 +35,8 @@ def main():
                         help="Build and verify selected language data without staging the multi-region player (scope all)")
     parser.add_argument("--force-player", action="store_true",
                         help="Force a full player rebuild even when its inputs are unchanged")
+    parser.add_argument("--story-ids", help="Comma/space separated MasterAdv ids to build exactly (incremental story mode)")
+    parser.add_argument("--story-batch-limit", help="Build at most N missing stories per run (0 or empty: all missing)")
     parser.add_argument("--asset", nargs=3, action="append", metavar=("CONVERTER", "PREFIX", "KEY"),
                         help="Repeat to select desired keys for --scope assets (image/text/audio/video/cri)")
     parser.add_argument("--master-root", help="MasterData sync HTTPS root or local mirror with index.json (scores/all)")
@@ -69,6 +72,27 @@ def main():
         parser.error("--skip-stories and --skip-player need --scope all")
     if args.companions_source and (args.scope != "all" or args.skip_player):
         parser.error("--companions-source needs a player build (--scope all without --skip-player)")
+    story_mode = args.story_ids is not None or args.story_batch_limit is not None
+    if story_mode and (args.scope != "all" or args.skip_player):
+        parser.error("--story-ids and --story-batch-limit need a player build (--scope all without --skip-player)")
+    story_ids = None
+    story_batch_limit = None
+    if args.story_ids is not None:
+        try:
+            story_ids = [int(token) for token in re.split(r"[,\s]+", args.story_ids.strip()) if token]
+        except ValueError:
+            parser.error("--story-ids must contain positive integer ids")
+        if not story_ids or any(value <= 0 for value in story_ids):
+            parser.error("--story-ids must contain positive integer ids")
+        story_ids = sorted(set(story_ids))
+    if args.story_batch_limit is not None:
+        text = args.story_batch_limit.strip()
+        try:
+            story_batch_limit = 0 if text == "" else int(text)
+        except ValueError:
+            parser.error("--story-batch-limit must be a nonnegative integer")
+        if story_batch_limit < 0:
+            parser.error("--story-batch-limit must be a nonnegative integer")
     if args.scope == "all" and not args.skip_player:
         if args.language and set(args.language) != SOURCES.keys():
             parser.error("Player build requires all five languages; use --skip-player for a language-only build")
@@ -143,11 +167,14 @@ def main():
                                       skip_stories=args.skip_stories,
                                       extra_companions=args.companions_source or (),
                                       force_rebuild=force_player, assembly_sha256=assembly_sha256,
-                                      master_root=master_root, catalog_snapshots=snapshots)
+                                      master_root=master_root, catalog_snapshots=snapshots,
+                                      story_ids=story_ids, story_batch_limit=story_batch_limit)
                 return dict(player_revision=player["revision"], companions_revision=player["companions_revision"],
                             player_reused=player.get("player_reused", False),
                             player_charts=player["charts"], player_models=player["models"], player_apk_data=player["apk_data"],
-                            player_stories=player["stories"], player_story_models=player["story_models"])
+                            player_stories=player["stories"], player_story_models=player["story_models"],
+                            player_story_ids=player.get("story_ids", []),
+                            player_story_deferred=player.get("story_deferred", []))
         with open_source(args.assembly, args.config) as source:
             report = run_pipelines(source, args.language or SOURCES, pipelines, after_prepare=after_prepare)
     report["elapsed_seconds"] = round(time.monotonic() - started, 3)

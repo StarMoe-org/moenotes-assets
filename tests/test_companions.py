@@ -165,41 +165,47 @@ def site_asset(root, data, ext="json", compression=None, prefix=""):
 
 def write_story_index(root, prefix, manifest, model_bytes):
     groups = manifest["languages"]
+    story_id = str(manifest["advId"])
+    path = f"stories/{story_id}.json"
     size = {"common": sum(entry["size"] for entry in manifest["files"].values()), "models": model_bytes,
             "languages": {code: sum(entry["size"] for entry in group["files"].values()) for code, group in groups.items()}}
-    row = {"id": "1", "manifest": "stories/1.json", **manifest["story"], "size": size,
+    row = {"id": story_id, "manifest": path, **manifest["story"], "size": size,
            **{key: manifest[key] for key in ("regions", "audio", "audioFormat", "fonts")}}
-    write(root, prefix + "stories/1.json", encode(manifest))
+    write(root, prefix + path, encode(manifest))
     write(root, prefix + "stories.json", encode(dict(format="ournotes.stories/1", stories=[row])))
 
 
-def story_site_tree(root, prefix="", *, shared_ui=False, mutate=None):
-    model_key = "Character/Live2D/001_adv/m/model/m"
-    model_data = encode(dict(format=2, name="m", key=model_key, moc3="m.moc3", prefab="m.prefab.json",
-                             textures=["textures/body.png"], shaders="shaders/shaders.json"))
+def story_site_tree(root, prefix="", *, shared_ui=False, mutate=None, story_id=1, model_id="m",
+                    model_group="001_adv", asset="fixture"):
+    model_key = f"Character/Live2D/{model_group}/{model_id}/model/{model_id}"
+    model_data = encode(dict(format=2, name=model_id, key=model_key, moc3=model_id + ".moc3",
+                             prefab=model_id + ".prefab.json", textures=["textures/body.png"],
+                             shaders="shaders/shaders.json"))
     model_files = {"model.json": site_asset(root, model_data, prefix=prefix)}
-    for name, data, ext in (("m.moc3", b"synthetic moc3", "moc3"), ("m.prefab.json", b"{}", "json"),
+    for name, data, ext in ((model_id + ".moc3", ("synthetic moc3 " + model_id).encode(), "moc3"), (model_id + ".prefab.json", b"{}", "json"),
                             ("textures/body.png", b"\x89PNG\r\nsynthetic", "png"),
                             ("shaders/shaders.json", b"[]", "json")):
         model_files[name] = site_asset(root, data, ext, prefix=prefix)
     region, primary = ("jp", "ja") if prefix else ("tw", "zh-Hant")
-    summary = dict(group="001_adv", canvas={}, textures=1, nodes=1, character=1, names={"ja": "Fixture"}, label="Fixture",
+    summary = dict(group=model_group, canvas={}, textures=1, nodes=1, character=1, names={"ja": "Fixture"}, label="Fixture",
                    sourceRegion=region, sourceLocale=primary, regions=[region], apkSha256="a" * 64)
-    model_manifest = dict(format=2, id="m", key=model_key, model=summary, files=model_files, builder="fixture", inputs="a" * 64)
-    write(root, prefix + "models/m.json", encode(model_manifest))
+    model_manifest = dict(format=2, id=model_id, key=model_key, model=summary, files=model_files,
+                          builder="fixture", inputs="a" * 64)
+    write(root, prefix + f"models/{model_id}.json", encode(model_manifest))
     model_bytes = sum(record["size"] for record in model_files.values())
-    write(root, prefix + "models.json", encode(dict(format=2, models=[dict(id="m", manifest="models/m.json", key=model_key,
-                                                                             files=len(model_files), bytes=model_bytes, **summary)])))
+    write(root, prefix + "models.json", encode(dict(format=2, models=[dict(id=model_id, manifest=f"models/{model_id}.json",
+                                                                             key=model_key, files=len(model_files),
+                                                                             bytes=model_bytes, **summary)])))
     story_json = {
-        "advId": 1, "episode": "episode.json", "scene": "scene.json", "ui": "ui/ui.json",
-        "models": {model_key: "m"}, "audio": {"Sheet": "audio/Sheet"}, "frames": "frames.json", "effects": "effects.json",
+        "advId": story_id, "episode": "episode.json", "scene": "scene.json", "ui": "ui/ui.json",
+        "models": {model_key: model_id}, "audio": {"Sheet": "audio/Sheet"}, "frames": "frames.json", "effects": "effects.json",
         "postEffects": "posteffects.json", "stills": "stills.json", "talkWindows": "talkwindows.json",
         "chat": "chat.json", "videos": "videos/videos.json", "crilips": None,
     }
     episode_json = {
-        "advId": 1, "asset": "fixture", "commandCount": 0, "commands": [], "text": {},
+        "advId": story_id, "asset": asset, "commandCount": 0, "commands": [], "text": {},
         "sounds": {}, "cuesheets": {}, "videos": {}, "resources": [],
-        "master": {"_id": 1, "_advEpisodeAsset": "fixture", "_titleTextId": "", "_playbackMode": 0},
+        "master": {"_id": story_id, "_advEpisodeAsset": asset, "_titleTextId": "", "_playbackMode": 0},
         "title": None,
     }
     shader_index = [{"name": "UI/Default", "source": "fixture.assets", "parsed": "UI_Default.json",
@@ -262,7 +268,7 @@ def story_site_tree(root, prefix="", *, shared_ui=False, mutate=None):
         commands = episode_json["commands"]
         commands.append(dict(i=len(commands), raw=raw, cmd=cmd, **fields))
 
-    command(23, "Character", TargetAssetName="001_adv/m/model/m")
+    command(23, "Character", TargetAssetName=f"{model_group}/{model_id}/model/{model_id}")
     command(36, "ChatWindow", TargetChatID=1)
     command(36, "ChatWindow")
     command(44, "Frame", TargetAssetName="intro/frame")
@@ -289,7 +295,7 @@ def story_site_tree(root, prefix="", *, shared_ui=False, mutate=None):
     scene_json["settings"]["playerSettings"] = {"_initializeEpisodes": [{"Command": 0}], "_finalizeEpisodes": [{"Command": 1}]}
     documents = {
         "story.json": story_json, "episode.json": episode_json, "scene.json": scene_json,
-        "story/1.json": episode_json, f"sources/{region}-{primary}.json": episode_json,
+        f"story/{story_id}.json": episode_json, f"sources/{region}-{primary}.json": episode_json,
         "frames.json": {"frames": {"intro/frame": frame}},
         "effects.json": {"instances": {"fx": "first"}, "effects": {
             name: prefab("Adv/Effect/" + name, name, "AdvParticleEffect") for name in ("first", "second", "unbound")}},
@@ -353,7 +359,7 @@ def story_site_tree(root, prefix="", *, shared_ui=False, mutate=None):
                     "field": fields[locale], "lineSpacing": 0, "fonts": "open", "roles": {}}
         fonts["frameTexts"] = {"intro/frame": {"frame": copy.deepcopy(binding)}}
         localized[locale] = {"ui/fonts.json": fonts, "ui/languages.json": language,
-                             "text.json": dict(advId=1, language=locale, sourceLocale=primary, title=None, text={})}
+                             "text.json": dict(advId=story_id, language=locale, sourceLocale=primary, title=None, text={})}
         if not shared_ui:
             localized_ui = copy.deepcopy(ui_json)
             localized_ui["chatStatusTexts"] = {"status": f"Fixture status {locale}"}
@@ -371,10 +377,10 @@ def story_site_tree(root, prefix="", *, shared_ui=False, mutate=None):
         else:
             story_files[name] = site_asset(root, encode(value), prefix=prefix)
     commands = sorted({"In", "Out"} | {c["cmd"] for c in episode_json["commands"] if not c.get("IgnoreData")})
-    facts = dict(advId=1, asset="fixture", sheetName="", titles={}, groups=[], commands=commands, playbackMode=0,
+    facts = dict(advId=story_id, asset=asset, sheetName="", titles={}, groups=[], commands=commands, playbackMode=0,
                  commandCount=episode_json["commandCount"], language=primary, languages=list(fields))
-    story_manifest = dict(format="ournotes.story-manifest/2", root="../", advId=1, language=primary, regions=[region],
-                          story=facts, models={"m": "models/m.json"}, audio=True, audioFormat="aac", fonts="open",
+    story_manifest = dict(format="ournotes.story-manifest/2", root="../", advId=story_id, language=primary, regions=[region],
+                          story=facts, models={model_id: f"models/{model_id}.json"}, audio=True, audioFormat="aac", fonts="open",
                           requires=dict(commands=commands, motionSync=True, cubismCore=True), files=story_files, languages=languages)
     write_story_index(root, prefix, story_manifest, model_bytes)
     write(root, prefix + "charts.json", encode(dict(format=2, charts=[])))
