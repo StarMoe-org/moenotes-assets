@@ -33,6 +33,10 @@ public sealed class ApkData
     public required PyObject Resources { get; init; }
     public required PyObject RuntimeSettings { get; init; }
     public required Dictionary<string, ShaderDump.Dump> Shaders { get; init; }
+    public required Dictionary<string, StoryRuntimeEntry> StoryRuntime { get; init; }
+
+    public sealed record StoryRuntimeArtifact(string Name, string MediaType, byte[] Bytes, string Sha256);
+    public sealed record StoryRuntimeEntry(string Key, string DocumentName, byte[] DocumentBytes, StoryRuntimeArtifact[] Artifacts);
 
     public static ApkData Load(string directory)
     {
@@ -59,6 +63,7 @@ public sealed class ApkData
             }).ToList();
             shaders[name] = new(name, UnityTree.Str(record["source"]), parsed, variants);
         }
+        var storyRuntime = LoadStoryRuntime(directory, doc.Get("storyRuntime"));
         return new()
         {
             Sha256 = UnityTree.Str(apk["sha256"]),
@@ -68,19 +73,110 @@ public sealed class ApkData
             Resources = UnityTree.Obj(doc["resources"]),
             RuntimeSettings = doc.Get("runtimeSettings") is PyObject runtime ? runtime : new PyObject(),
             Shaders = shaders,
+            StoryRuntime = storyRuntime,
         };
     }
 
+    static Dictionary<string, StoryRuntimeEntry> LoadStoryRuntime(string directory, object? value)
+    {
+        var result = new Dictionary<string, StoryRuntimeEntry>(StringComparer.Ordinal);
+        if (value == null) return result;
+        var runtime = value as PyObject ?? throw new InvalidDataException("Invalid storyRuntime manifest");
+        var entries = runtime.Get("entries") as PyObject ?? throw new InvalidDataException("Missing storyRuntime entries");
+        var root = Path.GetFullPath(directory) + Path.DirectorySeparatorChar;
+        foreach (var (key, rawEntry) in entries)
+        {
+            Require(key.Length is > 0 and <= 1024 && !key.Any(char.IsControl), "Invalid storyRuntime key");
+            var entry = rawEntry as PyObject ?? throw new InvalidDataException($"Invalid storyRuntime entry {key}");
+            var documentPath = UnityTree.Str(entry.Get("document"));
+            var artifactRows = UnityTree.List(entry.Get("artifacts"));
+            Require(artifactRows.Count > 0, $"Story runtime entry {key} has no artifacts");
+            var names = new HashSet<string>(StringComparer.Ordinal);
+            var artifacts = new List<StoryRuntimeArtifact>();
+            string? documentName = null; byte[]? documentBytes = null;
+            foreach (var row in artifactRows)
+            {
+                var artifact = row as PyObject ?? throw new InvalidDataException($"Invalid storyRuntime artifact in {key}");
+                var name = UnityTree.Str(artifact.Get("name"));
+                var path = UnityTree.Str(artifact.Get("path"));
+                var mediaType = UnityTree.Str(artifact.Get("mediaType"));
+                var bytes = UnityTree.Long(artifact.Get("bytes"));
+                var sha256 = UnityTree.Str(artifact.Get("sha256"));
+                Require(IsStoryRuntimeArtifactName(name, out var documentNameCandidate, out var media),
+                    $"Invalid storyRuntime artifact name {key}/{name}");
+                Require(names.Add(name) && mediaType == media && sha256.Length == 64 && sha256.All(char.IsAsciiHexDigitLower) && bytes > 0,
+                    $"Invalid storyRuntime artifact metadata {key}/{name}");
+                Require(IsSafeStoryRuntimePath(path) && path.StartsWith("story-runtime/", StringComparison.Ordinal),
+                    $"Unsafe storyRuntime artifact path {key}/{path}");
+                if (name is "prefab.json" or "asset.json")
+                {
+                    Require(documentName == null && path == documentPath &&
+                        path.StartsWith("story-runtime/entries/", StringComparison.Ordinal) && path.EndsWith(".json", StringComparison.Ordinal),
+                        $"Invalid storyRuntime document {key}/{name}");
+                    documentName = documentNameCandidate;
+                }
+                else if (name.StartsWith("assets/", StringComparison.Ordinal))
+                {
+                    Require(name == $"assets/{sha256}.png" && path == "story-runtime/" + name,
+                        $"Invalid storyRuntime PNG path {key}/{name}");
+                }
+                else
+                {
+                    var extension = name.EndsWith(".json", StringComparison.Ordinal) ? ".json" : ".glsl";
+                    Require(path == $"story-runtime/shaders/{sha256}{extension}",
+                        $"Invalid storyRuntime shader path {key}/{name}");
+                }
+                var full = Path.GetFullPath(Path.Combine(directory, path.Replace('/', Path.DirectorySeparatorChar)));
+                Require(full.StartsWith(root, StringComparison.OrdinalIgnoreCase) && File.Exists(full),
+                    $"Missing storyRuntime artifact {key}/{path}");
+                var data = File.ReadAllBytes(full);
+                Require(data.LongLength == bytes && Convert.ToHexStringLower(SHA256.HashData(data)) == sha256,
+                    $"Story runtime artifact digest mismatch {key}/{path}");
+                if (documentNameCandidate != null && documentName == documentNameCandidate) documentBytes = data;
+                artifacts.Add(new(name, mediaType, data, sha256));
+            }
+            Require(documentName != null && documentBytes != null && documentBytes.Length > 0,
+                $"Story runtime entry {key} has no document");
+            Require(!result.ContainsKey(key), $"Duplicate storyRuntime entry {key}");
+            result.Add(key, new(key, documentName!, documentBytes!, [.. artifacts]));
+        }
+        return result;
+    }
+
+    internal static bool IsStoryRuntimeArtifactName(string name, out string? documentName, out string mediaType)
+    {
+        documentName = null;
+        if (name is "prefab.json" or "asset.json") { documentName = name; mediaType = "application/json"; return true; }
+        if (name.StartsWith("assets/", StringComparison.Ordinal) && name.Length == "assets/".Length + 64 + 4 &&
+            name.EndsWith(".png", StringComparison.Ordinal) && name[7..^4].All(char.IsAsciiHexDigitLower))
+        { mediaType = "image/png"; return true; }
+        if (name.StartsWith("shaders/", StringComparison.Ordinal) && AdvScene.RequireSafeRelativePath(name) == name &&
+            (name.EndsWith(".glsl", StringComparison.Ordinal) || name.EndsWith(".json", StringComparison.Ordinal)))
+        { mediaType = name.EndsWith(".json", StringComparison.Ordinal) ? "application/json" : "text/plain; charset=utf-8"; return true; }
+        mediaType = "";
+        return false;
+    }
+
+    static bool IsSafeStoryRuntimePath(string path) =>
+        path.Length is > 0 and <= 1024 && !Path.IsPathRooted(path) && !path.Contains('\\') && !path.Any(char.IsControl) &&
+        path.Split('/').All(part => part.Length is > 0 and <= 255 && part is not ("." or ".."));
+
     /// <summary>Extracts the APK data of `apkPath` into `directory` (created; replaced when it exists).</summary>
-    public static void Extract(string apkPath, string directory, Config config) => Extract(apkPath, directory, config, null);
+    public static void Extract(string apkPath, string directory, Config config) => Extract(apkPath, directory, config, null, null, null);
 
     /// <summary>Uses the verified scripts split and resolves JP datapack resources from their explicit bundle.</summary>
-    public static void Extract(string apkPath, string directory, Config config, string? scriptsApk, string? sharedMaskApk = null)
+    public static void Extract(string apkPath, string directory, Config config, string? scriptsApk, string? sharedMaskApk = null) =>
+        Extract(apkPath, directory, config, scriptsApk, sharedMaskApk, null);
+
+    /// <summary>Extracts APK data with optional extra verified APKs supplying the embedded catalog and local bundles.</summary>
+    public static void Extract(string apkPath, string directory, Config config, string? scriptsApk, string? sharedMaskApk, string[]? assetApks)
     {
         Require(scriptsApk != null || sharedMaskApk == null, "--shared-mask-apk requires --scripts-apk");
         directory = Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory));
         Require(Path.GetDirectoryName(directory) != null, "APK data output cannot be a filesystem root");
-        foreach (var source in new[] { apkPath, scriptsApk, sharedMaskApk })
+        var extra = (assetApks ?? []).Where(path => !string.IsNullOrWhiteSpace(path)).Select(Path.GetFullPath).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        Require(extra.Length == (assetApks ?? []).Length, "Duplicate or empty asset APK argument");
+        foreach (var source in new[] { apkPath, scriptsApk, sharedMaskApk }.Concat(extra))
         {
             if (source == null) continue;
             var relative = Path.GetRelativePath(directory, source);
@@ -92,10 +188,15 @@ public sealed class ApkData
         Directory.CreateDirectory(staging);
         try
         {
-            var apk = StageBundles(apkPath, staging, config, scriptsApk, sharedMaskApk);
-            var doc = ReadBundles(staging, config, apk);
-            foreach (var name in new[] { "monoscripts.bundle", "data.unity3d", "datapack.unity3d" })
-                File.Delete(Path.Combine(staging, name));
+            var apk = StageBundles(apkPath, staging, config, scriptsApk, sharedMaskApk, extra);
+            var candidates = new[] { apkPath, scriptsApk, sharedMaskApk }.Concat(extra).OfType<string>()
+                .Select(Path.GetFullPath).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+            var story = StageStoryInputs(staging, config, candidates);
+            var doc = ReadBundles(staging, config, apk, story);
+            foreach (var name in new[] { "monoscripts.bundle", "data.unity3d", "datapack.unity3d", "unity default resources" })
+                if (File.Exists(Path.Combine(staging, name))) File.Delete(Path.Combine(staging, name));
+            foreach (var name in new[] { "story-bundles", "story-work" })
+                if (Directory.Exists(Path.Combine(staging, name))) Directory.Delete(Path.Combine(staging, name), true);
             File.WriteAllBytes(Path.Combine(staging, Manifest), PyJson.Minified(doc));
             if (Directory.Exists(directory)) Directory.Delete(directory, true);
             Directory.Move(staging, directory);
@@ -107,7 +208,7 @@ public sealed class ApkData
     }
 
     // Hash the same open file used to read each entry. Never search other APKs if an assigned source is incomplete.
-    static PyObject StageBundles(string apkPath, string staging, Config config, string? scriptsApk, string? sharedMaskApk)
+    static PyObject StageBundles(string apkPath, string staging, Config config, string? scriptsApk, string? sharedMaskApk, string[] assetApks)
     {
         (string Sha256, long Bytes) ReadApk(string path, bool scripts, bool boot)
         {
@@ -135,10 +236,227 @@ public sealed class ApkData
             apk["scriptsSha256"] = ReadApk(scriptsApk, scripts: true, boot: false).Sha256;
             apk["bootSha256"] = sharedMaskApk == null ? original.Sha256 : ReadApk(sharedMaskApk, scripts: false, boot: true).Sha256;
         }
+        if (assetApks.Length > 0)
+            apk["assetsSha256"] = assetApks.Select(FileSha256).Select(digest => (object?)digest).ToList();
         return apk;
     }
 
-    static PyObject ReadBundles(string staging, Config config, PyObject apk)
+    sealed record StoryLocation(Location Location, string Path);
+    sealed record StoryInputs(Catalog Catalog, string[] Keys, Dictionary<uint, StoryLocation> Locations, string? DefaultResourcesPath);
+
+    static StoryInputs? StageStoryInputs(string staging, Config config, string[] candidateApks)
+    {
+        var zips = new List<(string Path, FileStream Stream, ZipArchive Zip)>();
+        try
+        {
+            foreach (var path in candidateApks)
+            {
+                var stream = File.OpenRead(path);
+                try { zips.Add((path, stream, new ZipArchive(stream, ZipArchiveMode.Read))); }
+                catch { stream.Dispose(); throw; }
+            }
+            var catalogs = new List<(string Apk, byte[] Bytes)>();
+            foreach (var (path, _, zip) in zips)
+                foreach (var name in new[] { "assets/aa/catalog.bin", "assets/aa/Android/catalog.bin" })
+                {
+                    if (zip.GetEntry(name) is not { } entry) continue;
+                    var limit = Math.Min(config.InputBytes, 32L << 20);
+                    Require(entry.Length is > 0 && entry.Length <= limit, $"{name}: size budget");
+                    using var stream = entry.Open();
+                    catalogs.Add((path, BinaryTools.ReadLimited(stream, limit)));
+                }
+            if (catalogs.Count == 0) return null;
+            var catalogBytes = catalogs[0].Bytes;
+            Require(catalogs.All(item => item.Bytes.AsSpan().SequenceEqual(catalogBytes)), "Conflicting embedded Addressables catalogs");
+            var catalog = Catalog.Parse(catalogBytes);
+            var keys = new SortedSet<string>(StringComparer.Ordinal)
+            {
+                "EmbCommon/Prefab/CameraManager", "EmbCommon/Prefab/UIManager", "EmbScene/Adv",
+                "EmbCommon/Adv/Prefab/AdvCharacterField", "EmbCommon/Adv/Prefab/AdvBackgroundField",
+                "EmbCommon/Adv/Prefab/AdvGlobalVolume", "EmbCommon/Adv/Settings/AdvPlayerSettings",
+                "EmbCommon/Adv/Settings/AdvMasterIdSettings", "EmbUI/Prefab/UIAdvWidget",
+                "EmbUI/Prefab/UIAdvChatWidget", "EmbUI/Prefab/Parts/Adv/Talk/UIDefaultTalkWindow",
+            };
+            foreach (var key in catalog.Keys.Keys.Where(key => key.StartsWith("EmbUI/Prefab/Parts/Adv/Talk/", StringComparison.Ordinal)))
+                keys.Add(key);
+            var staged = new Dictionary<string, string>(StringComparer.Ordinal);
+            var locations = new Dictionary<uint, StoryLocation>();
+            var counter = 0;
+            string StageEntry(string entryPath, string name, Location location)
+            {
+                if (staged.TryGetValue(entryPath, out var known)) return known;
+                var copies = new List<byte[]>();
+                foreach (var (_, _, zip) in zips)
+                {
+                    if (zip.GetEntry(entryPath) is not { } entry) continue;
+                    Require(entry.Length > 0 && entry.Length <= 32L << 20 && entry.Length <= config.InputBytes, $"{entryPath}: size budget");
+                    using var stream = entry.Open();
+                    var bytes = BinaryTools.ReadLimited(stream, config.InputBytes);
+                    Require(bytes.LongLength == entry.Length, $"{entryPath}: truncated entry");
+                    copies.Add(bytes);
+                }
+                Require(copies.Count > 0, $"Embedded catalog bundle is missing: {entryPath}");
+                var data = copies[0];
+                for (var i = 1; i < copies.Count; i++)
+                    Require(data.AsSpan().SequenceEqual(copies[i]), $"Ambiguous embedded catalog bundle: {entryPath}");
+                var encrypted = location.Provider == Catalog.Crypt && !Crypto.Builtin(name) &&
+                    !data.AsSpan().StartsWith("UnityFS\0"u8);
+                if (encrypted) Crypto.Decrypt(data, name, 0);
+                var target = Path.Combine(staging, "story-bundles", $"bundle-{counter++:D4}.bundle");
+                Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                File.WriteAllBytes(target, data);
+                staged.Add(entryPath, target);
+                return target;
+            }
+            foreach (var key in keys)
+            {
+                if (!catalog.Keys.ContainsKey(key)) continue;
+                foreach (var location in catalog.Closure(key))
+                {
+                    if (locations.ContainsKey(location.Id)) continue;
+                    Require(Catalog.IsAddressablesRuntime(location.Internal), $"Unsupported embedded story runtime location for {key}");
+                    var relative = location.Internal[Catalog.AddressablesRuntimePath.Length..].TrimStart('/');
+                    Require(relative.EndsWith(".bundle", StringComparison.Ordinal) && IsSafeStoryRuntimePath(relative),
+                        $"Unsafe embedded story runtime bundle path for {key}");
+                    var name = relative[(relative.LastIndexOf('/') + 1)..];
+                    if (name == "shared_monoscripts.bundle") continue;
+                    var path = StageEntry("assets/aa/" + relative, name, location);
+                    locations.Add(location.Id, new StoryLocation(location, path));
+                }
+            }
+            string? defaultResources = null;
+            foreach (var (_, _, zip) in zips)
+            {
+                if (zip.GetEntry("assets/bin/Data/Resources/unity default resources") is not { } entry) continue;
+                Require(entry.Length > 0 && entry.Length <= config.InputBytes, "unity default resources: size budget");
+                using var stream = entry.Open();
+                var bytes = BinaryTools.ReadLimited(stream, config.InputBytes);
+                Require(bytes.LongLength == entry.Length, "unity default resources: truncated entry");
+                defaultResources = Path.Combine(staging, "unity default resources");
+                File.WriteAllBytes(defaultResources, bytes);
+                break;
+            }
+            return new StoryInputs(catalog, [.. keys], locations, defaultResources);
+        }
+        finally
+        {
+            foreach (var (_, stream, zip) in zips)
+            {
+                zip.Dispose();
+                stream.Dispose();
+            }
+        }
+    }
+
+    static PyObject? ExtractStoryRuntime(string staging, Config config, StoryInputs? inputs, ApkData apk)
+    {
+        if (inputs == null) return null;
+        var entries = new PyObject();
+        var stored = new Dictionary<string, (long Bytes, string Sha256, string MediaType)>(StringComparer.Ordinal);
+        var workRoot = Path.Combine(staging, "story-work");
+        var runtimeRoot = Path.Combine(staging, "story-runtime");
+        var rawFiles = inputs.DefaultResourcesPath == null
+            ? null
+            : new List<(string, string)> { ("unity default resources", inputs.DefaultResourcesPath) };
+        void Store(string relativePath, byte[] data, string sha256, string mediaType)
+        {
+            Require(IsSafeStoryRuntimePath(relativePath) && relativePath.StartsWith("story-runtime/", StringComparison.Ordinal),
+                $"Unsafe story runtime artifact path {relativePath}");
+            if (stored.TryGetValue(relativePath, out var known))
+            {
+                Require(known.Bytes == data.LongLength && known.Sha256 == sha256 && known.MediaType == mediaType,
+                    $"Story runtime artifact collision {relativePath}");
+                return;
+            }
+            var target = Path.Combine(staging, relativePath.Replace('/', Path.DirectorySeparatorChar));
+            Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+            File.WriteAllBytes(target, data);
+            stored.Add(relativePath, (data.LongLength, sha256, mediaType));
+        }
+        foreach (var key in inputs.Keys)
+        {
+            Artifact[] artifacts;
+            string output;
+            var keyHash = Convert.ToHexStringLower(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(key)));
+            if (inputs.Catalog.Keys.ContainsKey(key))
+            {
+                var workerInputs = new List<WorkerInput>();
+                foreach (var location in inputs.Catalog.Closure(key))
+                    if (inputs.Locations.TryGetValue(location.Id, out var staged))
+                        workerInputs.Add(new(staged.Location, staged.Path));
+                Require(workerInputs.Count > 0, $"No embedded bundles for story runtime key {key}");
+                output = Path.Combine(workRoot, keyHash);
+                var job = new WorkerJob(config, inputs.Catalog.Target(key), [.. workerInputs], output);
+                artifacts = AdvScene.Export(job, job.Target.Internal, apk, null, rawFiles, true);
+            }
+            else if (key is "EmbCommon/Prefab/CameraManager" or "EmbCommon/Prefab/UIManager")
+            {
+                var bootInputs = new List<WorkerInput>();
+                var dataPath = Path.Combine(staging, "data.unity3d");
+                if (File.Exists(dataPath))
+                    bootInputs.Add(new(new Location(1, "data.unity3d", "data.unity3d", Catalog.Plain,
+                        "UnityEngine.ResourceManagement.ResourceProviders.IAssetBundleResource", [], null), dataPath));
+                var packPath = Path.Combine(staging, "datapack.unity3d");
+                if (File.Exists(packPath))
+                    bootInputs.Add(new(new Location(2, "datapack.unity3d", "datapack.unity3d", Catalog.Plain,
+                        "UnityEngine.ResourceManagement.ResourceProviders.IAssetBundleResource", [], null), packPath));
+                Require(bootInputs.Count > 0, "Boot APK data is missing");
+                output = Path.Combine(workRoot, keyHash);
+                var job = new WorkerJob(config, new Location(0, key, key, Catalog.Plain, "UnityEngine.GameObject", [], null), [.. bootInputs], output);
+                try { artifacts = AdvScene.Export(job, key, apk, key[(key.LastIndexOf('/') + 1)..], rawFiles, true); }
+                catch (InvalidDataException error) when (error.Message.StartsWith("Boot GameObject ", StringComparison.Ordinal)) { continue; }
+            }
+            else continue;
+            var rows = new List<object?>();
+            var logical = new HashSet<string>(StringComparer.Ordinal);
+            string? documentPath = null;
+            foreach (var artifact in artifacts.OrderBy(item => item.Name, StringComparer.Ordinal))
+            {
+                Require(AdvScene.RequireSafeRelativePath(artifact.Name) == artifact.Name,
+                    $"Unsafe story runtime artifact {key}/{artifact.Name}");
+                Require(IsStoryRuntimeArtifactName(artifact.Name, out var documentName, out var expectedMedia) &&
+                    artifact.MediaType == expectedMedia && artifact.Bytes > 0,
+                    $"Invalid story runtime artifact {key}/{artifact.Name}");
+                var path = Path.GetFullPath(Path.Combine(output, artifact.Name.Replace('/', Path.DirectorySeparatorChar)));
+                Require(path.StartsWith(Path.GetFullPath(output) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) && File.Exists(path),
+                    $"Missing story runtime artifact {key}/{artifact.Name}");
+                var bytes = File.ReadAllBytes(path);
+                var sha256 = Convert.ToHexStringLower(SHA256.HashData(bytes));
+                Require(logical.Add(artifact.Name) && bytes.LongLength == artifact.Bytes && sha256 == artifact.Sha256,
+                    $"Story runtime artifact digest mismatch {key}/{artifact.Name}");
+                if (artifact.Name.StartsWith("assets/", StringComparison.Ordinal))
+                    Require(artifact.Name == $"assets/{sha256}.png" && bytes.AsSpan().StartsWith(new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 }),
+                        $"Story runtime PNG digest or header mismatch {key}/{artifact.Name}");
+                var relative = documentName != null
+                    ? $"story-runtime/entries/{keyHash}.json"
+                    : artifact.Name.StartsWith("assets/", StringComparison.Ordinal)
+                        ? "story-runtime/" + artifact.Name
+                        : $"story-runtime/shaders/{sha256}{(artifact.Name.EndsWith(".json", StringComparison.Ordinal) ? ".json" : ".glsl")}";
+                if (documentName != null)
+                {
+                    Require(documentPath == null, $"Story runtime entry {key} has multiple documents");
+                    documentPath = relative;
+                }
+                Store(relative, bytes, sha256, expectedMedia);
+                rows.Add(new PyObject
+                {
+                    ["name"] = artifact.Name,
+                    ["path"] = relative,
+                    ["mediaType"] = expectedMedia,
+                    ["bytes"] = bytes.LongLength,
+                    ["sha256"] = sha256,
+                });
+            }
+            Require(documentPath != null && rows.Count > 0, $"Story runtime entry {key} has no document");
+            Require(!entries.ContainsKey(key), $"Duplicate story runtime entry {key}");
+            entries[key] = new PyObject { ["document"] = documentPath, ["artifacts"] = rows };
+        }
+        if (entries.Count == 0) return null;
+        Require(Directory.Exists(runtimeRoot), "Story runtime output is missing");
+        return new PyObject { ["entries"] = entries };
+    }
+
+    static PyObject ReadBundles(string staging, Config config, PyObject apk, StoryInputs? story)
     {
         // A malformed bundle may throw before AssetsManager tracks it. Own both streams for failure cleanup too.
         using var scriptInput = File.OpenRead(Path.Combine(staging, "monoscripts.bundle"));
@@ -274,6 +592,24 @@ public sealed class ApkData
                     else shaders.Add(dump.Name, dump);
                 }
             }
+            var scriptTable = new Dictionary<long, (string Assembly, string Namespace, string Class)>();
+            foreach (var row in classes)
+            {
+                var r = UnityTree.List(row);
+                scriptTable[UnityTree.Long(r[0])] = (UnityTree.Str(r[1]), UnityTree.Str(r[2]), UnityTree.Str(r[3]));
+            }
+            var partial = new ApkData
+            {
+                Sha256 = UnityTree.Str(apk["sha256"]),
+                UnityVersion = unity ?? "",
+                ScriptFile = scriptFile!,
+                Scripts = scriptTable,
+                Resources = resources,
+                RuntimeSettings = runtimeSettings,
+                Shaders = shaders,
+                StoryRuntime = new(StringComparer.Ordinal),
+            };
+            var storyRuntime = ExtractStoryRuntime(staging, config, story, partial);
             // the shader files and apk.json
             var records = new List<object?>();
             foreach (var dump in shaders.Values.OrderBy(d => d.Name, StringComparer.Ordinal))
@@ -288,7 +624,7 @@ public sealed class ApkData
                 records.Add(new PyObject { ["name"] = dump.Name, ["source"] = dump.Source, ["parsed"] = dump.ParsedFile, ["variants"] = dump.Variants.Select(v => (object?)v.Record()).ToList() });
             }
             apk["unityVersion"] = unity;
-            return new PyObject
+            var document = new PyObject
             {
                 ["format"] = (long)Format,
                 ["apk"] = apk,
@@ -297,6 +633,8 @@ public sealed class ApkData
                 ["runtimeSettings"] = runtimeSettings,
                 ["shaders"] = records,
             };
+            if (storyRuntime != null) document["storyRuntime"] = storyRuntime;
+            return document;
         }
         finally { manager.UnloadAll(true); }
     }

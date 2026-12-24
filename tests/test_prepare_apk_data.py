@@ -194,5 +194,60 @@ class PrepareApkDataTests(unittest.TestCase):
             self.assertFalse((cache / "downloads").exists())
 
 
+    def test_prepare_passes_verified_asset_split_and_rejects_raw_bundle_output(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            assembly = root / "MoenotesAssets.dll"
+            assembly.write_bytes(b"assembly")
+            cache = root / "cache"
+            output = root / "player-site" / "apk-data"
+            calls = []
+
+            def run(command, **kwargs):
+                calls.append(command)
+                if command[0] == "playfetch":
+                    downloads = Path(command[command.index("-out-root") + 1])
+                    base, manifest = self.fixture(downloads)
+                    split = self.write_apk(base.parent, "split_assets.apk", [
+                        ("assets/aa/catalog.bin", b"catalog"),
+                        ("assets/aa/Android/local.bundle", b"bundle")])
+                    sha = digest(split.read_bytes())
+                    manifest["files"].append(dict(role="split", name=split.name, size=split.stat().st_size,
+                                                  play_sha256=sha, local=dict(sha256=sha), verified=True))
+                    (base.parent / "manifest.json").write_text(json.dumps(manifest))
+                    return None
+                base, target = Path(command[3]), Path(command[4])
+                assets = [Path(command[i + 1]) for i, value in enumerate(command) if value == "--asset-apk"]
+                self.assertEqual(len(assets), 1)
+                self.assertEqual(assets[0].name, "split_assets.apk")
+                target.mkdir(parents=True)
+                (target / "apk.json").write_text(json.dumps(dict(
+                    format=1,
+                    apk=dict(sha256=digest(base.read_bytes()), bytes=base.stat().st_size,
+                             assetsSha256=[digest(assets[0].read_bytes())], unityVersion="6000.3"),
+                    scripts=dict(file="shared.assets", classes=[[1, "A", "N", "C"]]),
+                    resources={}, shaders=[])))
+                if output != target:
+                    (target / "leak.bundle").write_bytes(b"raw")
+                return None
+
+            flattened = dict(version="2", default="ci", accounts="[object Object]",
+                             accounts_0_name="ci", accounts_0_email="ci@example.invalid",
+                             accounts_0_aas_token="test-only", accounts_0_added_at="2026-12-16T00:00:00Z")
+            with patch.dict(os.environ, flattened, clear=True):
+                with patch("deploy.prepare_apk_data.subprocess.run", side_effect=run):
+                    provenance = prepare("playfetch", "com.bilibili.sirius", "ja_JP", assembly, output, cache)
+            self.assertEqual(len(provenance["assetsSha256"]), 1)
+            source = json.loads((output / "source.json").read_bytes())
+            self.assertEqual(source["assetsSha256"], provenance["assetsSha256"])
+
+            bad_output = root / "player-site" / "apk-data-bad"
+            with patch.dict(os.environ, flattened, clear=True):
+                with patch("deploy.prepare_apk_data.subprocess.run", side_effect=run):
+                    with self.assertRaisesRegex(ApkDataError, "Raw APK or bundle"):
+                        prepare("playfetch", "com.bilibili.sirius", "ja_JP", assembly, bad_output, cache)
+            self.assertFalse(bad_output.exists())
+
+
 if __name__ == "__main__":
     unittest.main()

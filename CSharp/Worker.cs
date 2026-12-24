@@ -99,22 +99,38 @@ public static class Worker
     /// The serialized files of the job's bundles (sizes, expansion budget and catalog CRC checked; compressed bundles
     /// unpacked next to the job output), all of one Unity version.
     /// </summary>
-    internal static List<AssetsFileInstance> LoadBundles(AssetsManager manager, WorkerJob job)
+    internal static List<AssetsFileInstance> LoadBundles(AssetsManager manager, WorkerJob job, bool inMemory = false)
     {
         var files = new List<AssetsFileInstance>(); long expanded = 0;
+        BundleFileInstance Load(string path)
+        {
+            if (!inMemory) return manager.LoadBundleFile(path, false);
+            return manager.LoadBundleFile(new MemoryStream(File.ReadAllBytes(path)), Path.GetFileName(path), false);
+        }
         foreach (var input in job.Inputs.OrderBy(i => i.Location.Id))
         {
             Require(input.Location.Provider != Catalog.Cri, "Mixed providers");
-            var bundle = manager.LoadBundleFile(input.Path, false);
+            var bundle = Load(input.Path);
             var info = bundle.file;
             Require(info.Header.Signature == "UnityFS" && info.Header.FileStreamHeader.TotalFileSize == new FileInfo(input.Path).Length, "UnityFS size mismatch");
             var size = info.BlockAndDirInfo.BlockInfos.Sum(b => (long)b.DecompressedSize);
             expanded += size; Require(expanded <= job.Config.ExpandedBytes && info.BlockAndDirInfo.DirectoryInfos.Count <= 10000, "Bundle expansion budget");
             if (info.DataIsCompressed)
             {
-                var unpacked = Path.Combine(Path.GetDirectoryName(job.Output)!, $"unpacked-{input.Location.Id}.bundle");
-                using (var writer = new AssetsFileWriter(File.Create(unpacked))) info.Unpack(writer);
-                manager.UnloadBundleFile(bundle); bundle = manager.LoadBundleFile(unpacked, false); info = bundle.file;
+                if (inMemory)
+                {
+                    using var unpackedStream = new MemoryStream();
+                    using (var writer = new AssetsFileWriter(unpackedStream)) info.Unpack(writer);
+                    manager.UnloadBundleFile(bundle);
+                    bundle = manager.LoadBundleFile(new MemoryStream(unpackedStream.ToArray()), Path.GetFileName(input.Path), false);
+                    info = bundle.file;
+                }
+                else
+                {
+                    var unpacked = Path.Combine(Path.GetDirectoryName(job.Output)!, $"unpacked-{input.Location.Id}.bundle");
+                    using (var writer = new AssetsFileWriter(File.Create(unpacked))) info.Unpack(writer);
+                    manager.UnloadBundleFile(bundle); bundle = manager.LoadBundleFile(unpacked, false); info = bundle.file;
+                }
             }
             var reader = info.DataReader; reader.Position = 0; var buffer = new byte[65536]; long remaining = size; uint crc = 0xffffffff;
             while (remaining > 0)

@@ -69,7 +69,11 @@ public static class AdvScene
     /// Exports the unique container entry of the expected type, by explicit id or job.Target.Internal.
     /// References are restricted to job.Inputs and the pinned APK MonoScript table.
     /// </summary>
-    public static Artifact[] Export(WorkerJob job, string? containerGameObjectInternalId = null)
+    public static Artifact[] Export(WorkerJob job, string? containerGameObjectInternalId = null) =>
+        Export(job, containerGameObjectInternalId, null, null);
+
+    internal static Artifact[] Export(WorkerJob job, string? containerGameObjectInternalId, ApkData? apkData, string? bootObjectName = null,
+        IReadOnlyList<(string Name, string Path)>? rawFiles = null, bool inMemory = false)
     {
         ArgumentNullException.ThrowIfNull(job);
         job.Config.Validate();
@@ -82,17 +86,30 @@ public static class AdvScene
         var manager = Worker.Manager(job.Config);
         try
         {
-            var files = Worker.LoadBundles(manager, job);
+            var files = Worker.LoadBundles(manager, job, inMemory);
+            if (rawFiles != null)
+            {
+                foreach (var (name, path) in rawFiles)
+                {
+                    Require(!string.IsNullOrWhiteSpace(name) && !name.Any(char.IsControl) && File.Exists(path),
+                        $"Missing raw serialized-file input {name}");
+                    Require(files.All(file => !StringComparer.Ordinal.Equals(file.name, name)),
+                        $"Ambiguous raw serialized-file name {name}");
+                    files.Add(manager.LoadAssetsFile(new MemoryStream(File.ReadAllBytes(path)), name, false));
+                }
+            }
             Require(files.Count is > 0 and <= 10000, "ADV scene serialized-file budget");
             Require(files.Select(file => file.name).Distinct(StringComparer.Ordinal).Count() == files.Count,
                 "Ambiguous Unity serialized-file names in bundle closure");
-            var resolver = new Exporter(manager, files, job, internalId);
+            var resolver = new Exporter(manager, files, job, internalId,
+                apkData ?? (job.ApkData is null ? null : ApkData.Load(job.ApkData)), bootObjectName);
             return resolver.Run();
         }
         finally { manager.UnloadAll(true); }
     }
 
-    sealed class Exporter(AssetsManager manager, List<AssetsFileInstance> files, WorkerJob job, string internalId)
+    sealed class Exporter(AssetsManager manager, List<AssetsFileInstance> files, WorkerJob job, string internalId,
+        ApkData? apk, string? bootObjectName)
     {
         readonly Dictionary<ObjectKey, AssetTypeValueField> fields = [];
         readonly Dictionary<ObjectKey, PyObject> trees = [];
@@ -106,21 +123,23 @@ public static class AdvScene
         readonly Dictionary<ObjectKey, string> gameObjectPaths = [];
         readonly HashSet<string> nodePaths = new(StringComparer.Ordinal);
         readonly Budget budget = new(job.Config.OutputBytes);
-        readonly ApkData? apk = job.ApkData is null ? null : ApkData.Load(job.ApkData);
         readonly Dictionary<ObjectKey, ScriptInfo> scripts = [];
         readonly Dictionary<ObjectKey, string> componentPaths = [];
 
         public Artifact[] Run()
         {
-            var root = FindContainer(internalId);
-            var prefab = root.TypeId == (int)AssetClassID.GameObject;
+            var rootSet = FindRoots(internalId, bootObjectName);
+            var root = rootSet.Roots[0];
+            var prefab = rootSet.Roots.All(item => item.TypeId == (int)AssetClassID.GameObject);
+            Require(prefab || rootSet.Roots.Count == 1, "ADV scene container has multiple non-GameObject roots");
             PyObject document;
             if (prefab)
             {
-                var tree = BuildHierarchy(root);
                 var nodes = new List<object?>();
-                Flatten(tree, nodes);
+                foreach (var tree in rootSet.Roots.Select(item => BuildHierarchy(item)).OrderBy(item => item.Path, StringComparer.Ordinal))
+                    Flatten(tree, nodes);
                 document = new PyObject { ["key"] = job.Target.Key, ["nodes"] = nodes, ["canvas"] = null };
+                if (rootSet.Scene) document["scene"] = true;
             }
             else document = root.TypeId == (int)AssetClassID.Sprite ? Sprite(root) : Scriptable(root);
             if (shaderDumps.Count > 0)
@@ -134,9 +153,86 @@ public static class AdvScene
                 foreach (var (path, file) in shaderOutput.Files)
                     Put(path, file.Bytes, file.MediaType, job.Target.Key, null);
             }
+            else if (rootSet.Scene)
+            {
+                // Story scenes without shader references still expose the real scene shader index the runtime merges.
+                var shaderOutput = BuildShaderOutput([]);
+                document["shaders"] = new PyObject { ["index"] = "shaders/shaders.json", ["names"] = new List<object?>() };
+                foreach (var (path, file) in shaderOutput.Files)
+                    Put(path, file.Bytes, file.MediaType, job.Target.Key, null);
+            }
             var json = PyJson.Minified(Normalize(document, _ => throw new InvalidDataException("Unexpected ADV PPtr"), 0, typedTreeBudget));
             Put(prefab ? "prefab.json" : "asset.json", json, "application/json", job.Target.Key, null);
             return artifacts.Values.OrderBy(file => file.Name, StringComparer.Ordinal).ToArray();
+        }
+
+        sealed record RootSet(List<AssetRef> Roots, bool Scene);
+
+        RootSet FindRoots(string id, string? bootName)
+        {
+            if (bootName != null)
+            {
+                var matches = new List<AssetRef>();
+                foreach (var file in files)
+                    matches.AddRange(RootGameObjects(file).Where(go => StringComparer.Ordinal.Equals(ReadName(go), bootName)));
+                Require(matches.Count == 1, $"Boot GameObject {bootName}: {matches.Count} matches");
+                return new([matches[0]], false);
+            }
+            var scene = id.EndsWith(".unity", StringComparison.OrdinalIgnoreCase);
+            if (scene)
+            {
+                var sceneFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var file in files)
+                {
+                    foreach (var info in file.file.GetAssetsOfType(AssetClassID.AssetBundle))
+                    {
+                        manager.LoadClassDatabaseFromPackage(file.file.Metadata.UnityVersion);
+                        var bundleField = manager.GetBaseField(file, info);
+                        var hashes = bundleField["m_SceneHashes"];
+                        if (hashes.IsDummy) continue;
+                        var entries = hashes["Array"];
+                        if (entries.IsDummy) continue;
+                        foreach (var entry in entries.Children)
+                        {
+                            var path = entry["first"].AsString;
+                            var cab = entry["second"].AsString;
+                            if (StringComparer.OrdinalIgnoreCase.Equals(path, id) && !string.IsNullOrWhiteSpace(cab))
+                                sceneFiles.Add(cab);
+                        }
+                    }
+                }
+                Require(sceneFiles.Count > 0, $"{id}: scene AssetBundle has no matching m_SceneHashes");
+                var roots = new List<AssetRef>();
+                foreach (var file in files)
+                {
+                    if (!sceneFiles.Any(cab => file.name.StartsWith(cab, StringComparison.OrdinalIgnoreCase))) continue;
+                    roots.AddRange(RootGameObjects(file));
+                }
+                Require(roots.Count > 0, $"{id}: no scene roots");
+                return new(roots, true);
+            }
+            return new([FindContainer(id)], false);
+        }
+
+        List<AssetRef> RootGameObjects(AssetsFileInstance file)
+        {
+            var output = new List<AssetRef>();
+            foreach (var classId in new[] { AssetClassID.Transform, AssetClassID.RectTransform })
+            {
+                foreach (var info in file.file.GetAssetsOfType(classId))
+                {
+                    var transform = Object(file, info);
+                    var tree = Tree(transform);
+                    var father = tree.Get("m_Father") as PyObject;
+                    if (father == null || !UnityTree.IsPPtr(father) || UnityTree.Long(father["m_PathID"]) != 0) continue;
+                    var goPointer = tree.Get("m_GameObject") as PyObject
+                        ?? throw new InvalidDataException($"{file.name}:{info.PathId}: root Transform has no GameObject");
+                    var go = Resolve(file, goPointer);
+                    Require(go?.TypeId == (int)AssetClassID.GameObject, $"{file.name}:{info.PathId}: root Transform has no GameObject");
+                    output.Add(go!);
+                }
+            }
+            return output;
         }
 
         AssetRef FindContainer(string id)
@@ -192,7 +288,7 @@ public static class AdvScene
             RequireSafeNodeName(name);
             var path = parentPath is null ? name : $"{parentPath}/{name}";
             RequireSafeRelativePath(path);
-            Require(nodePaths.Add(path), $"Ambiguous ADV scene node path {path}");
+            nodePaths.Add(path);
             gameObjectPaths.Add(key, path);
 
             var componentsField = goField["m_Component"]["Array"];
@@ -653,8 +749,133 @@ public static class AdvScene
         PyObject Tree(AssetRef asset)
         {
             if (trees.TryGetValue(asset.Key, out var tree)) return tree;
-            return trees[asset.Key] = UnityTree.Obj(UnityTree.Read(Field(asset)));
+            tree = UnityTree.Obj(UnityTree.Read(Field(asset)));
+            if (asset.TypeId == (int)AssetClassID.MonoBehaviour) AugmentStrippedMonoBehaviour(asset, tree);
+            return trees[asset.Key] = tree;
         }
+
+        // Boot-data serialized files strip script TypeTrees. These few engine/game classes are read from their fixed
+        // serialized payload so the real boot CameraManager/UIManager prefabs can be exported without game typetrees.
+        void AugmentStrippedMonoBehaviour(AssetRef asset, PyObject tree)
+        {
+            var script = MonoBehaviourScript(asset);
+            var fullName = script.FullName;
+            if (fullName == "UnityEngine.Rendering.Universal.UniversalAdditionalCameraData" && !tree.ContainsKey("m_RendererIndex"))
+            {
+                var bytes = RawPayload(asset);
+                var big = asset.File.file.Header.Endianness;
+                var offset = CustomPayloadOffset(bytes, big);
+                int Int() { Require(offset + 4 <= bytes.Length, "Truncated UniversalAdditionalCameraData"); var v = ReadInt32(bytes, offset, big); offset += 4; return v; }
+                double Single() { Require(offset + 4 <= bytes.Length, "Truncated UniversalAdditionalCameraData"); var v = ReadSingle(bytes, offset, big); offset += 4; return v; }
+                bool Bool() { Require(offset + 4 <= bytes.Length, "Truncated UniversalAdditionalCameraData"); var v = bytes[offset] != 0; offset += 4; return v; }
+                PyObject Ptr() { Require(offset + 12 <= bytes.Length, "Truncated UniversalAdditionalCameraData"); var fid = ReadInt32(bytes, offset, big); var pid = ReadInt64(bytes, offset + 4, big); offset += 12; return PtrValue(fid, pid); }
+                PyObject Vector4() => new() { ["x"] = Single(), ["y"] = Single(), ["z"] = Single(), ["w"] = Single() };
+                tree["m_RenderShadows"] = Bool();
+                tree["m_RequiresDepthTextureOption"] = (long)Int();
+                tree["m_RequiresOpaqueTextureOption"] = (long)Int();
+                tree["m_CameraType"] = (long)Int();
+                var cameraCount = Int();
+                Require(cameraCount is >= 0 and <= 1000, "Invalid UniversalAdditionalCameraData camera stack");
+                tree["m_Cameras"] = Enumerable.Range(0, cameraCount).Select(_ => (object?)Ptr()).ToList();
+                tree["m_RendererIndex"] = (long)Int();
+                tree["m_VolumeLayerMask"] = new PyObject { ["m_Bits"] = (long)(uint)Int() };
+                tree["m_VolumeTrigger"] = Ptr();
+                tree["m_VolumeFrameworkUpdateModeOption"] = (long)Int();
+                tree["m_RenderPostProcessing"] = Bool();
+                tree["m_Antialiasing"] = (long)Int();
+                tree["m_AntialiasingQuality"] = (long)Int();
+                tree["m_StopNaN"] = Bool();
+                tree["m_Dithering"] = Bool();
+                tree["m_ClearDepth"] = Bool();
+                tree["m_AllowXRRendering"] = Bool();
+                tree["m_AllowHDROutput"] = Bool();
+                tree["m_UseScreenCoordOverride"] = Bool();
+                tree["m_ScreenSizeOverride"] = Vector4();
+                tree["m_ScreenCoordScaleBias"] = Vector4();
+                tree["m_RequiresDepthTexture"] = Bool();
+                tree["m_RequiresColorTexture"] = Bool();
+                tree["m_TaaSettings"] = new PyObject
+                {
+                    ["m_Quality"] = (long)Int(),
+                    ["m_FrameInfluence"] = Single(),
+                    ["m_JitterScale"] = Single(),
+                    ["m_MipBias"] = Single(),
+                    ["m_VarianceClampScale"] = Single(),
+                    ["m_ContrastAdaptiveSharpening"] = Single(),
+                };
+                tree["m_Version"] = (long)Int();
+                Require(offset == bytes.Length, "UniversalAdditionalCameraData payload size mismatch");
+                return;
+            }
+            if (fullName is "Fwk.Cam.CameraManager" or "Fwk.UI.UIManager")
+            {
+                var marker = fullName == "Fwk.Cam.CameraManager" ? "_mainCamera" : "_cameraController";
+                if (tree.ContainsKey(marker)) return;
+                var bytes = RawPayload(asset);
+                var big = asset.File.file.Header.Endianness;
+                var offset = CustomPayloadOffset(bytes, big);
+                Require(offset + 4 <= bytes.Length, $"{fullName}: truncated singleton header");
+                tree["_dontDestroyOnload"] = bytes[offset] != 0;
+                offset += 4;
+                var names = fullName == "Fwk.Cam.CameraManager"
+                    ? new[] { "_mainCamera", "_subCamera", "_mainCameraData", "_subCameraData" }
+                    : new[] { "_container", "_cameraController", "_inputController", "_uiSoundEffectCatalog" };
+                foreach (var name in names)
+                {
+                    Require(offset + 12 <= bytes.Length, $"{fullName}: truncated payload");
+                    tree[name] = PtrValue(ReadInt32(bytes, offset, big), ReadInt64(bytes, offset + 4, big));
+                    offset += 12;
+                }
+                Require(offset == bytes.Length, $"{fullName}: payload size mismatch");
+                return;
+            }
+            if (fullName == "Fwk.UI.UICameraController" && !tree.ContainsKey("_uiCamera"))
+            {
+                var bytes = RawPayload(asset);
+                var big = asset.File.file.Header.Endianness;
+                var offset = CustomPayloadOffset(bytes, big);
+                Require(bytes.Length - offset == 24, "UICameraController payload size mismatch");
+                tree["_uiCamera"] = PtrValue(ReadInt32(bytes, offset, big), ReadInt64(bytes, offset + 4, big));
+                tree["_uiCameraData"] = PtrValue(ReadInt32(bytes, offset + 12, big), ReadInt64(bytes, offset + 16, big));
+            }
+        }
+
+        static PyObject PtrValue(int fileId, long pathId) => new()
+        {
+            ["m_FileID"] = (long)fileId,
+            ["m_PathID"] = pathId,
+        };
+
+        byte[] RawPayload(AssetRef asset)
+        {
+            var reader = asset.File.file.Reader;
+            var start = asset.Info.GetAbsoluteByteOffset(asset.File.file);
+            var size = checked((int)asset.Info.ByteSize);
+            reader.Position = start;
+            var bytes = reader.ReadBytes(size);
+            Require(bytes.Length == size, $"Truncated MonoBehaviour {asset.File.name}:{asset.Info.PathId}");
+            return bytes;
+        }
+
+        static int CustomPayloadOffset(byte[] bytes, bool big)
+        {
+            Require(bytes.Length >= 32, "MonoBehaviour payload too small");
+            var nameLength = ReadInt32(bytes, 28, big);
+            Require(nameLength >= 0 && nameLength <= bytes.Length - 32, "Invalid MonoBehaviour name length");
+            return 32 + ((nameLength + 3) & ~3);
+        }
+
+        static int ReadInt32(byte[] bytes, int offset, bool big) => big
+            ? System.Buffers.Binary.BinaryPrimitives.ReadInt32BigEndian(bytes.AsSpan(offset, 4))
+            : System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(offset, 4));
+
+        static long ReadInt64(byte[] bytes, int offset, bool big) => big
+            ? System.Buffers.Binary.BinaryPrimitives.ReadInt64BigEndian(bytes.AsSpan(offset, 8))
+            : System.Buffers.Binary.BinaryPrimitives.ReadInt64LittleEndian(bytes.AsSpan(offset, 8));
+
+        static float ReadSingle(byte[] bytes, int offset, bool big) => big
+            ? System.Buffers.Binary.BinaryPrimitives.ReadSingleBigEndian(bytes.AsSpan(offset, 4))
+            : System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian(bytes.AsSpan(offset, 4));
 
         ScriptInfo? ApkScript(AssetsFileInstance relative, int fileId, long pathId)
         {
@@ -913,6 +1134,15 @@ public static class AdvScene
             var compact = new string(styleName.Where(char.IsLetterOrDigit).Select(char.ToLowerInvariant).ToArray());
             var weight = compact switch
             {
+                "r" or "rg" or "reg" => 400,
+                "b" or "bd" => 700,
+                "m" or "md" => 500,
+                "l" or "lt" => 300,
+                "h" or "hv" => 900,
+                "eb" => 800,
+                "sb" => 600,
+                "el" or "ul" => 200,
+                "t" or "th" => 100,
                 var value when value.Contains("ultrablack", StringComparison.Ordinal) || value.Contains("extrablack", StringComparison.Ordinal) ||
                     value.Contains("heavy", StringComparison.Ordinal) || value.Contains("black", StringComparison.Ordinal) => 900,
                 var value when value.Contains("ultrabold", StringComparison.Ordinal) || value.Contains("extrabold", StringComparison.Ordinal) => 800,

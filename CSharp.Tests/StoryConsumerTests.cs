@@ -100,11 +100,10 @@ public sealed partial class ProductionPlayerTests
             new Dictionary<string, PyObject>(), "shaders/shaders.json", ["fixture"]);
     }
 
-    static PyObject TestUi(string png, IReadOnlyDictionary<string, PyObject>? framePrefabs,
-        IReadOnlyDictionary<string, PyObject>? chatPrefabs)
+    static PyObject TestWidgetPrefab(string png)
     {
         const string front = "UIAdvWidget/FrontCanvas", box = "UIAdvWidget/AdvLetterBoxCanvas";
-        const string container = front + "/UISafeArea/UIContainer", talk = "UIDefaultTalkWindow", content = talk + "/TalkArea/Content";
+        const string container = front + "/UISafeArea/UIContainer";
         var sprite = SpriteReference();
         sprite["sprite"] = png;
         var texture = UnityTree.Obj(sprite["texture"]);
@@ -140,7 +139,7 @@ public sealed partial class ProductionPlayerTests
             ["m_ReferenceResolution"] = Point(1920, 1080),
             ["m_ReferencePixelsPerUnit"] = 100.0
         });
-        var widget = Prefab("widget", TestNode("UIAdvWidget"), TestNode(front, Canvas(1), scaler),
+        var widget = Prefab("EmbUI/Prefab/UIAdvWidget", TestNode("UIAdvWidget"), TestNode(front, Canvas(1), scaler),
             TestNode(front + "/RuleTransition", image, Component("MonoBehaviour", new PyObject { ["_material"] = material }, "UIAdvRuleTransitionView")),
             TestNode(front + "/LocationVIew"), TestNode(front + "/LocationVIew/LocationText", TestText("")),
             TestNode(front + "/UISafeArea"), TestNode(container), TestNode(container + "/TalkView"), TestNode(container + "/TitleView"),
@@ -150,15 +149,40 @@ public sealed partial class ProductionPlayerTests
         widget["widget"] = new PyObject { ["canvases"] = new List<object?> { new PyObject { ["path"] = front, ["sortingOrder"] = 1L } } };
         widget["videoAndStillCamera"] = new PyObject { ["path"] = "TestCamera" };
         widget["videoAndStillScreenImage"] = front + "/RuleTransition";
-        var window = Prefab(talk, TestNode(talk, Component("MonoBehaviour", new PyObject { ["_typingDelay"] = 0.05 }, "UIAdvTalkWindow")),
+        return widget;
+    }
+
+    static PyObject TestWindowPrefab()
+    {
+        const string talk = "UIDefaultTalkWindow", content = talk + "/TalkArea/Content";
+        return Prefab("EmbUI/Prefab/Parts/Adv/Talk/UIDefaultTalkWindow",
+            TestNode(talk, Component("MonoBehaviour", new PyObject { ["_typingDelay"] = 0.05 }, "UIAdvTalkWindow")),
             TestNode(talk + "/TalkBackground", Component("CanvasGroup", new PyObject { ["m_Enabled"] = true, ["m_Alpha"] = 1.0 })),
             TestNode(talk + "/TalkArea"), TestNode(content), TestNode(content + "/Speaker"), TestNode(content + "/Speaker/Back"),
             TestNode(content + "/Speaker/Back/SpeakerText", TestText("")), TestNode(content + "/TalkText", TestText("", "9")),
             TestNode(content + "/TalkNextIndicator"), TestNode(content + "/AutoIcon"), TestNode(content + "/FastIcon"));
+    }
+
+    static PyObject TestUi(string png, IReadOnlyDictionary<string, PyObject>? framePrefabs,
+        IReadOnlyDictionary<string, PyObject>? chatPrefabs)
+    {
+        var widget = TestWidgetPrefab(png);
+        var window = TestWindowPrefab();
         return StoryRuntime.BuildUi(widget, window, new Dictionary<string, PyObject>(),
             new PyObject { ["uiCamera"] = new PyObject { ["path"] = "Camera" } }, "shaders/shaders.json", [],
             new PyObject { ["defaultEaseType"] = 6L }, chatWidgetPrefab: chatPrefabs == null ? null : ChatWidget(),
             auxiliaryPrefabs: chatPrefabs, framePrefabs: framePrefabs);
+    }
+
+    static (string Name, string MediaType, byte[] Bytes)[] TestShaderArtifacts()
+    {
+        var shader = AdvScene.BuildShaderOutput([new ShaderDump.Dump("Text Shader", "synthetic", new PyObject
+        {
+            ["name"] = "Text Shader", ["subShaders"] = new List<object?> { new PyObject { ["passes"] = new List<object?>
+                { new PyObject { ["state"] = new PyObject() } } } }, ["properties"] = new List<object?>(),
+        }, [new("Text_Shader/gles3/test.glsl", 0, 0, "vertex", [],
+            "#ifdef VERTEX\n#version 300 es\nvoid main(){gl_Position=vec4(0.0);}\n#endif\n#ifdef FRAGMENT\n#version 300 es\nprecision mediump float;out vec4 c;void main(){c=vec4(1.0);}\n#endif\n"u8.ToArray())])]);
+        return [.. shader.Files.Select(pair => (pair.Key, pair.Value.MediaType, pair.Value.Bytes))];
     }
 
     static PlayerStoryRuntime RuntimeDocuments(AdvStory.Episode episode, IReadOnlyDictionary<string, PyObject>? frames = null,
@@ -168,13 +192,7 @@ public sealed partial class ProductionPlayerTests
         var path = $"assets/{Convert.ToHexStringLower(SHA256.HashData(png))}.png";
         var ui = TestUi(path, frames, chats);
         var scene = TestScene();
-        var shader = AdvScene.BuildShaderOutput([new ShaderDump.Dump("Text Shader", "synthetic", new PyObject
-        {
-            ["name"] = "Text Shader", ["subShaders"] = new List<object?> { new PyObject { ["passes"] = new List<object?>
-                { new PyObject { ["state"] = new PyObject() } } } }, ["properties"] = new List<object?>(),
-        }, [new("Text_Shader/gles3/test.glsl", 0, 0, "vertex", [],
-            "#ifdef VERTEX\n#version 300 es\nvoid main(){gl_Position=vec4(0.0);}\n#endif\n#ifdef FRAGMENT\n#version 300 es\nprecision mediump float;out vec4 c;void main(){c=vec4(1.0);}\n#endif\n"u8.ToArray())])]);
-        var artifacts = shader.Files.Select(pair => TestArtifact(pair.Key, pair.Value.Bytes, pair.Value.MediaType)).ToList();
+        var artifacts = TestShaderArtifacts().Select(item => TestArtifact(item.Name, item.Bytes, item.MediaType)).ToList();
         artifacts.Add(TestArtifact(path, png, "image/png"));
         var fonts = new Dictionary<string, PyObject>(StringComparer.Ordinal);
         var languages = new Dictionary<string, PyObject>(StringComparer.Ordinal);

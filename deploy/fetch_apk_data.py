@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import sys
 import tarfile
@@ -21,6 +22,10 @@ BUNDLE_NAME = "apk-data-bundle.tar.gz"
 MANIFEST_NAME = "apk-data-manifest.json"
 MAX_MANIFEST_BYTES = 1 << 20
 MAX_BUNDLE_BYTES = 256 << 20
+MAX_FILES = 100000
+MAX_EXTRACTED_BYTES = 1 << 30
+FORBIDDEN_SUFFIXES = (".apk", ".apks", ".xapk", ".bundle", ".unity3d")
+STORY_SUFFIXES = (".json", ".png", ".glsl")
 
 
 class ApkBundleError(RuntimeError):
@@ -35,6 +40,76 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _validate_story_runtime(root: Path, doc: dict, label: str) -> set[str]:
+    runtime = doc.get("storyRuntime")
+    if runtime is None:
+        return set()
+    if not isinstance(runtime, dict) or set(runtime) != {"entries"} or not isinstance(runtime["entries"], dict):
+        raise ApkBundleError(f"{label} has an invalid storyRuntime manifest")
+    referenced = set()
+    metadata = {}
+    for key, entry in runtime["entries"].items():
+        if not isinstance(key, str) or not key or len(key) > 1024 or any(ord(c) < 32 for c in key):
+            raise ApkBundleError(f"{label} storyRuntime key is invalid")
+        if not isinstance(entry, dict) or set(entry) != {"document", "artifacts"}:
+            raise ApkBundleError(f"{label} storyRuntime entry is invalid: {key}")
+        document, artifacts = entry["document"], entry["artifacts"]
+        if not isinstance(document, str) or not isinstance(artifacts, list) or not artifacts:
+            raise ApkBundleError(f"{label} storyRuntime entry is incomplete: {key}")
+        names = set()
+        document_path = None
+        for artifact in artifacts:
+            if not isinstance(artifact, dict) or set(artifact) != {"name", "path", "mediaType", "bytes", "sha256"}:
+                raise ApkBundleError(f"{label} storyRuntime artifact is invalid in {key}")
+            name, path, media, size, sha = (artifact["name"], artifact["path"], artifact["mediaType"],
+                                            artifact["bytes"], artifact["sha256"])
+            if (not isinstance(name, str) or not isinstance(path, str) or not isinstance(media, str)
+                    or name in names or not isinstance(sha, str) or len(sha) != 64
+                    or any(c not in "0123456789abcdef" for c in sha) or type(size) is not int or size <= 0):
+                raise ApkBundleError(f"{label} storyRuntime artifact metadata is invalid in {key}")
+            names.add(name)
+            if name in ("prefab.json", "asset.json"):
+                if (media != "application/json" or path != document or document_path is not None
+                        or not re.fullmatch(r"story-runtime/entries/[0-9a-f]{64}\.json", path)):
+                    raise ApkBundleError(f"{label} storyRuntime document is invalid in {key}")
+                document_path = path
+            elif name.startswith("assets/"):
+                match = re.fullmatch(r"assets/([0-9a-f]{64})\.png", name)
+                if (match is None or match.group(1) != sha or media != "image/png"
+                        or path != "story-runtime/" + name):
+                    raise ApkBundleError(f"{label} storyRuntime PNG is invalid in {key}")
+            elif name.startswith("shaders/"):
+                if "\\" in name or name.startswith("/") or any(part in ("", ".", "..") for part in name.split("/")):
+                    raise ApkBundleError(f"{label} storyRuntime shader path is invalid in {key}")
+                if name.endswith(".json"):
+                    expected_media, extension = "application/json", ".json"
+                elif name.endswith(".glsl"):
+                    expected_media, extension = "text/plain; charset=utf-8", ".glsl"
+                else:
+                    raise ApkBundleError(f"{label} storyRuntime shader extension is invalid in {key}")
+                if media != expected_media or path != f"story-runtime/shaders/{sha}{extension}":
+                    raise ApkBundleError(f"{label} storyRuntime shader is invalid in {key}")
+            else:
+                raise ApkBundleError(f"{label} storyRuntime artifact name is invalid in {key}")
+            if path in metadata:
+                if metadata[path] != (sha, size, media):
+                    raise ApkBundleError(f"{label} storyRuntime artifact conflicts: {path}")
+                continue
+            file = root / path
+            if not file.is_file() or file.is_symlink():
+                raise ApkBundleError(f"{label} storyRuntime artifact is missing: {path}")
+            data = file.read_bytes()
+            if len(data) != size or hashlib.sha256(data).hexdigest() != sha:
+                raise ApkBundleError(f"{label} storyRuntime artifact digest mismatch: {path}")
+            if path.endswith(".png") and not data.startswith(b"\x89PNG\r\n\x1a\n"):
+                raise ApkBundleError(f"{label} storyRuntime PNG header mismatch: {path}")
+            metadata[path] = (sha, size, media)
+            referenced.add(path)
+        if document_path is None or document_path != document:
+            raise ApkBundleError(f"{label} storyRuntime entry has no document: {key}")
+    return referenced
+
+
 def _validate_derived_dir(root: Path, label: str, *, allow_subdir: str | None = None) -> dict:
     if not root.is_dir() or root.is_symlink():
         raise ApkBundleError(f"{label} directory is missing: {root}")
@@ -45,8 +120,8 @@ def _validate_derived_dir(root: Path, label: str, *, allow_subdir: str | None = 
     for item in root.rglob("*"):
         if item.is_symlink():
             raise ApkBundleError(f"{label} contains symlink: {item.name}")
-        if item.suffix.lower() in (".apk", ".apks"):
-            raise ApkBundleError(f"{label} must not contain raw APK files: {item.name}")
+        if item.suffix.lower() in FORBIDDEN_SUFFIXES:
+            raise ApkBundleError(f"{label} must not contain raw APK or bundle files: {item.name}")
     doc = json.loads(apk_json.read_bytes())
     src = json.loads(source_json.read_bytes())
     if doc.get("format") != 1 or src.get("format") != 1:
@@ -54,7 +129,10 @@ def _validate_derived_dir(root: Path, label: str, *, allow_subdir: str | None = 
     derived = doc.get("apk", {})
     if derived.get("sha256") != src.get("baseSha256") or derived.get("bytes") != src.get("baseBytes"):
         raise ApkBundleError(f"{label} apk.json does not match source.json provenance")
+    if derived.get("assetsSha256") != src.get("assetsSha256"):
+        raise ApkBundleError(f"{label} apk.json asset split digests do not match source.json")
     files = []
+    story_actual = set()
     for item in sorted(root.rglob("*")):
         if not item.is_file():
             continue
@@ -62,6 +140,13 @@ def _validate_derived_dir(root: Path, label: str, *, allow_subdir: str | None = 
         if allow_subdir and rel.parts[0] == allow_subdir:
             continue
         files.append((rel.as_posix(), item))
+        if rel.parts[0] == "story-runtime":
+            if item.suffix.lower() not in STORY_SUFFIXES:
+                raise ApkBundleError(f"{label} story-runtime has an unsupported file extension: {rel.as_posix()}")
+            story_actual.add(rel.as_posix())
+    story_referenced = _validate_story_runtime(root, doc, label)
+    if story_actual != story_referenced:
+        raise ApkBundleError(f"{label} story-runtime files are missing or unreferenced")
     return {
         "package": src["package"],
         "versionCode": src["versionCode"],
@@ -85,6 +170,10 @@ def package_bundle(intl_dir: Path, jp_dir: Path, output_dir: Path) -> dict:
     for rel, path in jp["files"]:
         entries.append((f"jp/{rel}", path))
     entries.sort(key=lambda item: item[0])
+    if len(entries) > MAX_FILES:
+        raise ApkBundleError(f"Derived APK data exceeds the file limit ({len(entries)} > {MAX_FILES})")
+    if sum(path.stat().st_size for _, path in entries) > MAX_EXTRACTED_BYTES:
+        raise ApkBundleError("Derived APK data exceeds the extracted size limit")
 
     with tarfile.open(bundle_path, "w:gz", compresslevel=6, format=tarfile.PAX_FORMAT) as archive:
         for arcname, file_path in entries:
@@ -149,14 +238,19 @@ def extract_verified_bundle(manifest_bytes: bytes, bundle_bytes: bytes, output_d
         stage.mkdir()
         with tarfile.open(fileobj=io.BytesIO(bundle_bytes), mode="r:gz") as archive:
             members = archive.getmembers()
+            if len(members) > MAX_FILES:
+                raise ApkBundleError(f"Derived bundle exceeds the file limit ({len(members)} > {MAX_FILES})")
+            if manifest.get("fileCount") is not None and manifest.get("fileCount") != len(members):
+                raise ApkBundleError("Derived bundle file count does not match its manifest")
+            total = 0
             for member in members:
                 if not member.isfile():
                     raise ApkBundleError(f"Unsupported tar member type: {member.name}")
                 rel = Path(member.name)
                 if rel.is_absolute() or ".." in rel.parts or any(part in ("", ".") for part in rel.parts):
                     raise ApkBundleError(f"Unsafe tar member path: {member.name}")
-                if rel.suffix.lower() in (".apk", ".apks"):
-                    raise ApkBundleError(f"Raw APK forbidden in derived bundle: {member.name}")
+                if rel.suffix.lower() in FORBIDDEN_SUFFIXES:
+                    raise ApkBundleError(f"Raw APK or bundle forbidden in derived bundle: {member.name}")
                 target = (stage / rel).resolve()
                 if not target.is_relative_to(stage.resolve()):
                     raise ApkBundleError(f"Tar member escapes staging directory: {member.name}")
@@ -164,7 +258,11 @@ def extract_verified_bundle(manifest_bytes: bytes, bundle_bytes: bytes, output_d
                 extracted = archive.extractfile(member)
                 if extracted is None:
                     raise ApkBundleError(f"Failed to read tar member: {member.name}")
-                target.write_bytes(extracted.read())
+                data = extracted.read()
+                total += len(data)
+                if total > MAX_EXTRACTED_BYTES:
+                    raise ApkBundleError("Derived bundle exceeds the extracted size limit")
+                target.write_bytes(data)
         _validate_derived_dir(stage, "intl", allow_subdir="jp")
         _validate_derived_dir(stage / "jp", "jp")
         for item in stage.iterdir():
