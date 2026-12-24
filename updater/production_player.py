@@ -256,7 +256,7 @@ def build(source, store, apk_data, player_source, player_commit, *, skip_stories
             or output.get("jp_apk_sha256") != json.loads((destination / "jp" / "apk.json").read_bytes())["apk"]["sha256"]):
         raise PlayerBuildError("C# player counts or APK provenance mismatch")
 
-    backend = LocalStore(store)
+    backend = store if isinstance(store, LocalStore) else LocalStore(Path(store))
     pointer = backend.read(ROOT)
     prior_root = root_collections(backend, root_pointer(pointer)[0]) if pointer else {}
     player_revision = player_site.stage(backend, root, prior_root.get("player"))

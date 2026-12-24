@@ -487,3 +487,23 @@ class SiteTests(unittest.TestCase):
         (self.output / "build.json").write_bytes(b"{}")
         with self.assertRaises(IntegrityError):
             self.export()
+
+    def test_metadata_only_release_and_link_manifest_skip_absent_remote_media_blobs(self):
+        # Remove large media blobs (.png/.mp4/.m4a/.acb) from local store to simulate pull-meta runner.
+        removed = 0
+        for ext in ("*.png", "*.mp4", "*.m4a", "*.acb"):
+            for path in (self.root / "store").rglob(ext):
+                path.unlink()
+                removed += 1
+        self.assertGreater(removed, 0)
+        with self.assertRaises(IntegrityError):
+            release.publish(self.store)
+        root_result = release.publish(self.store, verify_blobs=False)
+        self.assertTrue(root_result["published"])
+        delta_out = self.output.parent / "delta-out"
+        marker = site.publish(self.root, delta_out, link_manifest=True)
+        self.assertTrue(marker["published"])
+        links_doc = json.loads((delta_out / site.LINKS_FILE).read_bytes())
+        self.assertEqual(links_doc["format"], site.LINKS_FORMAT)
+        self.assertGreater(len(links_doc["links"]), 0)
+        self.assertTrue((delta_out / marker["siteRoot"] / "browser" / "index.json").is_file())

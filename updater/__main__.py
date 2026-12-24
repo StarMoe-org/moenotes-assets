@@ -3,6 +3,7 @@ import json
 import os
 import sys
 import time
+import traceback
 from pathlib import Path
 
 from nnnotes import musicdata
@@ -148,6 +149,8 @@ if __name__ == "__main__":
     try:
         exit_code = main()
     except Exception as error:
+        if not isinstance(error, (IntegrityError, MasterError, ConflictDuringBuild)):
+            traceback.print_exc(file=sys.stderr)
         print(failure_message(error), file=sys.stderr)
         exit_code = failure_exit_code(error)
     finally:

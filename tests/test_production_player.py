@@ -118,6 +118,47 @@ class ProductionPlayerClosureTests(unittest.TestCase):
             self.assertFalse((output / "story").exists())
             self.assertFalse((output / "jp").exists())
 
+    def test_build_accepts_existing_local_store_instance(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            player_out = base / "player-out"
+            player_src = base / "player-src"
+            apk_dir = base / "apk-data"
+            commit = "c" * 40
+            self._write(player_out, "charts.json", b'{"format":2,"charts":[]}')
+            self._write(player_src, "examples/live2d/index.html", b"live2d")
+            for name in companions._SONG_FILES:
+                self._write(player_src, "examples/" + name, name.encode())
+            for kind in ("ournotes-player", "ournotes-player.live2d"):
+                self._write(player_src, f"dist/{kind}.element.min.js")
+            intl_sha = "1" * 64
+            jp_sha = "2" * 64
+            self._write(apk_dir, "apk.json", json.dumps({"apk": {"sha256": intl_sha}}).encode())
+            self._write(apk_dir, "jp/apk.json", json.dumps({"apk": {"sha256": jp_sha}}).encode())
+            fake_source = SimpleNamespace(
+                build_player=lambda skip_stories=False: {
+                    "path": str(player_out),
+                    "charts": 1,
+                    "models": 1,
+                    "apk_sha256": intl_sha,
+                    "jp_apk_sha256": jp_sha,
+                    "story_count": 0,
+                    "story_models": 0,
+                }
+            )
+            store = LocalStore(base / "store")
+            fake_files = {"charts.json": "3" * 64}
+            fake_counts = {"charts": 1, "models": 1, "apk_data": 4}
+            with patch("subprocess.run", return_value=SimpleNamespace(stdout=commit)), \
+                    patch("updater.production_player.player_site.verify", return_value=(fake_files, fake_counts)), \
+                    patch("updater.production_player.player_site.stage", return_value="4" * 64), \
+                    patch("updater.production_player.player_site.restore", return_value=(fake_files, fake_counts)):
+                result = production_player.build(fake_source, store, apk_dir, player_src, commit, skip_stories=True)
+            self.assertEqual(result["revision"], "4" * 64)
+            self.assertEqual(result["charts"], 1)
+            self.assertEqual(result["models"], 1)
+            self.assertEqual(result["apk_data"], 4)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -30,18 +30,18 @@ class CompanionPublication:
 COLLECTIONS = (Publication, ScorePublication, AssetPublication, CompanionPublication)
 
 
-def validate(jackets, scores, assets=None, companions=None):
+def validate(jackets, scores, assets=None, companions=None, *, verify_blobs=True):
     languages = scores.languages.keys()
     if not languages or languages != jackets.languages.keys():
         raise IntegrityError("Expected matching, nonempty jacket and score languages")
     for language in languages:
-        verified_music(scores, jackets, language)
-    validate_assets(scores, assets)
+        verified_music(scores, jackets, language, verify_blobs=verify_blobs)
+    validate_assets(scores, assets, verify_blobs=verify_blobs)
     if companions is not None and companions.revision is None:
         raise IntegrityError("Missing pinned companion revision")
 
 
-def validate_assets(scores, assets):
+def validate_assets(scores, assets, *, verify_blobs=True):
     languages = scores.languages.keys()
     if assets is not None:
         if not assets.languages or not assets.languages.keys() <= languages:
@@ -50,7 +50,7 @@ def validate_assets(scores, assets):
             source = scores.languages[language]["source"]
             if any(scope["source"].get(k) != source.get(k) for k in CATALOG):
                 raise IntegrityError("Mismatched asset and music catalogs")
-        assets.validate(assets.languages, verify=True, changed=False)
+        assets.validate(assets.languages, verify=verify_blobs, changed=False)
 
 
 def validate_companion_transition(previous, current):
@@ -62,7 +62,7 @@ def validate_companion_transition(previous, current):
         raise IntegrityError("Missing previously published companion family or region")
 
 
-def publish(store, rollback=None, *, player=None, player_revision=None, companions_revision=None):
+def publish(store, rollback=None, *, player=None, player_revision=None, companions_revision=None, verify_blobs=True):
     if player is not None and player_revision is not None:
         raise ValueError("Specify either a player directory or a staged player revision")
     if rollback is not None and (player is not None or player_revision is not None or companions_revision is not None):
@@ -109,7 +109,7 @@ def publish(store, rollback=None, *, player=None, player_revision=None, companio
         pubs = {cls.collection: cls(store, revision=refs[cls.collection])
                 for cls in COLLECTIONS if cls.collection in refs}
 
-    validate(**pubs)
+    validate(**pubs, verify_blobs=verify_blobs)
     if "player" in refs:
         player_site.restore(store, refs["player"])
     if rollback is None:
@@ -146,13 +146,16 @@ def main():
     mode.add_argument("--player", type=Path, help="Pin a local format 2 player site in the root")
     mode.add_argument("--player-revision", help="Pin a previously staged immutable player revision")
     parser.add_argument("--companions-revision", help="Pin a previously staged companion snapshot")
+    parser.add_argument("--no-verify-blobs", action="store_true",
+                        help="Skip hashing remote-only media blobs (for metadata-only runners publishing via publish-delta)")
     args = parser.parse_args()
     if not args.store.is_dir():
         parser.error("Expected an existing publication store")
     try:
         print(json.dumps(publish(LocalStore(args.store), args.rollback, player=args.player,
                                  player_revision=args.player_revision,
-                                 companions_revision=args.companions_revision), sort_keys=True))
+                                 companions_revision=args.companions_revision,
+                                 verify_blobs=not args.no_verify_blobs), sort_keys=True))
     except Exception as error:
         print(f"Release aborted ({type(error).__name__}): {error}", file=sys.stderr)
         return 2

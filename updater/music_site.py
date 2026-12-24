@@ -130,12 +130,12 @@ def covers(pub, scope, songs):
     return files
 
 
-def verified_music(scores, jackets, language):
+def verified_music(scores, jackets, language, *, verify_blobs=True):
     scope = selected(scores, language)
     images = selected(jackets, language)
     check_source(language, scope, images)
     for pub, selected_scope in ((scores, scope), (jackets, images)):
-        pub.validate({language: selected_scope}, verify=True, changed=False)
+        pub.validate({language: selected_scope}, verify=verify_blobs, changed=False)
     record = scope["document"]
     raw = scores.load(record["file"])
     doc = json.loads(raw)
@@ -144,8 +144,8 @@ def verified_music(scores, jackets, language):
     return scope, raw, doc, files, replay_files(scores, record, doc)
 
 
-def outputs(scores, jackets, language, root_revision=None):
-    scope, raw, doc, files, runtime = verified_music(scores, jackets, language)
+def outputs(scores, jackets, language, root_revision=None, *, verify_blobs=True):
+    scope, raw, doc, files, runtime = verified_music(scores, jackets, language, verify_blobs=verify_blobs)
     p = doc["provenance"]
     version = re.sub(r"[^A-Za-z0-9._-]", "_", p["master"]["version"])
     sha = digest(raw)

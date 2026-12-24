@@ -140,7 +140,8 @@ def publish(store, output, *, player=None, link_manifest=False):
     scores, jackets = pubs["scores"], pubs["jackets"]
     if not scores.languages or scores.languages.keys() != jackets.languages.keys():
         raise IntegrityError("Expected matching music languages")
-    validate_assets(scores, pubs.get("assets"))
+    verify_blobs = not link_manifest
+    validate_assets(scores, pubs.get("assets"), verify_blobs=verify_blobs)
     paths = routes(pubs.values())
     music = {}
     servers = {}
@@ -148,7 +149,7 @@ def publish(store, output, *, player=None, link_manifest=False):
     for language, (region, _) in SOURCES.items():
         if language not in scores.languages:
             continue
-        _, files = outputs(scores, jackets, language, root)
+        _, files = outputs(scores, jackets, language, root, verify_blobs=verify_blobs)
         music[language] = f"music/{language}"
         servers.setdefault(region, music[language])
         data.update({f"{music[language]}/{name}": value for name, value in files.items()})
