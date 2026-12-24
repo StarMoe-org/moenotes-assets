@@ -661,6 +661,7 @@ class CompanionTests(unittest.TestCase):
             ("extra song file", lambda root: write(root, "songs/extra.js", b"extra")),
             ("missing song file", lambda root: (root / "songs/replay-worker.js").unlink()),
             ("external URL", lambda root: write(root, "songs/catalog.js", b"fetch('https://invalid.example')")),
+            ("lookalike domain", lambda root: write(root, "songs/catalog.js", b"fetch('https://bdon.moe.evil.example/')")),
             ("invalid player commit", lambda root: write(root, "build.json", encode(dict(player_commit="short")))),
             ("content sha mismatch", lambda root: write(root, "build.json", encode(dict(
                 player_commit="a" * 40, content_sha256="0" * 64)))),
@@ -672,6 +673,13 @@ class CompanionTests(unittest.TestCase):
                 mutate(root)
                 with self.assertRaises(CompanionError):
                     companions.verify(root)
+
+        with tempfile.TemporaryDirectory(dir=self.base) as tmp:
+            root = Path(tmp)
+            songs_tree(root)
+            write(root, "songs/catalog.js", b'export const M = "https://bdon.moe/"; const A = "https://assets.bdon.moe";')
+            write(root, "songs/songs.js", b'const SVG = "http://www.w3.org/2000/svg"; const R = "https://github.com/empty-sekai/ournotes-player";')
+            companions.verify(root)
 
     def test_slidepuzzle_manifest_closure_stage_restore_and_attacks(self):
         puzzle_tree(self.source)

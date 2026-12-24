@@ -106,12 +106,84 @@ def pull(args: argparse.Namespace) -> None:
     _run(cmd)
 
 
+_MEDIA_EXT = {
+    "image/png": "png",
+    "image/webp": "webp",
+    "application/x-moenotes-rgba-delta-v1": "rgba.z",
+    "application/json": "json",
+    "application/gzip": "gz",
+    "text/plain; charset=utf-8": "sus",
+    "application/x-cri-acb": "acb",
+    "text/javascript": "js",
+    "application/wasm": "wasm",
+    "audio/mp4": "m4a",
+    "video/mp4": "mp4",
+    "application/octet-stream": "bin",
+}
+
+
+def _blob_relpath(ref: object) -> str | None:
+    if not isinstance(ref, dict):
+        return None
+    sha = ref.get("sha256")
+    ext = _MEDIA_EXT.get(ref.get("media_type"))
+    if isinstance(sha, str) and len(sha) == 64 and ext:
+        return f"store/{sha[:2]}/{sha}.{ext}"
+    return None
+
+
+def _collect_meta_blobs(store: Path) -> list[str]:
+    """Collect the exact small store blobs needed for music/site generation (~85 MB) without scanning store/."""
+    needed: set[str] = set()
+
+    def add_ref(ref: object) -> None:
+        rel = _blob_relpath(ref)
+        if rel is not None:
+            needed.add(rel)
+
+    jackets_ptr = store / "published" / "jackets" / "current.json"
+    if jackets_ptr.is_file():
+        rev = json.loads(jackets_ptr.read_bytes()).get("revision")
+        rev_file = store / "published" / "jackets" / "versions" / f"{rev}.json" if rev else None
+        if rev_file and rev_file.is_file():
+            doc = json.loads(rev_file.read_bytes())
+            for scope in doc.get("languages", {}).values():
+                for entry in scope.get("entries", {}).values():
+                    music = entry.get("music")
+                    if isinstance(music, dict):
+                        add_ref(music.get("file"))
+
+    scores_ptr = store / "published" / "scores" / "current.json"
+    if scores_ptr.is_file():
+        rev = json.loads(scores_ptr.read_bytes()).get("revision")
+        rev_file = store / "published" / "scores" / "versions" / f"{rev}.json" if rev else None
+        if rev_file and rev_file.is_file():
+            doc = json.loads(rev_file.read_bytes())
+            for scope in doc.get("languages", {}).values():
+                document = scope.get("document")
+                if isinstance(document, dict):
+                    add_ref(document.get("file"))
+                    for ref in (document.get("replay_files") or {}).values():
+                        add_ref(ref)
+                for fact in (scope.get("facts") or {}).values():
+                    if isinstance(fact, dict):
+                        add_ref(fact.get("file"))
+                for entry in (scope.get("entries") or {}).values():
+                    asset = entry.get("asset") if isinstance(entry, dict) else None
+                    if isinstance(asset, dict):
+                        add_ref(asset.get("raw"))
+                        for ref in (asset.get("files") or {}).values():
+                            add_ref(ref)
+
+    return sorted(rel for rel in needed if not (store / rel).is_file())
+
+
 def pull_meta(args: argparse.Namespace) -> None:
-    """Pull only lightweight metadata (~350 MB): published/, state/, text/json store blobs, and jacket webp thumbs."""
+    """Pull only lightweight metadata (~350 MB): published/, state/, and exact referenced small store blobs."""
     store = args.store.resolve()
     store.mkdir(parents=True, exist_ok=True)
     ssh = _ssh_cmd(args)
-    # Step 1: pull published/, state/, and small non-media store files (.json/.z/.gz/.sus/.bin).
+    # Step 1: pull published/, state/, and store/companions/ without walking the 40k+ file store/ tree.
     meta_cmd = [
         "rsync",
         "-rltp",
@@ -122,65 +194,38 @@ def pull_meta(args: argparse.Namespace) -> None:
         "--include=state/***",
         "--include=store/",
         "--include=store/companions/***",
-        "--include=store/*/",
-        "--include=store/*/*.json",
-        "--include=store/*/*.z",
-        "--include=store/*/*.gz",
-        "--include=store/*/*.sus",
-        "--include=store/*/*.bin",
-        "--include=store/*/*.js",
-        "--include=store/*/*.wasm",
         "--exclude=*",
         "-e",
         ssh,
         f"{args.user}@{args.host}:./",
         str(store) + os.sep,
     ]
-    print(f"[store-cache] pulling lightweight metadata from {args.host} -> {store}", file=sys.stderr, flush=True)
+    print(f"[store-cache] pulling lightweight metadata (published/state) from {args.host} -> {store}", file=sys.stderr, flush=True)
     _run(meta_cmd)
-    # Step 2: pull only the small jacket .webp thumbnails referenced by published/jackets/current.json (~3-5 MB).
-    jackets_ptr = store / "published" / "jackets" / "current.json"
-    if not jackets_ptr.is_file():
+    # Step 2: pull the exact referenced music/replay/facts/score/jacket-thumb blobs via --files-from (no store/ scan).
+    missing = _collect_meta_blobs(store)
+    if not missing:
         return
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as flist:
+        flist.write("\n".join(missing) + "\n")
+        flist_path = flist.name
     try:
-        revision = json.loads(jackets_ptr.read_bytes()).get("revision")
-        rev_file = store / "published" / "jackets" / "versions" / f"{revision}.json"
-        if not revision or not rev_file.is_file():
-            return
-        doc = json.loads(rev_file.read_bytes())
-        needed = set()
-        for scope in doc.get("languages", {}).values():
-            for entry in scope.get("entries", {}).values():
-                music = entry.get("music")
-                ref = music.get("file") if isinstance(music, dict) else None
-                if isinstance(ref, dict) and isinstance(ref.get("sha256"), str):
-                    sha = ref["sha256"]
-                    needed.add(f"store/{sha[:2]}/{sha}.webp")
-        missing = sorted(rel for rel in needed if not (store / rel).is_file())
-        if not missing:
-            return
-        with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as flist:
-            flist.write("\n".join(missing) + "\n")
-            flist_path = flist.name
-        try:
-            thumb_cmd = [
-                "rsync",
-                "-rltp",
-                "--partial",
-                "--info=stats2",
-                "--rsync-path=store-pull",
-                f"--files-from={flist_path}",
-                "-e",
-                ssh,
-                f"{args.user}@{args.host}:./",
-                str(store) + os.sep,
-            ]
-            print(f"[store-cache] pulling {len(missing)} jacket thumbnails from {args.host}", file=sys.stderr, flush=True)
-            _run(thumb_cmd)
-        finally:
-            os.unlink(flist_path)
-    except Exception as error:
-        print(f"[store-cache] warning: jacket thumbnail prefetch skipped: {error}", file=sys.stderr, flush=True)
+        blobs_cmd = [
+            "rsync",
+            "-rltp",
+            "--partial",
+            "--info=stats2",
+            "--rsync-path=store-pull",
+            f"--files-from={flist_path}",
+            "-e",
+            ssh,
+            f"{args.user}@{args.host}:./",
+            str(store) + os.sep,
+        ]
+        print(f"[store-cache] pulling {len(missing)} referenced metadata/thumbnail blobs from {args.host}", file=sys.stderr, flush=True)
+        _run(blobs_cmd)
+    finally:
+        os.unlink(flist_path)
 
 
 def push(args: argparse.Namespace) -> None:

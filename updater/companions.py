@@ -80,7 +80,25 @@ _SITE_MIME = {"css": {"text/css"}, "exp3": {"application/octet-stream"},
               "prefab": {"application/json"}, "svg": {"image/svg+xml"}, "txt": {"text/plain"},
               "webp": {"image/webp"}, "woff": {"font/woff"}, "woff2": {"font/woff2"}, "ttf": {"font/ttf"},
               "wasm": {"application/wasm"}}
-_URL_BYTES = re.compile(rb"(?i)(?:[a-z][a-z0-9+.-]*://|(?<![:\w])//[a-z0-9.-]+(?:[/:?#]|$))")
+_URL_BYTES = re.compile(rb"(?i)(?:[a-z][a-z0-9+.-]*://[^\s\"'<>`\\),;]+|(?<![:\w])//[a-z0-9.-]+(?:[/:?#]|$))")
+_ALLOWED_URL_PREFIXES = (
+    b"http://www.w3.org/2000/svg",
+    b"http://www.w3.org/1999/xhtml",
+    b"http://www.w3.org/1999/xlink",
+    b"https://bdon.moe/",
+    b"https://assets.bdon.moe/",
+    b"https://storage.bdon.moe/",
+    b"https://storage-2.pjsk.moe/",
+    b"https://github.com/empty-sekai/",
+    b"https://github.com/starmoe-org/",
+    b"https://cubism.live2d.com/sdk-web/cubismcore/",
+)
+_ALLOWED_URL_EXACT = frozenset({
+    b"https://bdon.moe",
+    b"https://assets.bdon.moe",
+    b"https://storage.bdon.moe",
+    b"https://storage-2.pjsk.moe",
+})
 
 # Exact recognition-runtime.json /2 dependency closure. The runtime entries are
 # the published ONNX Runtime Web MIT pins; the seven ONNX model pins are the
@@ -190,7 +208,10 @@ def _reject_external_urls(data, label):
         data.decode("utf-8")
     except UnicodeDecodeError:
         return
-    if _URL_BYTES.search(data):
+    for match in _URL_BYTES.finditer(data):
+        url = match.group(0).lower()
+        if url in _ALLOWED_URL_EXACT or url.startswith(_ALLOWED_URL_PREFIXES):
+            continue
         raise CompanionError(f"External URL in local companion file: {label}")
 
 
