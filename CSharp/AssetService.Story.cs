@@ -27,11 +27,36 @@ public sealed partial class AssetService
     internal sealed record PlayerStoryDocument(PlayerStoryPlan Plan, AdvStory.Episode Episode,
         PlayerStoryResourceExport[]? ResourceExports = null, PlayerStoryRuntime? Runtime = null);
     internal sealed record PlayerStorySiteResult(int StoryCount, int StoryModels);
+    internal sealed record PlayerStoryBatch(PlayerStoryPlan[] Plans, long[] SelectedIds, long[] DeferredIds);
+    private sealed record StorySourceRow(ChartSource Source, JsonObject Master, string Asset, string Key);
 
-    /// <summary>Plans every MasterAdv episode against its own pinned region/locale catalog.</summary>
-    internal static PlayerStoryPlan[] ProductionStories(IReadOnlyList<ChartSource> sources)
+    private static PlayerStoryPlan CreateStoryPlan(StorySourceRow row, long id)
     {
-        var plans = new List<PlayerStoryPlan>();
+        var source = row.Source;
+        Require(source.Catalog.Keys.ContainsKey(row.Key),
+            $"Missing story episode shard {source.Region}/{source.Snapshot.Locale}/{id}/{row.Key}");
+        var target = source.Catalog.Target(row.Key);
+        var locations = new Dictionary<uint, Location>();
+        AddStoryBundles(source.Catalog, row.Key, locations);
+        var internals = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var (role, suffix) in StoryShards)
+        {
+            var sibling = row.Key + suffix;
+            if (!source.Catalog.Keys.ContainsKey(sibling)) continue;
+            var shard = source.Catalog.Target(sibling);
+            Require(shard.ResourceType == "UnityEngine.TextAsset", $"Invalid ADV {role} shard type {source.Region}/{source.Snapshot.Locale}/{id}");
+            Require(!string.IsNullOrWhiteSpace(shard.Internal) && internals.TryAdd(role, shard.Internal),
+                $"Invalid ADV {role} shard internal id {source.Region}/{source.Snapshot.Locale}/{id}");
+            AddStoryBundles(source.Catalog, sibling, locations);
+        }
+        Require(locations.Count > 0, $"No downloadable story episode bundles {source.Region}/{source.Snapshot.Locale}/{id}");
+        return new(source, id, row.Asset, row.Key, target, row.Master, StoryTitle(source.Master, row.Master),
+            [.. source.Catalog.Keys.Keys], internals, [.. locations.Values.OrderBy(l => l.Id)]);
+    }
+
+    private static Dictionary<long, List<StorySourceRow>> StorySourceRows(IReadOnlyList<ChartSource> sources)
+    {
+        var rows = new Dictionary<long, List<StorySourceRow>>();
         foreach (var source in sources)
         {
             foreach (var table in ProductionStoryMasterTables.Append("MasterText"))
@@ -47,28 +72,59 @@ public sealed partial class AssetService
                 var asset = master["_advEpisodeAsset"]?.GetValue<string>() ?? "";
                 AdvStory.RequirePath(asset);
                 var key = $"{AdvStory.EpisodePrefix}{asset}/{asset}";
-                Require(seenKeys.Add(key) && source.Catalog.Keys.ContainsKey(key),
-                    $"Missing story episode shard {source.Region}/{source.Snapshot.Locale}/{id}/{key}");
-                var target = source.Catalog.Target(key);
-                var locations = new Dictionary<uint, Location>();
-                AddStoryBundles(source.Catalog, key, locations);
-                var internals = new Dictionary<string, string>(StringComparer.Ordinal);
-                foreach (var (role, suffix) in StoryShards)
-                {
-                    var sibling = key + suffix;
-                    if (!source.Catalog.Keys.ContainsKey(sibling)) continue;
-                    var shard = source.Catalog.Target(sibling);
-                    Require(shard.ResourceType == "UnityEngine.TextAsset", $"Invalid ADV {role} shard type {source.Region}/{source.Snapshot.Locale}/{id}");
-                    Require(!string.IsNullOrWhiteSpace(shard.Internal) && internals.TryAdd(role, shard.Internal),
-                        $"Invalid ADV {role} shard internal id {source.Region}/{source.Snapshot.Locale}/{id}");
-                    AddStoryBundles(source.Catalog, sibling, locations);
-                }
-                Require(locations.Count > 0, $"No downloadable story episode bundles {source.Region}/{source.Snapshot.Locale}/{id}");
-                plans.Add(new(source, id, asset, key, target, master, StoryTitle(source.Master, master),
-                    [.. source.Catalog.Keys.Keys], internals, [.. locations.Values.OrderBy(l => l.Id)]));
+                Require(seenKeys.Add(key), $"Missing story episode shard {source.Region}/{source.Snapshot.Locale}/{id}/{key}");
+                if (!rows.TryGetValue(id, out var list)) rows[id] = list = [];
+                list.Add(new(source, master, asset, key));
             }
         }
-        return [.. plans.OrderBy(p => p.Source.Region, StringComparer.Ordinal).ThenBy(p => p.Source.Snapshot.Locale, StringComparer.Ordinal).ThenBy(p => p.AdvId)];
+        return rows;
+    }
+
+    /// <summary>Plans every MasterAdv episode against its own pinned region/locale catalog.</summary>
+    internal static PlayerStoryPlan[] ProductionStories(IReadOnlyList<ChartSource> sources)
+    {
+        var rows = StorySourceRows(sources);
+        var plans = new List<PlayerStoryPlan>();
+        foreach (var (id, list) in rows)
+            foreach (var row in list) plans.Add(CreateStoryPlan(row, id));
+        return OrderStoryPlans(plans);
+    }
+
+    internal static PlayerStoryPlan[] OrderStoryPlans(IEnumerable<PlayerStoryPlan> plans) =>
+        [.. plans.OrderBy(p => p.Source.Region, StringComparer.Ordinal).ThenBy(p => p.Source.Snapshot.Locale, StringComparer.Ordinal).ThenBy(p => p.AdvId)];
+
+    /// <summary>Selects exact or incremental (missing + bounded) episodes while reporting unavailable shards.</summary>
+    internal static PlayerStoryBatch SelectProductionStories(IReadOnlyList<ChartSource> sources,
+        IReadOnlyList<long>? storyIds, IReadOnlyList<long>? skipIds, int? batchLimit)
+    {
+        var rows = StorySourceRows(sources);
+        if (storyIds != null)
+        {
+            var wanted = storyIds.Distinct().Order().ToArray();
+            Require(wanted.Length > 0 && wanted.All(id => id > 0), "Invalid story id selection");
+            var selectedPlans = new List<PlayerStoryPlan>();
+            foreach (var id in wanted)
+            {
+                Require(rows.ContainsKey(id), $"Unknown story id {id}");
+                foreach (var row in rows[id]) selectedPlans.Add(CreateStoryPlan(row, id));
+            }
+            return new(OrderStoryPlans(selectedPlans), wanted, []);
+        }
+        var skip = skipIds?.ToHashSet() ?? [];
+        var ready = new List<long>();
+        var deferred = new List<long>();
+        foreach (var id in rows.Keys.Order())
+        {
+            if (skip.Contains(id)) continue;
+            if (rows[id].All(row => row.Source.Catalog.Keys.ContainsKey(row.Key))) ready.Add(id);
+            else deferred.Add(id);
+        }
+        var limit = batchLimit is > 0 ? batchLimit.Value : int.MaxValue;
+        var selected = ready.Take(limit).ToArray();
+        var plans = new List<PlayerStoryPlan>();
+        foreach (var id in selected)
+            foreach (var row in rows[id]) plans.Add(CreateStoryPlan(row, id));
+        return new(OrderStoryPlans(plans), selected, [.. deferred]);
     }
 
     private static void AddStoryBundles(Catalog catalog, string key, Dictionary<uint, Location> locations)

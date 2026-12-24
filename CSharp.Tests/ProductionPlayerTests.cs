@@ -241,6 +241,27 @@ public sealed partial class ProductionPlayerTests
     }
 
     [Fact]
+    public void StorySelectionSkipsExactIdsAndDefersUnavailableShards()
+    {
+        var source = StorySource("tw", "zh-Hant");
+        var batch = SelectProductionStories([source], [1], null, null);
+        Assert.Equal(new long[] { 1 }, batch.SelectedIds);
+        Assert.Single(batch.Plans);
+        Assert.Empty(batch.DeferredIds);
+        Assert.Contains("Unknown story id 9", Assert.Throws<InvalidDataException>(() =>
+            SelectProductionStories([source], [9], null, null)).Message);
+        var skipped = SelectProductionStories([source], null, [1], 5);
+        Assert.Empty(skipped.Plans);
+        Assert.Empty(skipped.SelectedIds);
+        source.Catalog.Keys.Remove("Adv/Episode/episode1/episode1");
+        var deferred = SelectProductionStories([source], null, null, 5);
+        Assert.Empty(deferred.Plans);
+        Assert.Equal(new long[] { 1 }, deferred.DeferredIds);
+        Assert.Contains("Missing story episode shard", Assert.Throws<InvalidDataException>(() =>
+            SelectProductionStories([source], [1], null, null)).Message);
+    }
+
+    [Fact]
     public void ProductionStoriesWriteContentAddressedEpisodesAndDeterministicIndex()
     {
         using var dir = new TempDirectory();
