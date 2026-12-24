@@ -78,6 +78,7 @@ main:
                 dotnet test MoenotesAssets.slnx -c Release --no-build --logger 'console;verbosity=minimal'
         - name: Build full Catalog and APK-derived release
           imports:
+            - https://cnb.cool/StarMoe-org/ci-secrets/-/blob/main/.env-moenotes-version
             - https://cnb.cool/StarMoe-org/ci-secrets/-/blob/main/mihomo.yml
             - https://cnb.cool/StarMoe-org/ci-secrets/-/blob/main/playfetch-credentials.json
           jobs:
