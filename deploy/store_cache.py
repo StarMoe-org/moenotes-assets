@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import json
 import os
 import shlex
@@ -178,6 +179,51 @@ def _collect_meta_blobs(store: Path) -> list[str]:
     return sorted(rel for rel in needed if not (store / rel).is_file())
 
 
+def _collect_recognition_blobs(store: Path) -> list[str]:
+    """Collect the store blobs of the published Member/Snap card thumbnails (no store/ scan)."""
+    pointer = store / "published" / "assets" / "current.json"
+    if not pointer.is_file():
+        return []
+    try:
+        revision = json.loads(pointer.read_bytes()).get("revision")
+    except (OSError, ValueError):
+        raise RuntimeError("published assets pointer is unreadable") from None
+    if not isinstance(revision, str) or len(revision) != 64 or any(c not in "0123456789abcdef" for c in revision):
+        raise RuntimeError("published assets pointer is invalid")
+    version_file = store / "published" / "assets" / "versions" / f"{revision}.json"
+    if not version_file.is_file():
+        raise RuntimeError(f"published assets version is missing: {revision}")
+    try:
+        raw = version_file.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != revision:
+            raise RuntimeError("published assets version digest mismatch")
+        document = json.loads(raw)
+    except (OSError, ValueError):
+        raise RuntimeError("published assets version is unreadable") from None
+    languages = document.get("languages")
+    if not isinstance(languages, dict):
+        raise RuntimeError("published assets version has no languages")
+    needed: set[str] = set()
+    targets = {"MemberCard": ("member_thumbnail", "square.webp"),
+               "SupportCard": ("snap_thumbnail", "snap_thumbnail.webp")}
+    for scope in languages.values():
+        if not isinstance(scope, dict) or not isinstance(scope.get("entries"), dict):
+            continue
+        for key, entry in scope["entries"].items():
+            if not isinstance(key, str) or not isinstance(entry, dict):
+                continue
+            parts = key.split("/")
+            if len(parts) != 3 or parts[0] not in targets or parts[2] != targets[parts[0]][0]:
+                continue
+            files = entry.get("files")
+            if not isinstance(files, dict):
+                continue
+            rel = _blob_relpath(files.get(targets[parts[0]][1]))
+            if rel is not None and rel.startswith("store/") and rel not in needed and not (store / rel).is_file():
+                needed.add(rel)
+    return sorted(needed)
+
+
 def pull_meta(args: argparse.Namespace) -> None:
     """Pull only lightweight metadata (~350 MB): published/, state/, and exact referenced small store blobs."""
     store = args.store.resolve()
@@ -202,8 +248,12 @@ def pull_meta(args: argparse.Namespace) -> None:
     ]
     print(f"[store-cache] pulling lightweight metadata (published/state) from {args.host} -> {store}", file=sys.stderr, flush=True)
     _run(meta_cmd)
-    # Step 2: pull the exact referenced music/replay/facts/score/jacket-thumb blobs via --files-from (no store/ scan).
-    missing = _collect_meta_blobs(store)
+    # Step 2: pull the exact referenced music/replay/facts/score/jacket-thumb (and optionally
+    # recognition card-thumbnail) blobs via --files-from (no store/ scan).
+    missing = set(_collect_meta_blobs(store))
+    if getattr(args, "include_recognition_thumbs", False):
+        missing.update(_collect_recognition_blobs(store))
+    missing = sorted(rel for rel in missing if not (store / rel).is_file())
     if not missing:
         return
     with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as flist:
@@ -272,6 +322,7 @@ def push(args: argparse.Namespace) -> None:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
+    commands = {}
     for name in ("pull", "pull-meta", "push"):
         cmd = sub.add_parser(name)
         cmd.add_argument("--store", required=True, type=Path)
@@ -280,6 +331,10 @@ def main(argv: list[str] | None = None) -> int:
         cmd.add_argument("--port", type=int, default=22)
         cmd.add_argument("--identity", required=True, type=Path)
         cmd.add_argument("--known-hosts", required=True, type=Path)
+        commands[name] = cmd
+    commands["pull-meta"].add_argument(
+        "--include-recognition-thumbs", action="store_true",
+        help="also pull the exact MemberCard/*/square.webp and SupportCard/*/snap_thumbnail.webp store blobs")
     args = parser.parse_args(argv)
     if shutil.which("rsync") is None or shutil.which("ssh") is None:
         print("[store-cache] rsync and ssh are required", file=sys.stderr)

@@ -197,20 +197,34 @@ def _copy_player_pages(root, player_source, player_commit, *, skip_stories=False
     manifest.write_text(json.dumps(data, sort_keys=True, separators=(",", ":")), encoding="utf-8")
 
 
-def _stage_story_companions(backend, root, previous=None, *, skip_stories=False):
-    retained = None
+def _family_set(metadata):
+    families = set(metadata.get("families", ()))
+    counts = metadata.get("counts", {})
+    for family in ("recognition", "songs", "game_ui", "story_site", "slidepuzzle"):
+        if counts.get(family):
+            families.add(family)
+    return families
+
+
+def _covers_families(previous, current):
+    """True when a newly staged closure keeps every previously published companion family."""
+    if not _family_set(previous) <= _family_set(current):
+        return False
+    return set(previous.get("game_ui", ())) <= set(current.get("game_ui", ()))
+
+
+def _stage_story_companions(backend, root, previous=None, *, skip_stories=False, extra_sources=()):
+    extras = [Path(source).absolute() for source in extra_sources]
+    for extra in extras:
+        if extra.is_symlink() or not extra.is_dir():
+            raise PlayerBuildError("Extra companion source is missing or unsafe")
     if skip_stories:
         names = _songs_source(root) | {"build.json"}
-        if previous is not None:
-            _, metadata = companions.restore(backend, previous)
-            if set(metadata.get("families", ())) - {"songs"} or any(
-                    metadata["counts"].get(family) for family in ("recognition", "game_ui", "story_site", "slidepuzzle")):
-                # Verify the new songs page but retain the previous complete companion closure.
-                retained = previous
     else:
         names = _story_companion_source(root)
     with tempfile.TemporaryDirectory(prefix="player-companions-") as temp_name:
-        staging = Path(temp_name)
+        staging = Path(temp_name) / "source"
+        staging.mkdir()
         for name in sorted(names):
             destination = staging / name
             destination.parent.mkdir(parents=True, exist_ok=True)
@@ -221,15 +235,26 @@ def _stage_story_companions(backend, root, previous=None, *, skip_stories=False)
             if source.is_symlink() or not source.is_file():
                 raise PlayerBuildError(f"Story companion file is missing or unsafe: {name}")
             shutil.copyfile(source, destination)
-        if retained is not None:
-            companions.verify(staging)
-            return retained
-        revision = companions.stage(backend, staging, previous)
+        if extras:
+            from deploy.prepare_sites import prepare as prepare_sites
+            merged = Path(temp_name) / "merged"
+            prepare_sites(merged, sources=[staging, *extras])
+            staged_root = merged
+            _, new_metadata = companions.verify(staged_root)
+        else:
+            staged_root = staging
+            _, new_metadata = companions.verify(staged_root)
+        if skip_stories and previous is not None:
+            _, prior_metadata = companions.restore(backend, previous)
+            if not _covers_families(prior_metadata, new_metadata):
+                # Verify the new closure but retain the previous complete companion closure.
+                return previous
+        revision = companions.stage(backend, staged_root, previous)
     companions.restore(backend, revision)
     return revision
 
 
-def build(source, store, apk_data, player_source, player_commit, *, skip_stories=False):
+def build(source, store, apk_data, player_source, player_commit, *, skip_stories=False, extra_companions=()):
     """Build charts/models and optional ADV stories from pinned C# and player inputs."""
     output = source.build_player(skip_stories=skip_stories)
     root = Path(output["path"])
@@ -263,7 +288,8 @@ def build(source, store, apk_data, player_source, player_commit, *, skip_stories
     restored, saved_counts = player_site.restore(backend, player_revision)
     if restored != files or saved_counts != counts:
         raise PlayerBuildError("Staged player revision does not match its build")
-    companions_revision = _stage_story_companions(backend, root, prior_root.get("companions"), skip_stories=skip_stories)
+    companions_revision = _stage_story_companions(backend, root, prior_root.get("companions"), skip_stories=skip_stories,
+                                                  extra_sources=extra_companions)
     return dict(revision=player_revision, companions_revision=companions_revision,
                 charts=counts["charts"], models=counts["models"], apk_data=counts["apk_data"],
                 stories=output.get("story_count", 0), story_models=output.get("story_models", 0))
