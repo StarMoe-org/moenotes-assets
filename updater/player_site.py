@@ -180,6 +180,13 @@ def _apk_data_files(read, exists, hashes, prefix):
                 or source.get("bootSha256", apk_sha) != apk.get("bootSha256", apk_sha)):
             raise IntegrityError("APK-derived source provenance does not match apk.json")
         checked_hash(source.get("manifestSha256"))
+        asset_hashes = apk.get("assetsSha256")
+        if asset_hashes is not None:
+            if (not isinstance(asset_hashes, list) or not asset_hashes
+                    or any(not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value) for value in asset_hashes)):
+                raise IntegrityError("Invalid APK asset split digests")
+        if source.get("assetsSha256") != asset_hashes:
+            raise IntegrityError("APK-derived source provenance does not match apk.json")
         for row in scripts["classes"]:
             if (not isinstance(row, list) or len(row) != 4 or type(row[0]) is not int
                     or any(not isinstance(value, str) for value in row[1:])):
@@ -218,6 +225,90 @@ def _apk_data_files(read, exists, hashes, prefix):
                 if not isinstance(variant, dict) or not isinstance(variant.get("file"), str):
                     raise IntegrityError("Invalid APK shader variant")
                 shader_file(variant["file"])
+
+        story_runtime = doc.get("storyRuntime")
+        if story_runtime is not None:
+            if not isinstance(story_runtime, dict) or set(story_runtime) != {"entries"} or not isinstance(story_runtime["entries"], dict):
+                raise IntegrityError("Invalid APK story runtime manifest")
+            runtime_files = {}
+
+            def runtime_file(relative, sha, size, media, label):
+                if not isinstance(relative, str) or not relative.startswith("story-runtime/"):
+                    raise IntegrityError(f"Invalid APK story runtime path: {label}")
+                if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{64}", sha) or type(size) is not int or size <= 0:
+                    raise IntegrityError(f"Invalid APK story runtime artifact: {label}")
+                path = prefix + relative
+                try:
+                    _validate_key(path)
+                except ValueError as error:
+                    raise IntegrityError(f"Invalid APK story runtime path: {label}") from error
+                suffix = relative.rsplit(".", 1)[-1] if "." in relative else ""
+                if suffix not in ("json", "png", "glsl"):
+                    raise IntegrityError(f"Unsupported APK story runtime file extension: {label}")
+                existing = runtime_files.get(path)
+                if existing is not None:
+                    if existing != (sha, size, media):
+                        raise IntegrityError(f"Conflicting APK story runtime artifact: {label}")
+                    return
+                if path not in referenced:
+                    raw = read(path)
+                    if len(raw) != size or digest(raw) != sha:
+                        raise IntegrityError(f"APK story runtime artifact digest mismatch: {label}")
+                    if suffix == "png" and not raw.startswith(b"\x89PNG\r\n\x1a\n"):
+                        raise IntegrityError(f"APK story runtime PNG header mismatch: {label}")
+                    hashes[path] = sha
+                    referenced.add(path)
+                runtime_files[path] = (sha, size, media)
+
+            for key, entry in story_runtime["entries"].items():
+                if not isinstance(key, str) or not key or len(key) > 1024 or any(ord(c) < 32 for c in key):
+                    raise IntegrityError("Invalid APK story runtime key")
+                if not isinstance(entry, dict) or set(entry) != {"document", "artifacts"}:
+                    raise IntegrityError(f"Invalid APK story runtime entry: {key}")
+                document = entry["document"]
+                artifacts = entry["artifacts"]
+                if not isinstance(document, str) or not isinstance(artifacts, list) or not artifacts:
+                    raise IntegrityError(f"Invalid APK story runtime entry: {key}")
+                names = set()
+                document_path = None
+                for artifact in artifacts:
+                    if (not isinstance(artifact, dict)
+                            or set(artifact) != {"name", "path", "mediaType", "bytes", "sha256"}):
+                        raise IntegrityError(f"Invalid APK story runtime artifact in {key}")
+                    name = artifact["name"]
+                    path = artifact["path"]
+                    media = artifact["mediaType"]
+                    size = artifact["bytes"]
+                    sha = artifact["sha256"]
+                    if not isinstance(name, str) or not isinstance(media, str) or name in names:
+                        raise IntegrityError(f"Invalid or duplicate APK story runtime artifact name in {key}")
+                    names.add(name)
+                    if name in ("prefab.json", "asset.json"):
+                        if (media != "application/json" or path != document or document_path is not None
+                                or not re.fullmatch(r"story-runtime/entries/[0-9a-f]{64}\.json", path)):
+                            raise IntegrityError(f"Invalid APK story runtime document in {key}")
+                        document_path = path
+                    elif name.startswith("assets/"):
+                        match = re.fullmatch(r"assets/([0-9a-f]{64})\.png", name)
+                        if (match is None or match.group(1) != sha or media != "image/png"
+                                or path != "story-runtime/" + name):
+                            raise IntegrityError(f"Invalid APK story runtime PNG in {key}")
+                    elif name.startswith("shaders/"):
+                        if "\\" in name or name.startswith("/") or any(part in ("", ".", "..") for part in name.split("/")):
+                            raise IntegrityError(f"Invalid APK story runtime shader name in {key}")
+                        if name.endswith(".json"):
+                            expected_media, extension = "application/json", ".json"
+                        elif name.endswith(".glsl"):
+                            expected_media, extension = "text/plain; charset=utf-8", ".glsl"
+                        else:
+                            raise IntegrityError(f"Invalid APK story runtime shader in {key}")
+                        if media != expected_media or path != f"story-runtime/shaders/{sha}{extension}":
+                            raise IntegrityError(f"Invalid APK story runtime shader in {key}")
+                    else:
+                        raise IntegrityError(f"Invalid APK story runtime artifact name in {key}")
+                    runtime_file(path, sha, size, media, f"{key}/{name}")
+                if document_path is None or document_path != document:
+                    raise IntegrityError(f"APK story runtime entry {key} has no document")
         return len(referenced)
     except (KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
         raise IntegrityError("Invalid APK-derived data manifest") from error

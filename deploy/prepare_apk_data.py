@@ -108,7 +108,20 @@ def _validate_credentials(data):
     return json.dumps(document, sort_keys=True, separators=(",", ":")).encode()
 
 
+def _sha256_file(path):
+    h = hashlib.sha256()
+    with Path(path).open("rb") as handle:
+        while chunk := handle.read(1 << 20):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def verified_base(downloads, package):
+    base, script, provenance, directory, _ = _verified_delivery(downloads, package)
+    return base, script, provenance, directory
+
+
+def _verified_delivery(downloads, package):
     root = downloads / package
     if not root.is_dir():
         raise ApkDataError("Playfetch produced no package directory")
@@ -155,7 +168,7 @@ def verified_base(downloads, package):
                           manifestSha256=sha256(manifest_bytes))
         if script != base:
             provenance["scriptsSha256"] = sha256(script.read_bytes())
-        return base, None if script == base else script, provenance, directory
+        return base, None if script == base else script, provenance, directory, files
     except ApkDataError:
         raise
     except (OSError, KeyError, TypeError, ValueError, zipfile.BadZipFile) as error:
@@ -232,7 +245,21 @@ def prepare(playfetch, package, locale, assembly, output, cache, *, scripts_spli
             else:
                 pull()
 
-            base, script, provenance, version_directory = verified_base(downloads, package)
+            base, script, provenance, version_directory, verified_files = _verified_delivery(downloads, package)
+            asset_apks = []
+            for name in sorted(verified_files):
+                candidate = verified_files[name]
+                if candidate == base:
+                    continue
+                with zipfile.ZipFile(candidate) as archive:
+                    entries = archive.namelist()
+                if ("assets/aa/catalog.bin" in entries or "assets/aa/Android/catalog.bin" in entries
+                        or any(entry.startswith("assets/aa/Android/") and entry.endswith(".bundle")
+                               and not entry.endswith("/shared_monoscripts.bundle") for entry in entries)):
+                    asset_apks.append(candidate)
+            asset_hashes = [_sha256_file(path) for path in asset_apks]
+            if asset_hashes:
+                provenance["assetsSha256"] = asset_hashes
             if raw_output is not None:
                 raw_output = Path(raw_output)
                 if raw_output.exists() and any(raw_output.iterdir()):
@@ -245,6 +272,8 @@ def prepare(playfetch, package, locale, assembly, output, cache, *, scripts_spli
             args = ["dotnet", str(assembly), "apk-data", str(base), str(output)]
             if scripts_split and script is not None:
                 args.extend(("--scripts-apk", str(script)))
+            for asset_apk in asset_apks:
+                args.extend(("--asset-apk", str(asset_apk)))
             try:
                 subprocess.run(args, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
                                text=True, timeout=7200)
@@ -259,12 +288,14 @@ def prepare(playfetch, package, locale, assembly, output, cache, *, scripts_spli
         if (document.get("format") != 1 or derived.get("sha256") != provenance["baseSha256"]
                 or derived.get("bytes") != provenance["baseBytes"]
                 or derived.get("scriptsSha256") != provenance.get("scriptsSha256")
+                or derived.get("bootSha256", provenance["baseSha256"]) != provenance.get("bootSha256", provenance["baseSha256"])
+                or derived.get("assetsSha256", []) != provenance.get("assetsSha256", [])
                 or (script is not None and derived.get("bootSha256") != provenance["baseSha256"])):
             raise ApkDataError("C# APK-derived output does not match verified Playfetch APKs")
         (output / "source.json").write_text(json.dumps(dict(format=1, **provenance), sort_keys=True,
                                                          separators=(",", ":")))
-        if any(file.suffix.lower() in (".apk", ".apks") for file in output.rglob("*")):
-            raise ApkDataError("Raw APK must not be included in derived output")
+        if any(file.suffix.lower() in (".apk", ".apks", ".xapk", ".bundle", ".unity3d") for file in output.rglob("*")):
+            raise ApkDataError("Raw APK or bundle must not be included in derived output")
         print(f"[apk-data] stage=extract status=done version_code={provenance['versionCode']} "
               f"apk_sha256={provenance['baseSha256'][:12]} script_split={script is not None} "
               f"files={sum(file.is_file() for file in output.rglob('*'))}", file=sys.stderr, flush=True)
