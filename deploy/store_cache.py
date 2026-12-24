@@ -176,6 +176,18 @@ def _collect_meta_blobs(store: Path) -> list[str]:
                         for ref in (asset.get("files") or {}).values():
                             add_ref(ref)
 
+    deck_state = store / "state" / "deck"
+    if deck_state.is_dir():
+        for path in sorted(deck_state.rglob("*.json")):
+            if path.is_symlink() or not path.is_file():
+                continue
+            try:
+                doc = json.loads(path.read_bytes())
+            except (OSError, ValueError):
+                continue
+            if isinstance(doc, dict):
+                add_ref(doc.get("file"))
+
     return sorted(rel for rel in needed if not (store / rel).is_file())
 
 
@@ -292,6 +304,7 @@ def push(args: argparse.Namespace) -> None:
         "--ignore-existing",
         "--exclude=published/",
         "--exclude=tmp/",
+        "--exclude=state/player-build-fingerprint.json",
         "--info=stats2",
         "--rsync-path=store-push",
         "-e",
@@ -301,7 +314,23 @@ def push(args: argparse.Namespace) -> None:
     ]
     print(f"[store-cache] pushing immutable store objects to {args.host}", file=sys.stderr, flush=True)
     _run(immutable_cmd)
-    # Phase 2: push mutable pointers under published/ only after all referenced objects exist remotely.
+    # Phase 2: push mutable pointers under published/ (and mutable player fingerprint state)
+    # only after all referenced immutable objects exist remotely.
+    fingerprint = store / "state" / "player-build-fingerprint.json"
+    if fingerprint.is_file() and not fingerprint.is_symlink():
+        fp_cmd = [
+            "rsync",
+            "-rltp",
+            "--checksum",
+            "--info=stats2",
+            "--rsync-path=store-push",
+            "-e",
+            ssh,
+            str(fingerprint),
+            f"{args.user}@{args.host}:state/player-build-fingerprint.json",
+        ]
+        print(f"[store-cache] pushing player fingerprint state to {args.host}", file=sys.stderr, flush=True)
+        _run(fp_cmd)
     published = store / "published"
     if published.is_dir():
         ptr_cmd = [

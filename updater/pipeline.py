@@ -36,6 +36,7 @@ class Pipeline:
         self.metrics = Counter(conversions=0, base_hits=0, music_hits=0)
         self.failures = []
         self.planned = set()
+        self.prepared = None
 
     def cached(self, stage, identity, records):
         record = records.get(identity)
@@ -124,6 +125,7 @@ def run_pipelines(source, languages, pipelines, *, after_prepare=None):
         emit("pipeline.start", pipeline=pipeline.pub.collection)
         try:
             result = pipeline.prepare(source, languages)
+            pipeline.prepared = result
         except Exception as error:
             emit("pipeline.failed", pipeline=pipeline.pub.collection, stage="prepare",
                  error_type=type(error).__name__, elapsed_ms=int((time.monotonic() - started) * 1000))

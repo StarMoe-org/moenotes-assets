@@ -18,6 +18,11 @@ on:
         required: false
         default: true
         type: boolean
+      force_player:
+        description: "Force full player rebuild even when inputs are unchanged"
+        required: false
+        default: false
+        type: boolean
   repository_dispatch:
     types: [assets-release]
 
@@ -88,6 +93,9 @@ jobs:
           MOENOTES_ASSET_DEPLOY_KEY_B64: ${{ secrets.MOENOTES_ASSET_DEPLOY_KEY_B64 }}
           GITHUB_TOKEN: ${{ github.token }}
           INPUT_LANGUAGES: ${{ inputs.languages || 'zh-cn,zh-tw,en-us,ko-kr,ja-jp' }}
+          EVENT_NAME: ${{ github.event_name }}
+          CHANGED_REGIONS_JSON: ${{ toJSON(github.event.client_payload.changed_regions) }}
+          FORCE_PLAYER: ${{ inputs.force_player || false }}
           SKIP_PUBLISH: ${{ inputs.skip_publish || false }}
           INCLUDE_RECOGNITION: ${{ github.event_name != 'workflow_dispatch' || inputs.include_recognition }}
         run: |
@@ -145,6 +153,14 @@ jobs:
             --host "$MOENOTES_ASSET_DEPLOY_HOST" --user moenotes-assets-deploy \
             --identity "$KEY" --known-hosts "$KNOWN_HOSTS"
 
+          echo "=== Resolving selected languages (event=$EVENT_NAME) ==="
+          if [ "$EVENT_NAME" = "repository_dispatch" ]; then
+            INPUT_LANGUAGES="$("$PYTHON" -B -m deploy.workflow_routing --event "$EVENT_NAME" --changed-regions "$CHANGED_REGIONS_JSON")"
+          else
+            INPUT_LANGUAGES="$("$PYTHON" -B -m deploy.workflow_routing --event "$EVENT_NAME" --input-languages "$INPUT_LANGUAGES")"
+          fi
+          echo "Selected languages: $INPUT_LANGUAGES"
+
           echo "=== Step 3: Run incremental updater for selected languages ($INPUT_LANGUAGES) ==="
           IFS=',' read -ra LANGS <<< "$INPUT_LANGUAGES"
           for lang in "${LANGS[@]}"; do
@@ -170,16 +186,20 @@ jobs:
           fi
 
           echo "=== Step 4: Build combined player & pin root revision ==="
+          FORCE_PLAYER_ARGS=()
+          if [ "$FORCE_PLAYER" = "true" ]; then
+            FORCE_PLAYER_ARGS+=(--force-player)
+          fi
           if [ "$INCLUDE_RECOGNITION" = "true" ]; then
             "$PYTHON" -B -m updater --scope all --replay \
               --replay-engine "$WASM/replay" --recommend-engine "$WASM/recommend" \
-              --companions-source "$RECOGNITION" --skip-stories \
+              --companions-source "$RECOGNITION" --skip-stories "${FORCE_PLAYER_ARGS[@]}" \
               --config "$WORK/config.gha.toml" --store "$STORE" --master-root "$MASTER" \
               > "$WORK/updater-report.json"
           else
             "$PYTHON" -B -m updater --scope all --replay \
               --replay-engine "$WASM/replay" --recommend-engine "$WASM/recommend" \
-              --skip-stories \
+              --skip-stories "${FORCE_PLAYER_ARGS[@]}" \
               --config "$WORK/config.gha.toml" --store "$STORE" --master-root "$MASTER" \
               > "$WORK/updater-report.json"
           fi

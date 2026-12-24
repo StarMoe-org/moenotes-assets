@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import sys
 from contextlib import contextmanager
 from pathlib import Path
@@ -85,19 +86,34 @@ def _set_tree(root: Path, *, frozen: bool, owner: str | None, group: str | None,
     uid, gid, serve_gid = _identities(owner, group, serve_group)
     if frozen and (uid is not None or gid is not None or serve_gid is not None) and (not hasattr(os, "geteuid") or os.geteuid() != 0):
         raise RuntimeError("publisher must run as root to freeze immutable versions")
-    for path in files + directories + [root]:
-        if uid is not None or gid is not None or serve_gid is not None:
-            os.chown(path, 0 if frozen else (uid if uid is not None else -1),
-                     (serve_gid if serve_gid is not None else gid) if frozen else (gid if gid is not None else -1))
+    want_chown = uid is not None or gid is not None or serve_gid is not None
+    if frozen:
+        target_uid = 0 if want_chown else -1
+        target_gid = serve_gid if serve_gid is not None else (gid if gid is not None else -1)
+    else:
+        target_uid = uid if uid is not None else -1
+        target_gid = gid if gid is not None else -1
+
+    def fix_owner(path: Path, current: os.stat_result) -> None:
+        if not want_chown:
+            return
+        if ((target_uid != -1 and current.st_uid != target_uid)
+                or (target_gid != -1 and current.st_gid != target_gid)):
+            os.chown(path, target_uid, target_gid)
+
     for path in files:
-        if frozen:
-            # Hardlinked blobs shared with store-cache stay readable by both nginx (www-data) and store-pull.
-            shared = path.lstat().st_nlink > 1
-            path.chmod(0o444 if shared else 0o440)
-        else:
-            path.chmod(0o660)
+        current = path.lstat()
+        fix_owner(path, current)
+        # Hardlinked blobs shared with store-cache stay readable by both nginx (www-data) and store-pull.
+        mode = (0o444 if current.st_nlink > 1 else 0o440) if frozen else 0o660
+        if stat.S_IMODE(current.st_mode) != mode:
+            path.chmod(mode)
     for path in reversed(directories + [root]):
-        path.chmod(0o550 if frozen else 0o2770)
+        current = path.lstat()
+        fix_owner(path, current)
+        mode = 0o550 if frozen else 0o2770
+        if stat.S_IMODE(current.st_mode) != mode:
+            path.chmod(mode)
 
 
 def _discard_upload(staging: Path) -> None:
@@ -286,13 +302,89 @@ def _content_addressed_sha(path: Path) -> str | None:
     return None
 
 
-def _assemble_links(root: Path, staging: Path, store_cache: Path) -> tuple[int, dict[tuple[int, int], tuple[int, str]]]:
+def _read_links(staging: Path) -> dict:
     links_path = staging / LINKS_NAME
     if links_path.is_symlink() or not links_path.is_file():
         raise ManifestError("Missing delta links.json")
-    document = json.loads(links_path.read_bytes())
+    try:
+        document = json.loads(links_path.read_bytes())
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ManifestError("Invalid delta links.json") from error
     if not isinstance(document, dict) or document.get("format") != LINKS_FORMAT or not isinstance(document.get("links"), dict):
         raise ManifestError("Invalid delta links.json")
+    return document
+
+
+def _read_delta_build(staging: Path) -> tuple[bytes, dict]:
+    path = staging / "build.json"
+    if path.is_symlink() or not path.is_file():
+        raise ManifestError("Missing delta build.json")
+    try:
+        raw = path.read_bytes()
+        document = json.loads(raw)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ManifestError("Invalid delta build.json") from error
+    if not isinstance(document, dict) or not isinstance(document.get("siteRoot"), str) or not document["siteRoot"]:
+        raise ManifestError("Invalid delta build.json")
+    try:
+        _safe_path(document["siteRoot"])
+    except ManifestError as error:
+        raise ManifestError("Invalid delta build.json") from error
+    return raw, document
+
+
+def _unchanged_delta(root: Path, staging: Path, current: dict, links_document: dict,
+                     build_bytes: bytes, files: list[Path]) -> bool:
+    version = root / current["version_path"]
+    if version.is_symlink() or not version.is_dir():
+        return False
+    old_build = version / "build.json"
+    if old_build.is_symlink() or not old_build.is_file():
+        return False
+    try:
+        if old_build.read_bytes() != build_bytes:
+            return False
+    except OSError:
+        return False
+    nonlinks = []
+    for path in files:
+        relative = path.relative_to(staging).as_posix()
+        if relative == LINKS_NAME:
+            continue
+        old_path = version.joinpath(*relative.split("/"))
+        if old_path.is_symlink() or not old_path.is_file():
+            return False
+        try:
+            if old_path.read_bytes() != path.read_bytes():
+                return False
+        except OSError:
+            return False
+        nonlinks.append(relative)
+    links = links_document["links"]
+    if len(links) + len(nonlinks) != current["file_count"]:
+        return False
+    site_root = json.loads(build_bytes)["siteRoot"]
+    index_relative = f"{site_root}/index.json"
+    if index_relative in nonlinks:
+        try:
+            index = json.loads((staging.joinpath(*index_relative.split("/"))).read_bytes())
+            file_hashes = index.get("files") if isinstance(index, dict) else None
+            if not isinstance(file_hashes, dict):
+                return False
+            expected = {f"{site_root}/{name}" for name in file_hashes}
+            actual_links = set(links)
+            if actual_links != expected - set(nonlinks):
+                return False
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, TypeError):
+            return False
+    return True
+
+
+def _assemble_links(root: Path, staging: Path, store_cache: Path, *,
+                    document: dict | None = None) -> tuple[int, dict[tuple[int, int], tuple[int, str]]]:
+    links_path = staging / LINKS_NAME
+    if document is None:
+        document = _read_links(staging)
     store_root = store_cache.resolve()
     staging_root = staging.resolve()
     linked = 0
@@ -338,7 +430,16 @@ def publish_delta(args: argparse.Namespace) -> dict:
         if not _version_directory(staging):
             raise RuntimeError("missing staged delta release")
         _remove_store_lock(staging)
-        linked, inode_cache = _assemble_links(root, staging, store_cache)
+        links_document = _read_links(staging)
+        build_bytes, _ = _read_delta_build(staging)
+        current = read_current(root)
+        if current is not None:
+            _, staged_files = _tree(staging)
+            if _unchanged_delta(root, staging, current, links_document, build_bytes, staged_files):
+                _discard_upload(staging)
+                return {"published": False, "unchanged": True, "revision": current["revision"],
+                        "generation": current["generation"], "linked_files": 0, "removed": []}
+        linked, inode_cache = _assemble_links(root, staging, store_cache, document=links_document)
         manifest = write_manifest(
             staging,
             source=args.source or "delta",

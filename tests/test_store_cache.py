@@ -105,6 +105,36 @@ class StoreCacheRecognitionTests(unittest.TestCase):
         self.assertEqual(file_lists, [expected])
         self.assertTrue(any(item.startswith("--files-from=") for item in commands[1]))
 
+    def test_collect_meta_blobs_includes_deck_state_checkpoints(self):
+        deck_payload = b'{"charts":[]}'
+        deck_sha = digest(deck_payload)
+        write(self.root, f"state/deck/{'a' * 64}.json", json.dumps({
+            "identity": "a" * 64,
+            "file": {"sha256": deck_sha, "bytes": len(deck_payload), "media_type": "application/json"},
+        }).encode())
+        expected = f"store/{deck_sha[:2]}/{deck_sha}.json"
+        self.assertEqual(store_cache._collect_meta_blobs(self.root), [expected])
+        write(self.root, expected, deck_payload)
+        self.assertEqual(store_cache._collect_meta_blobs(self.root), [])
+
+    def test_push_syncs_player_fingerprint_in_phase_two_without_ignore_existing(self):
+        write(self.root, "state/player-build-fingerprint.json", b'{"format":"moenotes.player-fingerprint/1"}')
+        write(self.root, "published/root/current.json", b'{"revision":"' + b"a" * 64 + b'"}')
+        commands = []
+        args = argparse.Namespace(command="push", store=self.root, host="example.test",
+                                  user="moenotes-assets-deploy", port=22,
+                                  identity=Path("identity"), known_hosts=Path("known_hosts"))
+        with patch.object(store_cache, "_run", commands.append):
+            store_cache.push(args)
+        self.assertEqual(len(commands), 3)
+        self.assertIn("--ignore-existing", commands[0])
+        self.assertIn("--exclude=state/player-build-fingerprint.json", commands[0])
+        self.assertNotIn("--ignore-existing", commands[1])
+        self.assertIn("--checksum", commands[1])
+        self.assertTrue(commands[1][-1].endswith(":state/player-build-fingerprint.json"))
+        self.assertNotIn("--ignore-existing", commands[2])
+        self.assertIn("--checksum", commands[2])
+
 
 if __name__ == "__main__":
     unittest.main()
