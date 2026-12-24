@@ -13,6 +13,11 @@ on:
         required: false
         default: false
         type: boolean
+      include_recognition:
+        description: "Build and merge the card screenshot recognition companion bundle"
+        required: false
+        default: true
+        type: boolean
   repository_dispatch:
     types: [assets-release]
 
@@ -69,7 +74,7 @@ jobs:
           export PATH="$HOME/.local/bin:$PATH"
           uv python install 3.13
           uv venv --python 3.13 "$RUNNER_TEMP/venv"
-          uv pip install --python "$RUNNER_TEMP/venv/bin/python" -r updater/requirements.txt
+          uv pip install --python "$RUNNER_TEMP/venv/bin/python" -r updater/requirements.txt -r deploy/requirements-recognition.txt
           echo "MOENOTES_UPDATER_PYTHON=$RUNNER_TEMP/venv/bin/python" >> "$GITHUB_ENV"
 
       - name: Build MoenotesAssets CLI
@@ -84,6 +89,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           INPUT_LANGUAGES: ${{ inputs.languages || 'zh-cn,zh-tw,en-us,ko-kr,ja-jp' }}
           SKIP_PUBLISH: ${{ inputs.skip_publish || false }}
+          INCLUDE_RECOGNITION: ${{ github.event_name != 'workflow_dispatch' || inputs.include_recognition }}
         run: |
           set -euo pipefail
           : "${MOENOTES_JP_VERSION_BROKER_TOKEN:?Missing GitHub secret MOENOTES_JP_VERSION_BROKER_TOKEN}"
@@ -94,6 +100,9 @@ jobs:
           MASTER="$WORK/masterdata"
           APK_DATA="$WORK/apk-data"
           PRODUCERS="$WORK/producers"
+          WASM="$WORK/wasm"
+          RECOGNITION="$WORK/recognition"
+          CACHE="$WORK/cache"
           DELTA="$WORK/delta-site"
           KEY="$WORK/deploy_ed25519"
           KNOWN_HOSTS="$WORK/known_hosts"
@@ -113,7 +122,7 @@ jobs:
 
           PYTHON="$MOENOTES_UPDATER_PYTHON"
 
-          echo "=== Step 1: Prepare MasterData, prebuilt APK data, and player producer ==="
+          echo "=== Step 1: Prepare MasterData, prebuilt APK data, player producer, and WASM engines ==="
           "$PYTHON" -B -m deploy.prepare_masterdata --root "$MASTER"
           "$PYTHON" -B -m deploy.fetch_apk_data fetch \
             --repo "${GITHUB_REPOSITORY}" \
@@ -123,14 +132,16 @@ jobs:
             --root "$PRODUCERS" \
             --player-repository "$MOENOTES_PLAYER_REPOSITORY" \
             --player-ref "$MOENOTES_PLAYER_REF" > "$WORK/producers.json"
+          "$PYTHON" -B -m deploy.prepare_deck_wasm --output "$WASM" --cache "$CACHE" > "$WORK/wasm.json"
 
           export MOENOTES_PLAYER_MASTER_ROOT="$MASTER"
           export MOENOTES_PLAYER_APK_DATA="$APK_DATA"
           export MOENOTES_PLAYER_SOURCE="$PRODUCERS/player"
           export MOENOTES_PLAYER_COMMIT="$("$PYTHON" -B -c 'import json,sys; print(json.load(open(sys.argv[1]))["player_commit"])' "$WORK/producers.json")"
 
-          echo "=== Step 2: Pull lightweight store metadata (~350 MB) from $MOENOTES_ASSET_DEPLOY_HOST ==="
+          echo "=== Step 2: Pull lightweight store metadata (~350 MB) and recognition thumbnails from $MOENOTES_ASSET_DEPLOY_HOST ==="
           "$PYTHON" -B -m deploy.store_cache pull-meta --store "$STORE" \
+            --include-recognition-thumbs \
             --host "$MOENOTES_ASSET_DEPLOY_HOST" --user moenotes-assets-deploy \
             --identity "$KEY" --known-hosts "$KNOWN_HOSTS"
 
@@ -141,6 +152,7 @@ jobs:
             [ -z "$lang" ] && continue
             echo "--- Updating language=$lang ---"
             "$PYTHON" -B -m updater --scope all --language "$lang" --replay \
+              --replay-engine "$WASM/replay" --recommend-engine "$WASM/recommend" \
               --skip-stories --skip-player --config "$WORK/config.gha.toml" \
               --store "$STORE" --master-root "$MASTER"
             "$PYTHON" -B -m deploy.store_cache push --store "$STORE" \
@@ -148,10 +160,29 @@ jobs:
               --identity "$KEY" --known-hosts "$KNOWN_HOSTS"
           done
 
+          echo "=== Step 3b: Build the screenshot recognition companion bundle from local master + store ==="
+          if [ "$INCLUDE_RECOGNITION" = "true" ]; then
+            "$PYTHON" -B -m deploy.prepare_recognition \
+              --master-root "$MASTER" --store "$STORE" \
+              --output "$RECOGNITION" --cache "$CACHE" > "$WORK/recognition.json"
+          else
+            echo "include_recognition=false; skipping preparation."
+          fi
+
           echo "=== Step 4: Build combined player & pin root revision ==="
-          "$PYTHON" -B -m updater --scope all --replay --skip-stories \
-            --config "$WORK/config.gha.toml" --store "$STORE" --master-root "$MASTER" \
-            > "$WORK/updater-report.json"
+          if [ "$INCLUDE_RECOGNITION" = "true" ]; then
+            "$PYTHON" -B -m updater --scope all --replay \
+              --replay-engine "$WASM/replay" --recommend-engine "$WASM/recommend" \
+              --companions-source "$RECOGNITION" --skip-stories \
+              --config "$WORK/config.gha.toml" --store "$STORE" --master-root "$MASTER" \
+              > "$WORK/updater-report.json"
+          else
+            "$PYTHON" -B -m updater --scope all --replay \
+              --replay-engine "$WASM/replay" --recommend-engine "$WASM/recommend" \
+              --skip-stories \
+              --config "$WORK/config.gha.toml" --store "$STORE" --master-root "$MASTER" \
+              > "$WORK/updater-report.json"
+          fi
           PLAYER_REVISION="$("$PYTHON" -B -c 'import json,sys; print(json.load(open(sys.argv[1]))["player_revision"])' "$WORK/updater-report.json")"
           COMPANIONS_REVISION="$("$PYTHON" -B -c 'import json,sys; print(json.load(open(sys.argv[1]))["companions_revision"])' "$WORK/updater-report.json")"
           "$PYTHON" -B -m updater.release --store "$STORE" --no-verify-blobs \

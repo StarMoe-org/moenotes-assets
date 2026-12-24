@@ -36,6 +36,8 @@ def main():
     parser.add_argument("--replay", action="store_true", help="Build replay and deck data (implies --deck --bgm)")
     parser.add_argument("--replay-engine", type=Path, help="Matching WASM replay package for --replay")
     parser.add_argument("--recommend-engine", type=Path, help="Matching WASM recommendation package for --replay-engine")
+    parser.add_argument("--companions-source", type=Path, action="append",
+                        help="Repeatable independently verified local companion closure merged into the player's companions")
     parser.add_argument("--bgm", action="store_true", help="Read actual BGM lengths from cue sheets (scores/all)")
     parser.add_argument("--deck", action="store_true", help="Measure chart expectations and replay seeds (scores/all)")
     parser.add_argument("--gekisou-aptitude", action="store_true", help="Also measure Gekisou aptitude with --deck")
@@ -61,6 +63,8 @@ def main():
         parser.error("--scope assets requires --asset and vice versa")
     if args.scope != "all" and (args.skip_stories or args.skip_player):
         parser.error("--skip-stories and --skip-player need --scope all")
+    if args.companions_source and (args.scope != "all" or args.skip_player):
+        parser.error("--companions-source needs a player build (--scope all without --skip-player)")
     if args.scope == "all" and not args.skip_player:
         if args.language and set(args.language) != SOURCES.keys():
             parser.error("Player build requires all five languages; use --skip-player for a language-only build")
@@ -123,7 +127,8 @@ def main():
                 parser.error("--scope all requires pinned MOENOTES_PLAYER_SOURCE and MOENOTES_PLAYER_COMMIT")
             def after_prepare(source):
                 player = build_player(source, store, apk_data, player_source, player_commit,
-                                      skip_stories=args.skip_stories)
+                                      skip_stories=args.skip_stories,
+                                      extra_companions=args.companions_source or ())
                 return dict(player_revision=player["revision"], companions_revision=player["companions_revision"],
                             player_charts=player["charts"], player_models=player["models"], player_apk_data=player["apk_data"],
                             player_stories=player["stories"], player_story_models=player["story_models"])
