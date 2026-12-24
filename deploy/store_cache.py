@@ -293,9 +293,9 @@ def _companion_metadata_selected(name: str, size: int | None) -> bool:
         if suffix not in {"json", "glsl", "txt", "css", "js", "mjs", "map", "svg"}:
             return False
         return size is None or size <= 2_000_000
-    if name in {"stories.json", "models.json", "charts.json", "build.json", "recognition/current.json"}:
+    if rel in {"stories.json", "models.json", "charts.json"} or name in {"build.json", "recognition/current.json"}:
         return True
-    if name.startswith(("stories/", "models/", "songs/")):
+    if rel.startswith(("stories/", "models/")) or name.startswith("songs/"):
         return True
     if suffix in _HEAVY_COMPANION_SUFFIXES:
         return False
