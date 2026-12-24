@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import sys
 from contextlib import contextmanager
@@ -145,8 +146,10 @@ def _publish_lock(root: Path):
                 fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
-def _summary(root: Path, args: argparse.Namespace, revision: str) -> dict:
-    return validate_release(root, expected_revision=revision, max_files=args.max_files, max_bytes=args.max_bytes)
+def _summary(root: Path, args: argparse.Namespace, revision: str,
+             *, inode_cache: dict[tuple[int, int], tuple[int, str]] | None = None) -> dict:
+    return validate_release(root, expected_revision=revision, max_files=args.max_files,
+                            max_bytes=args.max_bytes, inode_cache=inode_cache)
 
 
 def _repair_failed_upload(staging: Path, error: BaseException) -> None:
@@ -213,13 +216,14 @@ def _version_directory(path: Path) -> bool:
     return True
 
 
-def _publish_locked(root: Path, revision: str, args: argparse.Namespace) -> dict:
+def _publish_locked(root: Path, revision: str, args: argparse.Namespace,
+                    *, inode_cache: dict[tuple[int, int], tuple[int, str]] | None = None) -> dict:
     current = read_current(root)
     staging = root / "incoming" / revision
     version = root / RELEASES_NAME / revision
     upload_frozen = False
     if _version_directory(version):
-        summary = _summary(version, args, revision)
+        summary = _summary(version, args, revision, inode_cache=inode_cache)
         if _version_directory(staging):
             _discard_upload(staging)
     else:
@@ -230,7 +234,7 @@ def _publish_locked(root: Path, revision: str, args: argparse.Namespace) -> dict
             upload_frozen = True
             _set_tree(staging, frozen=True, owner=args.upload_owner, group=args.upload_group,
                       serve_group=args.serve_group)
-            summary = _summary(staging, args, revision)
+            summary = _summary(staging, args, revision, inode_cache=inode_cache)
             os.replace(staging, version)
             upload_frozen = False
             _fsync_directory(root / RELEASES_NAME)
@@ -272,7 +276,17 @@ def _staging_id(value: str) -> str:
     return value
 
 
-def _assemble_links(root: Path, staging: Path, store_cache: Path) -> int:
+_CONTENT_ADDRESSED_NAME = re.compile(r"([0-9a-f]{64})(?:\.[a-z0-9]+(?:\.[a-z0-9]+)?)?")
+
+
+def _content_addressed_sha(path: Path) -> str | None:
+    match = _CONTENT_ADDRESSED_NAME.fullmatch(path.name)
+    if match and path.parent.name == match.group(1)[:2]:
+        return match.group(1)
+    return None
+
+
+def _assemble_links(root: Path, staging: Path, store_cache: Path) -> tuple[int, dict[tuple[int, int], tuple[int, str]]]:
     links_path = staging / LINKS_NAME
     if links_path.is_symlink() or not links_path.is_file():
         raise ManifestError("Missing delta links.json")
@@ -282,6 +296,7 @@ def _assemble_links(root: Path, staging: Path, store_cache: Path) -> int:
     store_root = store_cache.resolve()
     staging_root = staging.resolve()
     linked = 0
+    inode_cache: dict[tuple[int, int], tuple[int, str]] = {}
     for dest_rel, src_rel in sorted(document["links"].items()):
         dest_clean = _safe_path(dest_rel)
         src_clean = _safe_path(src_rel)
@@ -294,17 +309,22 @@ def _assemble_links(root: Path, staging: Path, store_cache: Path) -> int:
         if not dst.resolve().is_relative_to(staging_root):
             raise ManifestError(f"Delta link destination escapes staging: {dest_clean}")
         dst.parent.mkdir(parents=True, exist_ok=True)
+        src_stat = src.stat()
+        sha = _content_addressed_sha(src)
+        if sha is not None and src_stat.st_ino != 0:
+            inode_cache[(src_stat.st_dev, src_stat.st_ino)] = (src_stat.st_size, sha)
         if dst.exists():
             if dst.is_symlink() or not dst.is_file():
                 raise ManifestError(f"Unexpected existing target at delta link: {dest_clean}")
-            if dst.stat().st_ino != src.stat().st_ino or dst.stat().st_dev != src.stat().st_dev:
+            dst_stat = dst.stat()
+            if dst_stat.st_ino != src_stat.st_ino or dst_stat.st_dev != src_stat.st_dev:
                 raise ManifestError(f"Conflicting file at delta link: {dest_clean}")
             continue
         os.link(src, dst)
         linked += 1
     links_path.chmod(0o660)
     links_path.unlink()
-    return linked
+    return linked, inode_cache
 
 
 def publish_delta(args: argparse.Namespace) -> dict:
@@ -318,13 +338,14 @@ def publish_delta(args: argparse.Namespace) -> dict:
         if not _version_directory(staging):
             raise RuntimeError("missing staged delta release")
         _remove_store_lock(staging)
-        linked = _assemble_links(root, staging, store_cache)
+        linked, inode_cache = _assemble_links(root, staging, store_cache)
         manifest = write_manifest(
             staging,
             source=args.source or "delta",
             entrypoint="build.json",
             max_files=args.max_files,
             max_bytes=args.max_bytes,
+            inode_cache=inode_cache,
         )
         revision = manifest["revision"]
         target_staging = root / "incoming" / revision
@@ -332,7 +353,7 @@ def publish_delta(args: argparse.Namespace) -> dict:
             if _version_directory(target_staging):
                 _discard_upload(target_staging)
             os.replace(staging, target_staging)
-        result = _publish_locked(root, revision, args)
+        result = _publish_locked(root, revision, args, inode_cache=inode_cache)
         result["linked_files"] = linked
         return result
 

@@ -200,13 +200,14 @@ def _validate_manifest_document(document: object) -> dict:
 
 
 def build_manifest(root: Path, *, source: str = "combined", entrypoint: str = "build.json",
-                   max_files: int | None = None, max_bytes: int | None = None) -> dict:
+                   max_files: int | None = None, max_bytes: int | None = None,
+                   inode_cache: dict[tuple[int, int], tuple[int, str]] | None = None) -> dict:
     entrypoint = _safe_path(entrypoint)
     files = []
     total_bytes = 0
-    inode_cache: dict[tuple[int, int], tuple[int, str]] = {}
+    cache = inode_cache if inode_cache is not None else {}
     for relative, path in _iter_files(root):
-        size, checksum = _hash_file(path, inode_cache)
+        size, checksum = _hash_file(path, cache)
         files.append({"path": relative, "bytes": size, "sha256": checksum})
         total_bytes += size
         if max_files is not None and len(files) > max_files:
@@ -229,8 +230,10 @@ def build_manifest(root: Path, *, source: str = "combined", entrypoint: str = "b
 
 
 def write_manifest(root: Path, *, source: str = "combined", entrypoint: str = "build.json",
-                   max_files: int | None = None, max_bytes: int | None = None) -> dict:
-    document = build_manifest(root, source=source, entrypoint=entrypoint, max_files=max_files, max_bytes=max_bytes)
+                   max_files: int | None = None, max_bytes: int | None = None,
+                   inode_cache: dict[tuple[int, int], tuple[int, str]] | None = None) -> dict:
+    document = build_manifest(root, source=source, entrypoint=entrypoint, max_files=max_files,
+                              max_bytes=max_bytes, inode_cache=inode_cache)
     _atomic_write(root / MANIFEST_NAME, encode(document))
     return document
 
@@ -249,7 +252,8 @@ def read_manifest(root: Path) -> dict:
 
 
 def validate_release(root: Path, *, expected_revision: str | None = None, max_files: int | None = None,
-                     max_bytes: int | None = None) -> dict:
+                     max_bytes: int | None = None,
+                     inode_cache: dict[tuple[int, int], tuple[int, str]] | None = None) -> dict:
     root = root.absolute()
     document = read_manifest(root)
     revision = document["revision"]
@@ -271,9 +275,9 @@ def validate_release(root: Path, *, expected_revision: str | None = None, max_fi
         raise ManifestError(f"Missing release file: {missing[0]}")
     if extra:
         raise ManifestError(f"Unexpected release file: {extra[0]}")
-    inode_cache: dict[tuple[int, int], tuple[int, str]] = {}
+    cache = inode_cache if inode_cache is not None else {}
     for path, item in expected.items():
-        size, checksum = _hash_file(actual[path], inode_cache)
+        size, checksum = _hash_file(actual[path], cache)
         if size != item["bytes"] or checksum != item["sha256"]:
             raise ManifestError(f"Release file checksum mismatch: {path}")
     return {

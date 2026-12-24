@@ -43,7 +43,14 @@ def _run(command: list[str], *, quiet: bool = False) -> subprocess.CompletedProc
 
 
 def _ssh_base(args: argparse.Namespace) -> list[str]:
-    command = ["ssh", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=yes"]
+    command = [
+        "ssh",
+        "-o", "BatchMode=yes",
+        "-o", "IdentitiesOnly=yes",
+        "-o", "StrictHostKeyChecking=yes",
+        "-o", "ServerAliveInterval=30",
+        "-o", "ServerAliveCountMax=6",
+    ]
     if args.identity:
         command += ["-i", str(args.identity)]
     if args.known_hosts:

@@ -122,10 +122,14 @@ class RemotePublicationTests(unittest.TestCase):
         self.assertEqual(read_current(self.root)["generation"], 3)
 
     def test_publish_delta_hardlinks_store_blobs_and_publishes_atomically(self):
+        import hashlib
         store_cache = self.root / "store-cache"
-        blob_path = store_cache / "store" / "ab" / ("ab" * 32 + ".png")
+        payload = b"png-bytes"
+        sha = hashlib.sha256(payload).hexdigest()
+        rel_blob = f"store/{sha[:2]}/{sha}.png"
+        blob_path = store_cache / rel_blob
         blob_path.parent.mkdir(parents=True, exist_ok=True)
-        blob_path.write_bytes(b"png-bytes")
+        blob_path.write_bytes(payload)
 
         staging_id = "0123456789abcdef0123456789abcdef"
         staging = self.root / "incoming" / staging_id
@@ -134,8 +138,8 @@ class RemotePublicationTests(unittest.TestCase):
         (staging / "links.json").write_text(json.dumps({
             "format": "moenotes.site-links/1",
             "links": {
-                "versions/v1/zh-Hans/Image/a.png": f"store/ab/{'ab' * 32}.png",
-                "versions/v1/zh-Hant/Image/a.png": f"store/ab/{'ab' * 32}.png",
+                "versions/v1/zh-Hans/Image/a.png": rel_blob,
+                "versions/v1/zh-Hant/Image/a.png": rel_blob,
             },
         }), encoding="utf-8")
 
