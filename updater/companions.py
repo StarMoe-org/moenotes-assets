@@ -98,6 +98,8 @@ _ALLOWED_URL_EXACT = frozenset({
     b"https://assets.bdon.moe",
     b"https://storage.bdon.moe",
     b"https://storage-2.pjsk.moe",
+    # Documentation link embedded in the exact-pinned MIT ONNX Runtime Web glue (RECOGNITION_PINS).
+    b"https://web.dev/cross-origin-isolation-guide/",
 })
 
 # Exact recognition-runtime.json /2 dependency closure. The runtime entries are
@@ -790,10 +792,17 @@ class _Closure:
             tables = _object(source["tables"], "gallery table hashes")
             if not isinstance(source["region"], str) or not source["region"] or not isinstance(source["masterVersion"], str) or not source["masterVersion"]:
                 raise CompanionError("Invalid gallery catalog source")
-            for table, sha in tables.items():
+            for table, record in tables.items():
                 if not isinstance(table, str) or not table.startswith("Master"):
                     raise CompanionError("Invalid gallery catalog table")
-                checked_hash(sha)
+                # The nnnotes gallery carries {sha256, bytes} per table; the original synthetic
+                # contract used a bare SHA-256 string. Both are validated strictly.
+                if isinstance(record, str):
+                    checked_hash(record)
+                else:
+                    entry = _object(record, "gallery table record", ("sha256", "bytes"), exact=True)
+                    checked_hash(entry["sha256"])
+                    _integer(entry["bytes"], "gallery table bytes", 1, MAX_TOTAL_BYTES)
         cards = gallery["cards"]
         if not isinstance(cards, list):
             raise CompanionError("Gallery cards are missing")
@@ -812,7 +821,22 @@ class _Closure:
             if not isinstance(art["assetPath"], str) or "://" in art["assetPath"] or ".." in art["assetPath"] or not isinstance(art["reference"], list):
                 raise CompanionError("Unsafe gallery artwork metadata")
             for step in art["reference"]:
-                if not isinstance(step, dict) or "box" not in step or "size" not in step or "filter" not in step:
+                # nnnotes' Member reference has a fitted first step and a box-less bilinear second step.
+                if (not isinstance(step, dict) or "size" not in step or "filter" not in step
+                        or set(step) - {"box", "size", "filter"}):
+                    raise CompanionError("Invalid gallery artwork reference")
+                size = step["size"]
+                if (not isinstance(size, list) or len(size) != 2
+                        or any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v <= 0
+                               for v in size)):
+                    raise CompanionError("Invalid gallery artwork reference")
+                if "box" in step:
+                    box = step["box"]
+                    if (not isinstance(box, list) or len(box) != 4
+                            or any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v)
+                                   for v in box)):
+                        raise CompanionError("Invalid gallery artwork reference")
+                if not isinstance(step["filter"], str) or not step["filter"]:
                     raise CompanionError("Invalid gallery artwork reference")
             ids.add(key)
         for kind, section in embeddings.items():

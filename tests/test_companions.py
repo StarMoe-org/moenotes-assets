@@ -14,7 +14,7 @@ from unittest.mock import patch
 from deploy.prepare_sites import locked_source, main, prepare
 from updater import companions
 from updater.companions import CompanionError
-from updater.publication import ROOT, digest, encode, version_key
+from updater.publication import ROOT, IntegrityError, digest, encode, version_key
 from updater.storage import Conflict, LocalStore
 
 
@@ -135,7 +135,7 @@ def recognition_tree(root, mutate=None, mutate_models=None):
         buffer["shape"] = [1, 1]
         gallery["embeddings"][kind] = dict(cards=[i], dimension=1, buffer=buffer,
                                             encoder=encoders[kind])
-    gallery["galleryId"] = digest(encode(gallery))
+    gallery["galleryId"] = digest(encode({k: v for k, v in gallery.items() if k != "galleryId"}))
     add("models/manifest.json", encode(models), "json", "application/json")
     add("gallery/manifest.json", encode(gallery), "json", "application/json")
     bundle = dict(format="moenotes.recognition-bundle/2", inputsSha256=digest(b"inputs"), previous=None,
@@ -835,6 +835,81 @@ class CompanionTests(unittest.TestCase):
             self.assertEqual(companions.restore(self.store, rev), (hashes, metadata))
         self.assertEqual(metadata["counts"], {"recognition": 1, "recognition_member": 1, "recognition_snap": 1})
         self.assertEqual(metadata["roots"], ["recognition/current.json"])
+
+    def test_recognition_accepts_nnnotes_catalog_table_records_and_reference_steps(self):
+        pins, _ = recognition_tree(self.source)
+
+        def rebuild(mutate):
+            pointer = json.loads((self.source / "recognition/current.json").read_bytes())
+            bundle_path = self.source / f"assets/{pointer['bundle']['sha256']}.json"
+            bundle = json.loads(bundle_path.read_bytes())
+            gallery_record = bundle["files"]["gallery/manifest.json"]
+            gallery_path = self.source / gallery_record["path"]
+            gallery = json.loads(gallery_path.read_bytes())
+            mutate(gallery)
+            gallery["galleryId"] = digest(encode({k: v for k, v in gallery.items() if k != "galleryId"}))
+            raw_gallery = encode(gallery)
+            new_gallery_path = f"assets/{digest(raw_gallery)}.json"
+            write(self.source, new_gallery_path, raw_gallery)
+            if new_gallery_path != gallery_record["path"]:
+                (self.source / gallery_record["path"]).unlink()
+            bundle["files"]["gallery/manifest.json"] = {
+                "path": new_gallery_path, "sha256": digest(raw_gallery), "bytes": len(raw_gallery),
+                "contentType": "application/json"}
+            raw_bundle = encode(bundle)
+            new_bundle_path = self.source / f"assets/{digest(raw_bundle)}.json"
+            if new_bundle_path != bundle_path:
+                bundle_path.unlink()
+            new_bundle_path.write_bytes(raw_bundle)
+            pointer["bundle"] = {"sha256": digest(raw_bundle), "bytes": len(raw_bundle)}
+            write(self.source, "recognition/current.json", encode(pointer))
+
+        rebuild(lambda gallery: (
+            gallery["catalog"][0].update(tables={"MasterCharacter": {"sha256": digest(b"table"), "bytes": 5}}),
+            [card["art"].update(reference=[{"size": [2, 2], "filter": "lanczos"},
+                                            {"size": [1, 1], "filter": "bilinear"}])
+             for card in gallery["cards"]]))
+        with synthetic_pins(pins):
+            hashes, metadata = companions.verify(self.source)
+        self.assertEqual(metadata["counts"]["recognition_member"], 1)
+        self.assertTrue(hashes)
+
+        for mutate in (
+            lambda gallery: gallery["catalog"][0].update(tables={"MasterCharacter": {"sha256": digest(b"t"), "bytes": 0}}),
+            lambda gallery: gallery["catalog"][0].update(tables={"MasterCharacter": {"sha256": digest(b"t")}}),
+            lambda gallery: gallery["catalog"][0].update(tables={"MasterCharacter": {"sha256": "A" * 64, "bytes": 1}}),
+            lambda gallery: gallery["cards"][0]["art"].update(reference=[{"size": [1, 1]}]),
+            lambda gallery: gallery["cards"][0]["art"].update(reference=[{"size": [1, 1], "filter": "x", "extra": 1}]),
+            lambda gallery: gallery["cards"][0]["art"].update(reference=[{"box": [0, 0, 1, 1], "size": [0, 1], "filter": "x"}]),
+        ):
+            with tempfile.TemporaryDirectory(dir=self.base) as temp:
+                root = Path(temp)
+                local_pins, _ = recognition_tree(root)
+                pointer = json.loads((root / "recognition/current.json").read_bytes())
+                bundle_path = root / f"assets/{pointer['bundle']['sha256']}.json"
+                bundle = json.loads(bundle_path.read_bytes())
+                gallery_record = bundle["files"]["gallery/manifest.json"]
+                gallery_path = root / gallery_record["path"]
+                gallery = json.loads(gallery_path.read_bytes())
+                mutate(gallery)
+                gallery["galleryId"] = digest(encode({k: v for k, v in gallery.items() if k != "galleryId"}))
+                raw_gallery = encode(gallery)
+                new_gallery_path = f"assets/{digest(raw_gallery)}.json"
+                write(root, new_gallery_path, raw_gallery)
+                if new_gallery_path != gallery_record["path"]:
+                    (root / gallery_record["path"]).unlink()
+                bundle["files"]["gallery/manifest.json"] = {
+                    "path": new_gallery_path, "sha256": digest(raw_gallery), "bytes": len(raw_gallery),
+                    "contentType": "application/json"}
+                raw_bundle = encode(bundle)
+                new_bundle_path = root / f"assets/{digest(raw_bundle)}.json"
+                if new_bundle_path != bundle_path:
+                    bundle_path.unlink()
+                new_bundle_path.write_bytes(raw_bundle)
+                pointer["bundle"] = {"sha256": digest(raw_bundle), "bytes": len(raw_bundle)}
+                write(root, "recognition/current.json", encode(pointer))
+                with synthetic_pins(local_pins), self.assertRaises((CompanionError, IntegrityError)):
+                    companions.verify(root)
 
     def test_arbitrary_runtime_is_rejected_despite_self_consistent_hashes(self):
         recognition_tree(self.source)
