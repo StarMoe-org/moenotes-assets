@@ -24,7 +24,7 @@ public sealed class ApkSplitTests
     }
 
     // Real Unity serialization, with no game data: one script, two materials and an empty shader.
-    static (byte[] Scripts, byte[] Boot) Bundles()
+    internal static (byte[] Scripts, byte[] Boot) Bundles()
     {
         var manager = Worker.Manager(new Config());
         try
