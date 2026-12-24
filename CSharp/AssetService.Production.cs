@@ -183,14 +183,70 @@ public sealed partial class AssetService
             ? new($"{stage}/{nested.Stage}", cause) : new(stage, error);
     }
 
-    private async Task<object> BuildProductionPlayer(IReadOnlyDictionary<(string Region, string Locale), Snapshot> pinned, bool skipStories)
+    private async Task<List<PlayerStoryDocument>> BuildProductionStoryDocuments(IReadOnlyList<ChartSource> sources,
+        PlayerStoryPlan[] storyPlans, PlayerApk international, PlayerApk japan, CancellationToken token)
     {
+        var settings = new Dictionary<string, StorySettings>(StringComparer.Ordinal);
+        foreach (var source in sources)
+            settings.Add(source.Snapshot.Id, await LoadStorySettings(source, source.Region == "jp" ? japan : international, token));
+        var storyDocuments = new List<PlayerStoryDocument>(storyPlans.Length);
+        await Parallel.ForEachAsync(storyPlans, new ParallelOptions { MaxDegreeOfParallelism = Config.Workers, CancellationToken = token }, async (plan, ct) =>
+        {
+            try
+            {
+                var document = await BuildPlayerStoryDocument(plan, settings[plan.Source.Snapshot.Id], ct);
+                lock (storyDocuments) storyDocuments.Add(document);
+            }
+            catch (Exception error) when (!ct.IsCancellationRequested) { throw PlayerFailure(plan.Source, $"story/{plan.AdvId}", error); }
+        });
+        return [.. await BuildProductionStoryRuntimes(storyDocuments, settings, token)];
+    }
+
+    private async Task<PlayerModel[]> BuildSelectedStoryModels(IReadOnlyList<ChartSource> sources,
+        IReadOnlyCollection<string> addresses, PlayerApk apk,
+        IReadOnlyDictionary<string, Dictionary<string, JsonObject>> names, CancellationToken token)
+    {
+        if (addresses.Count == 0) return [];
+        var selected = sources.SelectMany(source => addresses
+            .Where(address => source.Catalog.Keys.ContainsKey(address))
+            .SelectMany(address => ModelSite.Models([address]).Select(pair => (Source: source, Id: pair.Key, Key: pair.Value))))
+            .GroupBy(item => item.Id, StringComparer.Ordinal)
+            .OrderBy(group => group.Key, StringComparer.Ordinal)
+            .Select(group =>
+            {
+                var owner = group.First();
+                return new PlayerModel(owner.Source, owner.Id, owner.Key, apk,
+                    [.. group.Select(item => item.Source.Region).Distinct(StringComparer.Ordinal)]);
+            }).ToArray();
+        await Parallel.ForEachAsync(selected, new ParallelOptions { MaxDegreeOfParallelism = Config.Workers, CancellationToken = token }, async (item, ct) =>
+        {
+            try
+            {
+                var source = item.Source;
+                var inputs = ModelSite.Inputs(item.Apk.Sha256, source.Catalog.Target(item.Key), ModelBundles(source.Catalog, item.Key));
+                await BuildModel(source.Snapshot, source.Catalog, item.Id, item.Key, inputs, item.Apk.Directory,
+                    names.TryGetValue(source.Region, out var regional) ? regional.GetValueOrDefault(item.Key) : null, ct);
+                RecordModelOrigin(ChartSiteRoot, item);
+            }
+            catch (Exception error) when (!ct.IsCancellationRequested) { throw PlayerFailure(item.Source, $"model/{item.Id}", error); }
+        });
+        return selected;
+    }
+
+    private async Task<object> BuildProductionPlayer(IReadOnlyDictionary<(string Region, string Locale), Snapshot> pinned, bool skipStories,
+        long[]? storyIds = null, long[]? storySkipIds = null, int? storyBatchLimit = null, bool storiesOnly = false)
+    {
+        Require(!storiesOnly || !skipStories, "Stories-only build conflicts with skip_stories");
         var snapshots = ProductionSnapshots(pinned);
         var token = shutdown.Token;
         await chartGate.WaitAsync(token);
         try
         {
-            Require(!Path.Exists(ChartSiteRoot), "Player build needs a fresh updater workspace");
+            if (storiesOnly)
+            {
+                if (Path.Exists(ChartSiteRoot)) RemoveTree(ChartSiteRoot);
+            }
+            else Require(!Path.Exists(ChartSiteRoot), "Player build needs a fresh updater workspace");
             var masterRoot = PlayerDirectory("MOENOTES_PLAYER_MASTER_ROOT");
             var apkRoot = PlayerDirectory("MOENOTES_PLAYER_APK_DATA");
             var international = ProductionApk(apkRoot);
@@ -202,13 +258,63 @@ public sealed partial class AssetService
                 var (stored, catalog) = GetSnapshot(snapshot.Id, snapshot.Region, snapshot.Locale);
                 Require(stored == snapshot, $"Player snapshot changed: {snapshot.Region}/{snapshot.Locale}");
                 if (!masters.TryGetValue(snapshot.Region, out var master))
-                    masters[snapshot.Region] = master = await ProductionMaster(masterRoot, snapshot.Region, token, skipStories);
+                    masters[snapshot.Region] = master = await ProductionMaster(masterRoot, snapshot.Region, token, skipStories && !storiesOnly);
                 sources.Add(new(snapshot.Region, snapshot, catalog, master));
+            }
+            var names = sources.DistinctBy(s => s.Region).ToDictionary(s => s.Region, s => ModelSite.Names(s.Master, s.Snapshot.Locale));
+            if (storiesOnly)
+            {
+                var batch = SelectProductionStories(sources, storyIds, storySkipIds, storyBatchLimit);
+                Console.Error.WriteLine($"[player] selected {batch.SelectedIds.Length} stories, deferred {batch.DeferredIds.Length} (stories_only=True)");
+                if (batch.Plans.Length == 0)
+                {
+                    return new
+                    {
+                        path = (string?)null,
+                        charts = 0,
+                        models = 0,
+                        story_count = 0,
+                        story_models = 0,
+                        story_ids = batch.SelectedIds,
+                        story_deferred = batch.DeferredIds,
+                        apk_sha256 = international.Sha256,
+                        jp_apk_sha256 = japan.Sha256
+                    };
+                }
+                Directory.CreateDirectory(ChartSiteRoot);
+                var documents = await BuildProductionStoryDocuments(sources, batch.Plans, international, japan, token);
+                var addresses = documents.Where(d => d.Plan.Source.Region != "jp")
+                    .SelectMany(d => d.Episode.Resources).Where(r => r.Kind == "live2d")
+                    .Select(r => r.Address).ToHashSet(StringComparer.Ordinal);
+                var subsetModels = await BuildSelectedStoryModels(sources.Where(s => s.Region != "jp").ToArray(),
+                    addresses, international, names, token);
+                Directory.CreateDirectory(Path.Combine(ChartSiteRoot, ModelSite.ModelsDir));
+                _ = ModelSite.WriteIndex(ChartSiteRoot);
+                File.WriteAllBytes(Path.Combine(ChartSiteRoot, "charts.json"), ChartSite.Minify(new JsonObject
+                {
+                    ["format"] = ChartSite.Format,
+                    ["charts"] = new JsonArray()
+                }));
+                var subsetJapanModels = await BuildProductionJpStoryModels(documents, japan, token);
+                var subsetStories = WriteProductionStories(ChartSiteRoot, documents, subsetModels, subsetJapanModels);
+                VerifyNoRawPlayerApk(ChartSiteRoot, international.Sha256, japan.Sha256);
+                Console.Error.WriteLine($"[player] story subset {subsetStories.StoryCount} stories, {subsetStories.StoryModels} model references");
+                return new
+                {
+                    path = ChartSiteRoot,
+                    charts = 0,
+                    models = subsetModels.Length,
+                    story_count = subsetStories.StoryCount,
+                    story_models = subsetStories.StoryModels,
+                    story_ids = batch.SelectedIds,
+                    story_deferred = batch.DeferredIds,
+                    apk_sha256 = international.Sha256,
+                    jp_apk_sha256 = japan.Sha256
+                };
             }
             var charts = ProductionCharts(sources);
             var models = ProductionModels(sources, international, japan);
             PlayerStoryPlan[] storyPlans = skipStories ? [] : ProductionStories(sources);
-            var names = sources.DistinctBy(s => s.Region).ToDictionary(s => s.Region, s => ModelSite.Names(s.Master, s.Snapshot.Locale));
             Console.Error.WriteLine($"[player] planned {charts.Length} charts, {models.Length} models and {storyPlans.Length} story episodes (skip_stories={skipStories})");
 
             var site = new ChartSite(ChartSiteRoot, await EnsureChartBase(token), HardLink.TryCreate);
@@ -265,20 +371,7 @@ public sealed partial class AssetService
                     jp_apk_sha256 = japan.Sha256
                 };
             }
-            var settings = new Dictionary<string, StorySettings>(StringComparer.Ordinal);
-            foreach (var source in sources)
-                settings.Add(source.Snapshot.Id, await LoadStorySettings(source, source.Region == "jp" ? japan : international, token));
-            var storyDocuments = new List<PlayerStoryDocument>(storyPlans.Length);
-            await Parallel.ForEachAsync(storyPlans, new ParallelOptions { MaxDegreeOfParallelism = Config.Workers, CancellationToken = token }, async (plan, ct) =>
-            {
-                try
-                {
-                    var document = await BuildPlayerStoryDocument(plan, settings[plan.Source.Snapshot.Id], ct);
-                    lock (storyDocuments) storyDocuments.Add(document);
-                }
-                catch (Exception error) when (!ct.IsCancellationRequested) { throw PlayerFailure(plan.Source, $"story/{plan.AdvId}", error); }
-            });
-            storyDocuments = [.. await BuildProductionStoryRuntimes(storyDocuments, settings, token)];
+            var storyDocuments = await BuildProductionStoryDocuments(sources, storyPlans, international, japan, token);
             var japanStoryModels = await BuildProductionJpStoryModels(storyDocuments, japan, token);
             var stories = WriteProductionStories(ChartSiteRoot, storyDocuments, models, japanStoryModels);
             VerifyNoRawPlayerApk(ChartSiteRoot, international.Sha256, japan.Sha256);

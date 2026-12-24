@@ -237,12 +237,119 @@ def _collect_recognition_blobs(store: Path) -> list[str]:
     return sorted(needed)
 
 
+_HEAVY_COMPANION_SUFFIXES = {
+    "m4a", "webm", "mp4", "png", "jpg", "jpeg", "webp", "moc3", "motion3",
+    "physics3", "pose3", "onnx", "wasm", "bin", "gz", "br",
+}
+
+
+def _valid_sha(value: object) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(char in "0123456789abcdef" for char in value)
+
+
+def _active_companions_revision(store: Path) -> str | None:
+    pointer = store / "published" / "companions" / "current.json"
+    if pointer.is_file():
+        try:
+            document = json.loads(pointer.read_bytes())
+            revision = document.get("revision") if isinstance(document, dict) else None
+        except (OSError, ValueError):
+            raise RuntimeError("published companions pointer is unreadable") from None
+        if not _valid_sha(revision):
+            raise RuntimeError("published companions pointer is invalid")
+        return revision
+    root_pointer = store / "published" / "root" / "current.json"
+    if not root_pointer.is_file():
+        return None
+    try:
+        pointer_doc = json.loads(root_pointer.read_bytes())
+        revision = pointer_doc.get("revision") if isinstance(pointer_doc, dict) else None
+        if not _valid_sha(revision):
+            raise RuntimeError("published root pointer is invalid")
+        version_file = store / "published" / "root" / "versions" / f"{revision}.json"
+        raw = version_file.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != revision:
+            raise RuntimeError("published root version digest mismatch")
+        version_doc = json.loads(raw)
+        collections = version_doc.get("collections") if isinstance(version_doc, dict) else None
+        if not isinstance(collections, dict):
+            raise RuntimeError("published root version is invalid")
+        companions = collections.get("companions")
+        if companions is None:
+            return None
+        if not _valid_sha(companions):
+            raise RuntimeError("published root companions revision is invalid")
+        return companions
+    except (OSError, ValueError):
+        raise RuntimeError("published root pointer is unreadable") from None
+
+
+def _companion_metadata_selected(name: str, size: int | None) -> bool:
+    base = name[:-3] if name.endswith((".gz", ".br")) else name
+    leaf = base.rsplit("/", 1)[-1]
+    suffix = leaf.rsplit(".", 1)[-1].lower() if "." in leaf else ""
+    rel = base[3:] if base.startswith("jp/") else base
+    if rel.startswith("assets/"):
+        if suffix not in {"json", "glsl", "txt", "css", "js", "mjs", "map", "svg"}:
+            return False
+        return size is None or size <= 2_000_000
+    if rel in {"stories.json", "models.json", "charts.json"} or name in {"build.json", "recognition/current.json"}:
+        return True
+    if rel.startswith(("stories/", "models/")) or name.startswith("songs/"):
+        return True
+    if suffix in _HEAVY_COMPANION_SUFFIXES:
+        return False
+    return size is None or size <= 2_000_000
+
+
+def _collect_companion_meta_blobs(store: Path) -> list[str]:
+    """Collect only lightweight companion manifests/models/pages via --files-from.
+
+    Companion media blobs stay remote: incremental story staging carries them by SHA-256 reference and
+    publish-delta hardlinks them straight from the remote store-cache.
+    """
+    revision = _active_companions_revision(store)
+    if revision is None:
+        return []
+    version_file = store / "published" / "companions" / "versions" / f"{revision}.json"
+    if not version_file.is_file():
+        raise RuntimeError(f"published companions version is missing: {revision}")
+    try:
+        raw = version_file.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != revision:
+            raise RuntimeError("published companions version digest mismatch")
+        document = json.loads(raw)
+    except (OSError, ValueError):
+        raise RuntimeError("published companions version is unreadable") from None
+    if not isinstance(document, dict) or document.get("format") != "moenotes.companions/1":
+        raise RuntimeError("published companions version has an unsupported format")
+    files = document.get("files")
+    if not isinstance(files, dict):
+        raise RuntimeError("published companions version has no file map")
+    sizes = document.get("sizes")
+    if sizes is not None and (not isinstance(sizes, dict) or set(sizes) != set(files)):
+        raise RuntimeError("published companions version has an invalid size map")
+    needed: set[str] = set()
+    for name, sha in files.items():
+        if not isinstance(name, str) or not _valid_sha(sha):
+            raise RuntimeError("published companions version has an invalid file entry")
+        size = sizes.get(name) if sizes is not None else None
+        if size is not None and (type(size) is not int or size < 0):
+            raise RuntimeError("published companions version has an invalid file size")
+        if not _companion_metadata_selected(name, size):
+            continue
+        rel = f"store/companions/{sha[:2]}/{sha}"
+        if not (store / rel).is_file():
+            needed.add(rel)
+    return sorted(needed)
+
+
 def pull_meta(args: argparse.Namespace) -> None:
     """Pull only lightweight metadata (~350 MB): published/, state/, and exact referenced small store blobs."""
     store = args.store.resolve()
     store.mkdir(parents=True, exist_ok=True)
     ssh = _ssh_cmd(args)
-    # Step 1: pull published/, state/, and store/companions/ without walking the 40k+ file store/ tree.
+    # Step 1: pull published/ and state/ without walking the 40k+ file store/ tree.
     meta_cmd = [
         "rsync",
         "-rltp",
@@ -251,8 +358,6 @@ def pull_meta(args: argparse.Namespace) -> None:
         "--rsync-path=store-pull",
         "--include=published/***",
         "--include=state/***",
-        "--include=store/",
-        "--include=store/companions/***",
         "--exclude=*",
         "-e",
         ssh,
@@ -264,6 +369,7 @@ def pull_meta(args: argparse.Namespace) -> None:
     # Step 2: pull the exact referenced music/replay/facts/score/jacket-thumb (and optionally
     # recognition card-thumbnail) blobs via --files-from (no store/ scan).
     missing = set(_collect_meta_blobs(store))
+    missing.update(_collect_companion_meta_blobs(store))
     if getattr(args, "include_recognition_thumbs", False):
         missing.update(_collect_recognition_blobs(store))
     missing = sorted(rel for rel in missing if not (store / rel).is_file())

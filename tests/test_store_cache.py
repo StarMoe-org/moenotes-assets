@@ -138,6 +138,13 @@ class StoreCacheRecognitionTests(unittest.TestCase):
         self.assertNotIn("--ignore-existing", commands[2])
         self.assertIn("--checksum", commands[2])
 
+    def test_companion_metadata_selection_keeps_jp_story_indexes_over_size_limit(self):
+        self.assertTrue(store_cache._companion_metadata_selected("jp/stories.json", 5_000_000))
+        self.assertTrue(store_cache._companion_metadata_selected("jp/models.json", 5_000_000))
+        self.assertTrue(store_cache._companion_metadata_selected("jp/stories/10000.json", 5_000_000))
+        self.assertFalse(store_cache._companion_metadata_selected("jp/assets/" + "a" * 64 + ".m4a", 10_000))
+        self.assertFalse(store_cache._companion_metadata_selected("jp/assets/" + "a" * 64 + ".json", 5_000_000))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -90,7 +90,8 @@ public sealed partial class AssetService
     private const string CuePrefix = "Cri/Sound/";
     private const int CatalogBatchSize = 64;
     private sealed record SourceRequest(string Action, string? Region = null, string? Locale = null, string? Key = null, string? Known = null,
-        string Scope = "jackets", string[]? Keys = null, string? Prefix = null, string? Converter = null, bool SkipStories = false);
+        string Scope = "jackets", string[]? Keys = null, string? Prefix = null, string? Converter = null, bool SkipStories = false,
+        long[]? StoryIds = null, long[]? StorySkipIds = null, int? StoryBatchLimit = null, bool StoriesOnly = false);
     internal sealed record SourceAsset(string Key, string Identity, string[] Dependencies, string Profile, string? Converter = null);
     internal sealed record CatalogAssetGroup(string Converter, SourceAsset[] Items);
     internal sealed record CatalogInventory(Dictionary<string, int> Converters, Dictionary<string, List<string>> DelegatedKeys,
@@ -288,7 +289,8 @@ public sealed partial class AssetService
                             pinned.Add(playerScope, refreshed);
                         }
                         stage = "player.build";
-                        result = await BuildProductionPlayer(pinned, request.SkipStories);
+                        result = await BuildProductionPlayer(pinned, request.SkipStories, request.StoryIds,
+                            request.StorySkipIds, request.StoryBatchLimit, request.StoriesOnly);
                         break;
                     case "finish":
                         var current = await ReadSourceVersions();

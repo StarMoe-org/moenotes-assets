@@ -251,18 +251,79 @@ def _stage_story_companions(backend, root, previous=None, *, skip_stories=False,
             merged = Path(temp_name) / "merged"
             prepare_sites(merged, sources=[staging, *extras])
             staged_root = merged
-            _, new_metadata = companions.verify(staged_root)
         else:
             staged_root = staging
-            _, new_metadata = companions.verify(staged_root)
-        if skip_stories and previous is not None:
-            _, prior_metadata = companions.restore(backend, previous)
-            if not _covers_families(prior_metadata, new_metadata):
-                # Verify the new closure but retain the previous complete companion closure.
-                return previous
-        revision = companions.stage(backend, staged_root, previous)
-    companions.restore(backend, revision)
+        _, new_metadata = companions.verify(staged_root)
+        use_incremental = False
+        if previous is not None:
+            _, prior_metadata = companions.restore(backend, previous, verify_blobs=False)
+            prior_families = _family_set(prior_metadata)
+            if skip_stories:
+                if "story_site" in prior_families:
+                    prior_non_story = prior_families - {"story_site"}
+                    local_families = _family_set(new_metadata)
+                    if (not prior_non_story <= local_families
+                            or not set(prior_metadata.get("game_ui", ())) <= set(new_metadata.get("game_ui", ()))):
+                        return previous
+                    use_incremental = True
+                elif not _covers_families(prior_metadata, new_metadata):
+                    return previous
+            elif "story_site" in _family_set(new_metadata):
+                # Incremental or complete story builds preserve any previous story/content-addressed closure
+                # that the local build did not replace while still verifying every new local file.
+                use_incremental = True
+        revision = (companions.stage_incremental(backend, staged_root, previous) if use_incremental
+                    else companions.stage(backend, staged_root, previous))
+    companions.restore(backend, revision, verify_blobs=False)
     return revision
+
+
+def _build_incremental_stories(source, backend, apk_data, player_source, player_commit, previous,
+                               extra_companions, story_ids, story_batch_limit):
+    """Build only missing/selected ADV episodes and merge them into the previous companion closure."""
+    skip_ids = []
+    if story_ids is None and previous is not None:
+        _, prior_metadata = companions.restore(backend, previous, verify_blobs=False)
+        if "story_site" in _family_set(prior_metadata):
+            skip_ids = sorted(companions.published_story_ids(backend, previous))
+    result = source.build_stories(story_ids=story_ids, story_skip_ids=skip_ids,
+                                  story_batch_limit=story_batch_limit)
+    report = {
+        "stories": result.get("story_count", 0),
+        "story_models": result.get("story_models", 0),
+        "story_ids": result.get("story_ids", []),
+        "story_deferred": result.get("story_deferred", []),
+    }
+    if result.get("story_count", 0) == 0:
+        with tempfile.TemporaryDirectory(prefix="player-stories-empty-") as temp_name:
+            root = Path(temp_name) / "root"
+            root.mkdir()
+            _copy_player_pages(root, player_source, player_commit, skip_stories=True)
+            revision = _stage_story_companions(backend, root, previous, skip_stories=True,
+                                               extra_sources=extra_companions)
+        return revision, report
+    story_root = Path(result["path"])
+    if story_root.is_symlink() or not story_root.is_dir():
+        raise PlayerBuildError("C# story output is not a local directory")
+    _copy_player_pages(story_root, player_source, player_commit, skip_stories=False)
+    for prefix in ("", "jp/"):
+        directory = story_root / prefix
+        if (directory / "stories.json").is_file():
+            (directory / "charts.json").write_text(
+                json.dumps({"format": 2, "charts": []}, separators=(",", ":")), encoding="utf-8")
+            continue
+        # Do not leave orphan page files under a regional root without a story index.
+        for name in ("story", "live2d"):
+            target = directory / name
+            if target.is_dir():
+                shutil.rmtree(target)
+        for name in companions._PLAYER_BUNDLES:
+            for candidate in (directory / name, directory / (name + ".map")):
+                if candidate.is_file():
+                    candidate.unlink()
+    revision = _stage_story_companions(backend, story_root, previous, skip_stories=False,
+                                       extra_sources=extra_companions)
+    return revision, report
 
 
 def _real_directory(path, label):
@@ -445,8 +506,20 @@ def _reusable_player(backend, prior_root, *, inputs_sha256, force_rebuild, skip_
 
 def build(source, store, apk_data, player_source, player_commit, *, skip_stories=False,
           extra_companions=(), force_rebuild=False, assembly_sha256=None, master_root=None,
-          catalog_snapshots=None):
+          catalog_snapshots=None, story_ids=None, story_batch_limit=None):
     """Build charts/models and optional ADV stories from pinned C# and player inputs."""
+    story_mode = story_ids is not None or story_batch_limit is not None
+    if story_ids is not None:
+        try:
+            story_ids = sorted({int(value) for value in story_ids})
+        except (TypeError, ValueError):
+            raise PlayerBuildError("Invalid story id selection") from None
+        if not story_ids or any(value <= 0 for value in story_ids):
+            raise PlayerBuildError("Invalid story id selection")
+    if story_batch_limit is not None:
+        if type(story_batch_limit) is not int or story_batch_limit < 0:
+            raise PlayerBuildError("Invalid story batch limit")
+    player_skip_stories = True if story_mode else skip_stories
     backend = store if isinstance(store, LocalStore) else LocalStore(Path(store))
     pointer = backend.read(ROOT)
     prior_root = root_collections(backend, root_pointer(pointer)[0]) if pointer else {}
@@ -463,25 +536,31 @@ def build(source, store, apk_data, player_source, player_commit, *, skip_stories
         try:
             snapshots = catalog_snapshots if catalog_snapshots is not None else catalog_snapshots_from_store(backend)
             inputs_sha256 = player_inputs_fingerprint(
-                snapshots, master_root, apk_data, skip_stories=skip_stories, assembly_sha256=assembly_sha256)
+                snapshots, master_root, apk_data, skip_stories=player_skip_stories, assembly_sha256=assembly_sha256)
         except (PlayerBuildError, IntegrityError, OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
             inputs_sha256 = None
     reused = _reusable_player(backend, prior_root, inputs_sha256=inputs_sha256,
-                              force_rebuild=force_rebuild, skip_stories=skip_stories)
+                              force_rebuild=force_rebuild, skip_stories=player_skip_stories)
     if reused is not None:
         prior_player, counts = reused
         print(f"[player] inputs unchanged; reusing verified player revision {prior_player}", file=sys.stderr, flush=True)
-        with tempfile.TemporaryDirectory(prefix="player-reuse-") as temp_name:
-            root = Path(temp_name) / "root"
-            root.mkdir()
-            _copy_player_pages(root, player_source, player_commit, skip_stories=True)
-            companions_revision = _stage_story_companions(
-                backend, root, prior_root.get("companions"), skip_stories=True, extra_sources=extra_companions)
+        story_report = {"stories": 0, "story_models": 0, "story_ids": [], "story_deferred": []}
+        if story_mode:
+            companions_revision, story_report = _build_incremental_stories(
+                source, backend, apk_data, player_source, player_commit, prior_root.get("companions"),
+                extra_companions, story_ids, story_batch_limit)
+        else:
+            with tempfile.TemporaryDirectory(prefix="player-reuse-") as temp_name:
+                root = Path(temp_name) / "root"
+                root.mkdir()
+                _copy_player_pages(root, player_source, player_commit, skip_stories=True)
+                companions_revision = _stage_story_companions(
+                    backend, root, prior_root.get("companions"), skip_stories=True, extra_sources=extra_companions)
         return dict(revision=prior_player, companions_revision=companions_revision,
                     charts=counts["charts"], models=counts["models"], apk_data=counts["apk_data"],
-                    stories=0, story_models=0, player_reused=True)
+                    player_reused=True, **story_report)
 
-    output = source.build_player(skip_stories=skip_stories)
+    output = source.build_player(skip_stories=player_skip_stories)
     root = Path(output["path"])
     if root.is_symlink() or not root.is_dir():
         raise PlayerBuildError("C# player output is not a local directory")
@@ -492,11 +571,11 @@ def build(source, store, apk_data, player_source, player_commit, *, skip_stories
     if destination.exists():
         raise PlayerBuildError("C# player output already contains APK data")
     shutil.copytree(apks, destination, symlinks=False)
-    if skip_stories and (output.get("story_count") != 0 or output.get("story_models") != 0
+    if player_skip_stories and (output.get("story_count") != 0 or output.get("story_models") != 0
                          or any((region / name).exists() for region in (root, root / "jp")
                                 for name in ("stories.json", "stories", "story"))):
         raise PlayerBuildError("C# produced story output in a non-story build")
-    _copy_player_pages(root, player_source, player_commit, skip_stories=skip_stories)
+    _copy_player_pages(root, player_source, player_commit, skip_stories=player_skip_stories)
 
     files, counts = player_site.verify(root)
     if counts.get("charts", 0) <= 0 or counts.get("models", 0) <= 0 or counts.get("apk_data", 0) <= 0:
@@ -513,10 +592,16 @@ def build(source, store, apk_data, player_source, player_commit, *, skip_stories
     if inputs_sha256 is not None:
         _write_fingerprint_state(backend, dict(
             format=FINGERPRINT_FORMAT, inputs_sha256=inputs_sha256, player_revision=player_revision,
-            counts=counts, skip_stories=skip_stories))
-    companions_revision = _stage_story_companions(backend, root, prior_root.get("companions"), skip_stories=skip_stories,
-                                                  extra_sources=extra_companions)
+            counts=counts, skip_stories=player_skip_stories))
+    if story_mode:
+        companions_revision, story_report = _build_incremental_stories(
+            source, backend, apk_data, player_source, player_commit, prior_root.get("companions"),
+            extra_companions, story_ids, story_batch_limit)
+    else:
+        companions_revision = _stage_story_companions(backend, root, prior_root.get("companions"), skip_stories=skip_stories,
+                                                      extra_sources=extra_companions)
+        story_report = {"stories": output.get("story_count", 0), "story_models": output.get("story_models", 0),
+                        "story_ids": output.get("story_ids", []), "story_deferred": output.get("story_deferred", [])}
     return dict(revision=player_revision, companions_revision=companions_revision,
                 charts=counts["charts"], models=counts["models"], apk_data=counts["apk_data"],
-                stories=output.get("story_count", 0), story_models=output.get("story_models", 0),
-                player_reused=False)
+                player_reused=False, **story_report)

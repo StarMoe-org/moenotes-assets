@@ -97,6 +97,26 @@ class AssetSource:
             raise SourceError("Player builder returned no local output")
         return result
 
+    def build_stories(self, *, story_ids=None, story_skip_ids=None, story_batch_limit=None):
+        args = dict(skip_stories=False, stories_only=True)
+        if story_ids is not None:
+            args["story_ids"] = [int(value) for value in story_ids]
+        if story_skip_ids is not None:
+            args["story_skip_ids"] = [int(value) for value in story_skip_ids]
+        if story_batch_limit is not None:
+            args["story_batch_limit"] = int(story_batch_limit)
+        result = self.request("player", **args)
+        count = result.get("story_count")
+        if type(count) is not int or count < 0:
+            raise SourceError("Story builder returned invalid counts")
+        if count == 0:
+            if result.get("story_models") not in (0, None) or result.get("path") not in (None, ""):
+                raise SourceError("Story builder returned partial empty output")
+            return result
+        if not isinstance(result.get("path"), str):
+            raise SourceError("Story builder returned no local output")
+        return result
+
     @staticmethod
     def _read_files(result):
         files = list(result["files"])
