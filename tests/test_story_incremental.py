@@ -413,6 +413,32 @@ class WorkflowAndSourceTests(unittest.TestCase):
         self.assertEqual(request["story_batch_limit"], 20)
         self.assertEqual(result["story_deferred"], [7])
 
+    def test_jp_manifest_refs_reads_prefixed_resource_descriptors(self):
+        from updater.production_player import _manifest_refs
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        jp_assets = root / "jp" / "assets"
+        jp_assets.mkdir(parents=True)
+        descriptor_asset = "assets/" + ("a" * 64) + ".json"
+        artifact_asset = "assets/" + ("b" * 64) + ".png"
+        (root / "jp" / descriptor_asset).write_text(
+            json.dumps({"artifacts": [{"asset": artifact_asset}]}), encoding="utf-8"
+        )
+        manifest_rel = "jp/stories/10000.json"
+        (root / manifest_rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / manifest_rel).write_text(
+            json.dumps({
+                "files": {
+                    "resources/stage/test.json": {"asset": descriptor_asset, "size": 10},
+                },
+                "languages": {},
+            }),
+            encoding="utf-8",
+        )
+        assets = set()
+        _manifest_refs(root, manifest_rel, assets, prefix="jp/")
+        self.assertEqual(assets, {descriptor_asset, artifact_asset})
+
 
 if __name__ == "__main__":
     unittest.main()

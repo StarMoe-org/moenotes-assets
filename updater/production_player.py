@@ -38,7 +38,7 @@ def _asset_refs(entry, output):
         raise PlayerBuildError("Story manifest file entry has no asset form")
 
 
-def _manifest_refs(root, relative, assets):
+def _manifest_refs(root, relative, assets, prefix=""):
     document = json.loads((root / relative).read_bytes())
     files = document.get("files")
     if not isinstance(files, dict):
@@ -59,7 +59,7 @@ def _manifest_refs(root, relative, assets):
             continue
         # Decode only whole JSON descriptors; split resources are intentionally rejected here because C# writes them whole.
         if "asset" in entry:
-            blob = root / entry["asset"]
+            blob = root / (prefix + entry["asset"])
             try: descriptor = json.loads(blob.read_bytes())
             except (OSError, ValueError) as error: raise PlayerBuildError(f"Invalid resource descriptor: {path}") from error
             for artifact in descriptor.get("artifacts", []):
@@ -93,13 +93,13 @@ def _story_companion_source(root):
             if not isinstance(rel, str) or not rel.startswith("models/"):
                 raise PlayerBuildError("C# models index has an unsafe manifest")
             names.add(prefix + rel)
-            _manifest_refs(root, prefix + rel, assets)
+            _manifest_refs(root, prefix + rel, assets, prefix=prefix)
         for row in story_rows:
             rel = row.get("manifest") if isinstance(row, dict) else None
             if not isinstance(rel, str) or not rel.startswith("stories/"):
                 raise PlayerBuildError("C# stories index has an unsafe manifest")
             names.add(prefix + rel)
-            document = _manifest_refs(root, prefix + rel, assets)
+            document = _manifest_refs(root, prefix + rel, assets, prefix=prefix)
             model_refs = document.get("models", {})
             if not isinstance(model_refs, dict):
                 raise PlayerBuildError("C# story model refs are invalid")
