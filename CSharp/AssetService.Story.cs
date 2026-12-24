@@ -127,14 +127,20 @@ public sealed partial class AssetService
         return new(OrderStoryPlans(plans), selected, [.. deferred]);
     }
 
+    private static bool IsApkProvidedStoryBundle(Location location) =>
+        location.Internal.EndsWith("/shared_monoscripts.bundle", StringComparison.Ordinal) ||
+        location.Internal.EndsWith("/embthirdparty_assets_embthirdparty_textmeshpro_shaders_tmp_sdf-mobile.bundle", StringComparison.Ordinal);
+
+    private static bool IsDownloadableStoryLocation(Location location) =>
+        !IsApkProvidedStoryBundle(location) &&
+        (Catalog.IsRemote(location.Internal) || Catalog.IsAddressablesRuntime(location.Internal));
+
     private static void AddStoryBundles(Catalog catalog, string key, Dictionary<uint, Location> locations)
     {
         var closure = catalog.Closure(key);
-        static bool Downloadable(Location location) => Catalog.IsRemote(location.Internal) || Catalog.IsAddressablesRuntime(location.Internal);
-        var local = closure.Where(location => !Downloadable(location)).ToArray();
-        Require(local.All(location => location.Internal.EndsWith("/shared_monoscripts.bundle", StringComparison.Ordinal)),
-            $"Unsupported local story dependency for {key}");
-        foreach (var location in closure.Where(Downloadable)) locations.TryAdd(location.Id, location);
+        var local = closure.Where(location => !IsDownloadableStoryLocation(location)).ToArray();
+        Require(local.All(IsApkProvidedStoryBundle), $"Unsupported local story dependency for {key}");
+        foreach (var location in closure.Where(IsDownloadableStoryLocation)) locations.TryAdd(location.Id, location);
     }
 
     private static JsonObject? StoryTitle(Dictionary<string, JsonArray> master, JsonObject row)
@@ -186,11 +192,9 @@ public sealed partial class AssetService
     {
         _ = source.Catalog.Target(resource.Address);
         var closure = source.Catalog.Closure(resource.Address);
-        static bool Downloadable(Location location) => Catalog.IsRemote(location.Internal) || Catalog.IsAddressablesRuntime(location.Internal);
-        var local = closure.Where(location => !Downloadable(location)).ToArray();
-        Require(local.All(location => location.Internal.EndsWith("/shared_monoscripts.bundle", StringComparison.Ordinal)),
-            $"Unsupported local story resource dependency {resource.Kind}/{resource.Address}");
-        var locations = closure.Where(Downloadable).ToArray();
+        var local = closure.Where(location => !IsDownloadableStoryLocation(location)).ToArray();
+        Require(local.All(IsApkProvidedStoryBundle), $"Unsupported local story resource dependency {resource.Kind}/{resource.Address}");
+        var locations = closure.Where(IsDownloadableStoryLocation).ToArray();
         Require(locations.Length > 0, $"No downloadable story resource bundles {resource.Kind}/{resource.Address}");
         return locations;
     }

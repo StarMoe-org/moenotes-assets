@@ -419,6 +419,13 @@ public static class AdvScene
                     ["$ref"] = new PyObject { ["type"] = "MonoScript", ["file"] = apk!.ScriptFile, ["pathId"] = pathId, ["name"] = external.ClassName },
                     ["script"] = external.FullName,
                 };
+            if (ApkEmbeddedShader(owner.File, fileId, pathId) is { } embeddedShader)
+            {
+                if (shaderDumps.TryGetValue(embeddedShader.Dump.Name, out var existing))
+                    shaderDumps[embeddedShader.Dump.Name] = MergeShaderDump(existing, embeddedShader.Dump);
+                else shaderDumps[embeddedShader.Dump.Name] = embeddedShader.Dump;
+                return CanonicalValue(embeddedShader.Reference);
+            }
             var target = Resolve(owner.File, fileId, pathId);
             if (target is null) return null;
             ScriptInfo? scriptInfo = target.TypeId == (int)AssetClassID.MonoBehaviour ? MonoBehaviourScript(target) : null;
@@ -876,6 +883,15 @@ public static class AdvScene
         static float ReadSingle(byte[] bytes, int offset, bool big) => big
             ? System.Buffers.Binary.BinaryPrimitives.ReadSingleBigEndian(bytes.AsSpan(offset, 4))
             : System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian(bytes.AsSpan(offset, 4));
+
+        ApkData.EmbeddedShader? ApkEmbeddedShader(AssetsFileInstance relative, int fileId, long pathId)
+        {
+            if (fileId == 0 || pathId == 0 || apk is null || apk.EmbeddedShaders.Count == 0) return null;
+            var externalName = ExternalName(relative, fileId);
+            if (!apk.EmbeddedShaders.TryGetValue((externalName, pathId), out var shader)) return null;
+            budget.AddReference();
+            return shader;
+        }
 
         ScriptInfo? ApkScript(AssetsFileInstance relative, int fileId, long pathId)
         {

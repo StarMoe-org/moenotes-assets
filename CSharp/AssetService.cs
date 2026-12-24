@@ -373,7 +373,7 @@ public sealed partial class AssetService : IAsyncDisposable
                     if (updaterSession != null) Interlocked.Increment(ref updaterSession.Downloads);
                     using var response = await SendAsset(uri, snapshot.Assets, false, timeout.Token);
                     if ((int)response.StatusCode is 429 or >= 500) throw new HttpRequestException($"CDN HTTP {(int)response.StatusCode}", null, response.StatusCode);
-                    Require(response.StatusCode == HttpStatusCode.OK, $"CDN HTTP {(int)response.StatusCode}");
+                    Require(response.StatusCode == HttpStatusCode.OK, $"CDN HTTP {(int)response.StatusCode} ({location.Internal.Split('/').Last()})");
                     Require(response.Content.Headers.ContentLength is null || response.Content.Headers.ContentLength == options.Size, "Content-Length mismatch");
                     await using var source = await response.Content.ReadAsStreamAsync(timeout.Token);
                     await using var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536, true);

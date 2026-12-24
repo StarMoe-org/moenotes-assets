@@ -423,13 +423,14 @@ public static partial class AdvStory
             manager.LoadClassDatabaseFromPackage(episodeObject.file.file.Metadata.UnityVersion);
             var tree = UnityTree.Read(manager.GetBaseField(episodeObject.file, episodeObject.info));
             var collection = CommandCollection(tree);
+            var shardLimit = Math.Min(job.Config.ExpandedBytes, DefaultLimit);
             byte[]? ReadShard(string role)
             {
                 if (!internals.TryGetValue(role, out var internalId)) return null;
                 Require(!string.IsNullOrWhiteSpace(internalId), $"Empty ADV {role} internal id");
-                return Worker.TextAssetBytes(FindContainer(internalId, (int)AssetClassID.TextAsset), job.Config.ExpandedBytes).Bytes;
+                return Worker.TextAssetBytes(FindContainer(internalId, (int)AssetClassID.TextAsset), shardLimit).Bytes;
             }
-            var shards = ParseShards(new(ReadShard("text"), ReadShard("sound"), ReadShard("cuesheets"), ReadShard("video")), job.Config.ExpandedBytes);
+            var shards = ParseShards(new(ReadShard("text"), ReadShard("sound"), ReadShard("cuesheets"), ReadShard("video")), shardLimit);
             var has = new HashSet<string>(context.PresentKeys ?? [], StringComparer.Ordinal);
             var chats = new Dictionary<long, PyObject>();
             foreach (var row in context.Chats ?? [])

@@ -52,9 +52,12 @@ public sealed partial class AssetService
         {
             var path = AdvStory.RequirePath(UnityTree.Str(node.Get("path")));
             var cut = path.LastIndexOf('/');
+            // Unity allows duplicate sibling GameObject names (e.g. decorative icons under one parent);
+            // the root must remain unique and TMP text paths still fail closed on ambiguity below.
             Require((cut < 0 ? byPath.Count == 0 : byPath.ContainsKey(path[..cut])) &&
-                path[(cut + 1)..] == node.Get("name") as string && byPath.TryAdd(path, node),
-                $"{name}: duplicate or out-of-order prefab node {path}");
+                path[(cut + 1)..] == node.Get("name") as string,
+                $"{name}: duplicate root or out-of-order prefab node {path}");
+            byPath.TryAdd(path, node);
             if (rootClass is "AdvFrame" or "AdvStill" or "AdvChatWindow" or "UIAdvTalkWindow")
                 Require(node.Get("rect") is PyObject, $"{name}: no RectTransform on {path}");
             foreach (var component in StoryComponents(node))

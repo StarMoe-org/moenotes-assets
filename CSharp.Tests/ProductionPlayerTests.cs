@@ -231,6 +231,37 @@ public sealed partial class ProductionPlayerTests
     }
 
     [Fact]
+    public void ProductionStoryPlanExcludesApkProvidedRuntimeBundlesFromDownloads()
+    {
+        var source = StorySource("tw", "zh-Hant");
+        const uint monoId = 101;
+        const uint tmpShaderId = 102;
+        source.Catalog.Locations.Add(monoId, new Location(
+            monoId,
+            "shared_monoscripts.bundle",
+            Catalog.AddressablesRuntimePath + "Android/shared_monoscripts.bundle",
+            Catalog.Crypt,
+            "UnityEngine.ResourceManagement.ResourceProviders.IAssetBundleResource",
+            [],
+            new BundleOptions(new string('b', 32), "shared_monoscripts.bundle", 0, 128)));
+        source.Catalog.Locations.Add(tmpShaderId, new Location(
+            tmpShaderId,
+            "embthirdparty_assets_embthirdparty_textmeshpro_shaders_tmp_sdf-mobile.bundle",
+            Catalog.AddressablesRuntimePath + "Android/embthirdparty_assets_embthirdparty_textmeshpro_shaders_tmp_sdf-mobile.bundle",
+            Catalog.Crypt,
+            "UnityEngine.ResourceManagement.ResourceProviders.IAssetBundleResource",
+            [],
+            new BundleOptions(new string('c', 32), "embthirdparty_assets_embthirdparty_textmeshpro_shaders_tmp_sdf-mobile.bundle", 0, 128)));
+        source.Catalog.Locations[1].Dependencies.Add(monoId);
+        source.Catalog.Locations[1].Dependencies.Add(tmpShaderId);
+
+        var plan = Assert.Single(ProductionStories([source]));
+        Assert.DoesNotContain(plan.Locations, location => location.Id == monoId);
+        Assert.DoesNotContain(plan.Locations, location => location.Id == tmpShaderId);
+        Assert.Contains(plan.Locations, location => location.Id == 100);
+    }
+
+    [Fact]
     public void ProductionStoryRejectsMissingRuntimeProducerOutput()
     {
         using var dir = new TempDirectory();

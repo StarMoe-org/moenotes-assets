@@ -352,10 +352,13 @@ def _prefab_texts(record, label, group, statuses=None):
     key = record.get("key")
     if key != prefix + label and not (group == "talkWindows" and key == "Emb" + prefix + label):
         raise CompanionError(f"Mismatched {group} prefab key: {label}")
-    nodes = _story_nodes(record.get("nodes"), label)
+    raw_nodes = _array(record.get("nodes"), f"{label} nodes")
     texts, seen, roots = set(), set(), 0
-    for path, node in nodes.items():
+    for node in raw_nodes:
+        path = _story_name(_object(node, label).get("path"), f"{label} node path")
         parent, _, name = path.rpartition("/")
+        # Unity allows duplicate sibling GameObject names (e.g. decorative icons under one parent);
+        # keep the root unique and reject ambiguous TMP text paths below.
         if (parent and parent not in seen) or (not parent and seen) or name != node.get("name"):
             raise CompanionError(f"Invalid {label} prefab hierarchy: {path}")
         if group != "effects":

@@ -34,9 +34,11 @@ public sealed class ApkData
     public required PyObject RuntimeSettings { get; init; }
     public required Dictionary<string, ShaderDump.Dump> Shaders { get; init; }
     public required Dictionary<string, StoryRuntimeEntry> StoryRuntime { get; init; }
+    public Dictionary<(string File, long PathId), EmbeddedShader> EmbeddedShaders { get; init; } = [];
 
     public sealed record StoryRuntimeArtifact(string Name, string MediaType, byte[] Bytes, string Sha256);
     public sealed record StoryRuntimeEntry(string Key, string DocumentName, byte[] DocumentBytes, StoryRuntimeArtifact[] Artifacts);
+    public sealed record EmbeddedShader(string File, long PathId, PyObject Reference, ShaderDump.Dump Dump);
 
     public static ApkData Load(string directory)
     {
@@ -64,6 +66,7 @@ public sealed class ApkData
             shaders[name] = new(name, UnityTree.Str(record["source"]), parsed, variants);
         }
         var storyRuntime = LoadStoryRuntime(directory, doc.Get("storyRuntime"));
+        var embeddedShaders = LoadEmbeddedShaders(storyRuntime, shaders);
         return new()
         {
             Sha256 = UnityTree.Str(apk["sha256"]),
@@ -74,7 +77,87 @@ public sealed class ApkData
             RuntimeSettings = doc.Get("runtimeSettings") is PyObject runtime ? runtime : new PyObject(),
             Shaders = shaders,
             StoryRuntime = storyRuntime,
+            EmbeddedShaders = embeddedShaders,
         };
+    }
+
+    static Dictionary<(string File, long PathId), EmbeddedShader> LoadEmbeddedShaders(
+        Dictionary<string, StoryRuntimeEntry> storyRuntime,
+        Dictionary<string, ShaderDump.Dump> shaders)
+    {
+        var embedded = new Dictionary<(string File, long PathId), EmbeddedShader>(new EmbeddedShaderKeyComparer());
+        foreach (var entry in storyRuntime.Values)
+        {
+            var artifactMap = entry.Artifacts.ToDictionary(item => item.Name, StringComparer.Ordinal);
+            if (!artifactMap.TryGetValue("shaders/shaders.json", out var indexArtifact)) continue;
+            var dumpsByName = new Dictionary<string, ShaderDump.Dump>(StringComparer.Ordinal);
+            foreach (var rowValue in UnityTree.List(PyJson.Parse(indexArtifact.Bytes)))
+            {
+                var record = UnityTree.Obj(rowValue);
+                var name = UnityTree.Str(record["name"]);
+                var parsedName = "shaders/" + UnityTree.Str(record["parsed"]);
+                Require(artifactMap.TryGetValue(parsedName, out var parsedArtifact), $"Missing storyRuntime shader {parsedName}");
+                var parsed = UnityTree.Obj(PyJson.Parse(parsedArtifact!.Bytes));
+                var variants = UnityTree.List(record["variants"]).Select(v =>
+                {
+                    var r = UnityTree.Obj(v);
+                    var file = UnityTree.Str(r["file"]);
+                    var variantKey = "shaders/" + file;
+                    Require(artifactMap.TryGetValue(variantKey, out var variantArtifact), $"Missing storyRuntime shader variant {variantKey}");
+                    return new ShaderDump.Variant(file, UnityTree.Long(r["subShader"]), UnityTree.Long(r["pass"]), UnityTree.Str(r["stage"]),
+                        UnityTree.List(r["keywords"]).Select(UnityTree.Str).ToList(), variantArtifact!.Bytes);
+                }).ToList();
+                var dump = new ShaderDump.Dump(name, UnityTree.Str(record["source"]), parsed, variants);
+                dumpsByName[name] = dump;
+                if (name == "UI/Default")
+                {
+                    if (shaders.TryGetValue(name, out var existingDefault))
+                        shaders[name] = AdvScene.MergeShaderDump(existingDefault, dump);
+                    else shaders.Add(name, dump);
+                }
+            }
+            if (dumpsByName.Count == 0) continue;
+            CollectEmbeddedShaders(PyJson.Parse(entry.DocumentBytes), dumpsByName, embedded);
+        }
+        return embedded;
+    }
+
+    static void CollectEmbeddedShaders(
+        object? value,
+        Dictionary<string, ShaderDump.Dump> dumpsByName,
+        Dictionary<(string File, long PathId), EmbeddedShader> output)
+    {
+        switch (value)
+        {
+            case PyObject obj:
+                if (obj.Get("shader") is string shaderName &&
+                    obj.Get("$ref") is PyObject reference &&
+                    reference.Get("type") as string == "Shader" &&
+                    reference.Get("file") is string { Length: > 0 } file &&
+                    reference.Get("pathId") is long pathId &&
+                    pathId != 0 &&
+                    dumpsByName.TryGetValue(shaderName, out var dump))
+                {
+                    var key = (file, pathId);
+                    if (output.TryGetValue(key, out var existing))
+                        output[key] = existing with { Dump = AdvScene.MergeShaderDump(existing.Dump, dump) };
+                    else
+                        output[key] = new EmbeddedShader(file, pathId, obj, dump);
+                }
+                foreach (var (_, child) in obj) CollectEmbeddedShaders(child, dumpsByName, output);
+                break;
+            case System.Collections.IList list:
+                foreach (var child in list) CollectEmbeddedShaders(child, dumpsByName, output);
+                break;
+        }
+    }
+
+    sealed class EmbeddedShaderKeyComparer : IEqualityComparer<(string File, long PathId)>
+    {
+        public bool Equals((string File, long PathId) x, (string File, long PathId) y) =>
+            x.PathId == y.PathId && StringComparer.OrdinalIgnoreCase.Equals(x.File, y.File);
+        public int GetHashCode((string File, long PathId) obj) =>
+            HashCode.Combine(StringComparer.OrdinalIgnoreCase.GetHashCode(obj.File), obj.PathId);
     }
 
     static Dictionary<string, StoryRuntimeEntry> LoadStoryRuntime(string directory, object? value)
@@ -577,7 +660,12 @@ public sealed class ApkData
             }
 
             // Unity's built-in default uGUI material has no serialized material PPtr on Image components. Preserve its
-            // actual shader program from APK boot data so StoryUI can bind the documented Default UI Material record.
+            // actual shader program from APK boot data (or split unity default resources) so StoryUI can bind it.
+            if (story?.DefaultResourcesPath is { } defaultResourcesPath &&
+                manager.Files.All(f => !StringComparer.OrdinalIgnoreCase.Equals(Path.GetFileName(f.name), "unity default resources")))
+            {
+                manager.LoadAssetsFile(new MemoryStream(File.ReadAllBytes(defaultResourcesPath)), "unity default resources", false);
+            }
             foreach (var file in manager.Files.ToArray())
             {
                 manager.LoadClassDatabaseFromPackage(file.file.Metadata.UnityVersion);
