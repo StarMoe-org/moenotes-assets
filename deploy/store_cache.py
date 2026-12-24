@@ -12,8 +12,21 @@ import time
 from pathlib import Path
 
 
+def _is_valid_known_hosts_line(line: str, host: str) -> bool:
+    parts = line.split()
+    if len(parts) < 3 or host not in parts[0].split(","):
+        return False
+    if parts[1] not in ("ssh-ed25519", "ssh-rsa", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521"):
+        return False
+    try:
+        blob = base64.b64decode(parts[2], validate=True)
+    except Exception:
+        return False
+    return parts[1].encode("ascii") in blob[:32]
+
+
 def normalize_known_hosts(path: Path, host: str) -> None:
-    """Normalize CNB dotenv-imported known_hosts (strip quotes, optional base64, missing host prefix)."""
+    """Normalize CNB dotenv-imported known_hosts and validate OpenSSH key structure."""
     raw = path.read_text(encoding="utf-8", errors="replace").strip()
     if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ("'", '"'):
         raw = raw[1:-1].strip()
@@ -33,13 +46,24 @@ def normalize_known_hosts(path: Path, host: str) -> None:
             item = item[1:-1].strip()
         if item.startswith(("ssh-ed25519 ", "ssh-rsa ", "ecdsa-sha2-")):
             item = f"{host} {item}"
-        lines.append(item)
+        if _is_valid_known_hosts_line(item, host):
+            lines.append(item)
+        else:
+            parts = item.split()
+            print(f"[store-cache] ignoring malformed known_hosts line: parts={len(parts)} "
+                  f"host={parts[0] if parts else '?'} type={parts[1] if len(parts) > 1 else '?'} "
+                  f"key_len={len(parts[2]) if len(parts) > 2 else 0}", file=sys.stderr, flush=True)
+    if not lines:
+        pinned = os.environ.get("MOENOTES_ASSET_DEPLOY_HOST_KEY", "").strip()
+        if pinned and _is_valid_known_hosts_line(pinned, host):
+            lines.append(pinned)
+            print("[store-cache] using pinned MOENOTES_ASSET_DEPLOY_HOST_KEY", file=sys.stderr, flush=True)
     if lines:
         path.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
         os.chmod(path, 0o600)
         parts = lines[0].split()
-        print(f"[store-cache] known_hosts entries={len(lines)} first_host={parts[0] if parts else '?'} "
-              f"key_type={parts[1] if len(parts) > 1 else '?'}", file=sys.stderr, flush=True)
+        print(f"[store-cache] known_hosts entries={len(lines)} first_host={parts[0]} "
+              f"key_type={parts[1]} key_len={len(parts[2])}", file=sys.stderr, flush=True)
 
 
 def _ssh_cmd(args: argparse.Namespace) -> str:

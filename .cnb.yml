@@ -31,6 +31,7 @@ main:
       env:
         MOENOTES_JP_VERSION_BROKER_URL: https://metadata.bdon.moe/jp/version-lease
         MOENOTES_ASSET_DEPLOY_HOST: "109.110.170.39"
+        MOENOTES_ASSET_DEPLOY_HOST_KEY: "109.110.170.39 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBfl4Xosc3/8rXUku5BPq9oqcII73deTOMXYG/9eKJbY"
         MOENOTES_ASSET_DEPLOY_ROOT: /mnt/storage/moenotes-assets
         MOENOTES_ASSET_MAX_BYTES: "322122547200"
         MOENOTES_UPDATER_PYTHON: /opt/moenotes-assets/venv/bin/python
