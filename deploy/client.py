@@ -77,6 +77,9 @@ def publish(args: argparse.Namespace) -> dict:
         raise DeployError("remote root differs from the restricted server configuration")
     summary = prepare(args)
     revision = _revision(summary["revision"])
+    if args.known_hosts and args.known_hosts.is_file():
+        from .store_cache import normalize_known_hosts
+        normalize_known_hosts(args.known_hosts, args.host)
     ssh = _ssh_base(args)
     rsync = [
         "rsync",

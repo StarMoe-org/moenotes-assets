@@ -126,7 +126,7 @@ main:
                 export MOENOTES_ASSET_WORKERS=16
                 KEY="$CACHE/deploy_ed25519"
                 KNOWN_HOSTS="$CACHE/known_hosts"
-                printf '%s' "$MOENOTES_ASSET_DEPLOY_KEY_B64" | base64 -d > "$KEY"
+                printf '%s' "$MOENOTES_ASSET_DEPLOY_KEY_B64" | tr -d '"\047\r\n ' | base64 -d > "$KEY"
                 printf '%s\n' "$MOENOTES_ASSET_DEPLOY_KNOWN_HOSTS" > "$KNOWN_HOSTS"
                 chmod 0600 "$KEY" "$KNOWN_HOSTS"
                 "$PYTHON" -B -m deploy.store_cache pull --store "$STORE" \
@@ -136,7 +136,7 @@ main:
                 "$PYTHON" -B -m updater --scope all --language zh-cn --replay --verify \
                   --skip-stories --skip-player --config config.runner.toml \
                   --store "$STORE" --master-root "$MASTER"
-                printf '%s' "$MOENOTES_ASSET_DEPLOY_KEY_B64" | base64 -d > "$KEY"
+                printf '%s' "$MOENOTES_ASSET_DEPLOY_KEY_B64" | tr -d '"\047\r\n ' | base64 -d > "$KEY"
                 printf '%s\n' "$MOENOTES_ASSET_DEPLOY_KNOWN_HOSTS" > "$KNOWN_HOSTS"
                 chmod 0600 "$KEY" "$KNOWN_HOSTS"
                 "$PYTHON" -B -m deploy.store_cache push --store "$STORE" \
@@ -156,7 +156,7 @@ main:
                   --store "$CACHE/store" --master-root "$CACHE/masterdata-$CNB_BUILD_ID"
                 KEY="$CACHE/deploy_ed25519"
                 KNOWN_HOSTS="$CACHE/known_hosts"
-                printf '%s' "$MOENOTES_ASSET_DEPLOY_KEY_B64" | base64 -d > "$KEY"
+                printf '%s' "$MOENOTES_ASSET_DEPLOY_KEY_B64" | tr -d '"\047\r\n ' | base64 -d > "$KEY"
                 printf '%s\n' "$MOENOTES_ASSET_DEPLOY_KNOWN_HOSTS" > "$KNOWN_HOSTS"
                 chmod 0600 "$KEY" "$KNOWN_HOSTS"
                 "$MOENOTES_UPDATER_PYTHON" -B -m deploy.store_cache push --store "$CACHE/store" \
@@ -176,7 +176,7 @@ main:
                   --store "$CACHE/store" --master-root "$CACHE/masterdata-$CNB_BUILD_ID"
                 KEY="$CACHE/deploy_ed25519"
                 KNOWN_HOSTS="$CACHE/known_hosts"
-                printf '%s' "$MOENOTES_ASSET_DEPLOY_KEY_B64" | base64 -d > "$KEY"
+                printf '%s' "$MOENOTES_ASSET_DEPLOY_KEY_B64" | tr -d '"\047\r\n ' | base64 -d > "$KEY"
                 printf '%s\n' "$MOENOTES_ASSET_DEPLOY_KNOWN_HOSTS" > "$KNOWN_HOSTS"
                 chmod 0600 "$KEY" "$KNOWN_HOSTS"
                 "$MOENOTES_UPDATER_PYTHON" -B -m deploy.store_cache push --store "$CACHE/store" \
@@ -196,7 +196,7 @@ main:
                   --store "$CACHE/store" --master-root "$CACHE/masterdata-$CNB_BUILD_ID"
                 KEY="$CACHE/deploy_ed25519"
                 KNOWN_HOSTS="$CACHE/known_hosts"
-                printf '%s' "$MOENOTES_ASSET_DEPLOY_KEY_B64" | base64 -d > "$KEY"
+                printf '%s' "$MOENOTES_ASSET_DEPLOY_KEY_B64" | tr -d '"\047\r\n ' | base64 -d > "$KEY"
                 printf '%s\n' "$MOENOTES_ASSET_DEPLOY_KNOWN_HOSTS" > "$KNOWN_HOSTS"
                 chmod 0600 "$KEY" "$KNOWN_HOSTS"
                 "$MOENOTES_UPDATER_PYTHON" -B -m deploy.store_cache push --store "$CACHE/store" \
@@ -216,7 +216,7 @@ main:
                   --store "$CACHE/store" --master-root "$CACHE/masterdata-$CNB_BUILD_ID"
                 KEY="$CACHE/deploy_ed25519"
                 KNOWN_HOSTS="$CACHE/known_hosts"
-                printf '%s' "$MOENOTES_ASSET_DEPLOY_KEY_B64" | base64 -d > "$KEY"
+                printf '%s' "$MOENOTES_ASSET_DEPLOY_KEY_B64" | tr -d '"\047\r\n ' | base64 -d > "$KEY"
                 printf '%s\n' "$MOENOTES_ASSET_DEPLOY_KNOWN_HOSTS" > "$KNOWN_HOSTS"
                 chmod 0600 "$KEY" "$KNOWN_HOSTS"
                 "$MOENOTES_UPDATER_PYTHON" -B -m deploy.store_cache push --store "$CACHE/store" \
@@ -272,7 +272,7 @@ main:
                 KEY="$CACHE/deploy_ed25519"
                 KNOWN_HOSTS="$CACHE/known_hosts"
                 install -d -m 0700 "$CACHE/ssh"
-                printf '%s' "$MOENOTES_ASSET_DEPLOY_KEY_B64" | base64 -d > "$KEY"
+                printf '%s' "$MOENOTES_ASSET_DEPLOY_KEY_B64" | tr -d '"\047\r\n ' | base64 -d > "$KEY"
                 printf '%s\n' "$MOENOTES_ASSET_DEPLOY_KNOWN_HOSTS" > "$KNOWN_HOSTS"
                 chmod 0600 "$KEY" "$KNOWN_HOSTS"
                 "$MOENOTES_UPDATER_PYTHON" -B -m deploy.client publish \

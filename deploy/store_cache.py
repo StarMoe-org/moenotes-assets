@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import os
 import shlex
 import shutil
@@ -9,6 +10,36 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+
+
+def normalize_known_hosts(path: Path, host: str) -> None:
+    """Normalize CNB dotenv-imported known_hosts (strip quotes, optional base64, missing host prefix)."""
+    raw = path.read_text(encoding="utf-8", errors="replace").strip()
+    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ("'", '"'):
+        raw = raw[1:-1].strip()
+    if raw and " " not in raw and "\t" not in raw:
+        try:
+            decoded = base64.b64decode(raw, validate=True).decode("utf-8", errors="strict").strip()
+            if "ssh-" in decoded or "ecdsa-" in decoded:
+                raw = decoded
+        except Exception:
+            pass
+    lines = []
+    for line in raw.splitlines():
+        item = line.strip()
+        if not item or item.startswith("#"):
+            continue
+        if len(item) >= 2 and item[0] == item[-1] and item[0] in ("'", '"'):
+            item = item[1:-1].strip()
+        if item.startswith(("ssh-ed25519 ", "ssh-rsa ", "ecdsa-sha2-")):
+            item = f"{host} {item}"
+        lines.append(item)
+    if lines:
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+        os.chmod(path, 0o600)
+        parts = lines[0].split()
+        print(f"[store-cache] known_hosts entries={len(lines)} first_host={parts[0] if parts else '?'} "
+              f"key_type={parts[1] if len(parts) > 1 else '?'}", file=sys.stderr, flush=True)
 
 
 def _ssh_cmd(args: argparse.Namespace) -> str:
@@ -106,6 +137,7 @@ def main(argv: list[str] | None = None) -> int:
         print("[store-cache] rsync and ssh are required", file=sys.stderr)
         return 2
     try:
+        normalize_known_hosts(args.known_hosts, args.host)
         if args.command == "pull":
             pull(args)
         else:
