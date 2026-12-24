@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import argparse
 import base64
+import json
 import os
 import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -104,6 +106,80 @@ def pull(args: argparse.Namespace) -> None:
     _run(cmd)
 
 
+def pull_meta(args: argparse.Namespace) -> None:
+    """Pull only lightweight metadata (~350 MB): published/, state/, text/json store blobs, and jacket webp thumbs."""
+    store = args.store.resolve()
+    store.mkdir(parents=True, exist_ok=True)
+    ssh = _ssh_cmd(args)
+    # Step 1: pull published/, state/, and small non-media store files (.json/.z/.gz/.sus/.bin).
+    meta_cmd = [
+        "rsync",
+        "-rltp",
+        "--partial",
+        "--info=stats2",
+        "--rsync-path=store-pull",
+        "--include=published/***",
+        "--include=state/***",
+        "--include=store/",
+        "--include=store/*/",
+        "--include=store/*/*.json",
+        "--include=store/*/*.z",
+        "--include=store/*/*.gz",
+        "--include=store/*/*.sus",
+        "--include=store/*/*.bin",
+        "--exclude=*",
+        "-e",
+        ssh,
+        f"{args.user}@{args.host}:./",
+        str(store) + os.sep,
+    ]
+    print(f"[store-cache] pulling lightweight metadata from {args.host} -> {store}", file=sys.stderr, flush=True)
+    _run(meta_cmd)
+    # Step 2: pull only the small jacket .webp thumbnails referenced by published/jackets/current.json (~3-5 MB).
+    jackets_ptr = store / "published" / "jackets" / "current.json"
+    if not jackets_ptr.is_file():
+        return
+    try:
+        revision = json.loads(jackets_ptr.read_bytes()).get("revision")
+        rev_file = store / "published" / "jackets" / "versions" / f"{revision}.json"
+        if not revision or not rev_file.is_file():
+            return
+        doc = json.loads(rev_file.read_bytes())
+        needed = set()
+        for scope in doc.get("languages", {}).values():
+            for entry in scope.get("entries", {}).values():
+                music = entry.get("music")
+                ref = music.get("file") if isinstance(music, dict) else None
+                if isinstance(ref, dict) and isinstance(ref.get("sha256"), str):
+                    sha = ref["sha256"]
+                    needed.add(f"store/{sha[:2]}/{sha}.webp")
+        missing = sorted(rel for rel in needed if not (store / rel).is_file())
+        if not missing:
+            return
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as flist:
+            flist.write("\n".join(missing) + "\n")
+            flist_path = flist.name
+        try:
+            thumb_cmd = [
+                "rsync",
+                "-rltp",
+                "--partial",
+                "--info=stats2",
+                "--rsync-path=store-pull",
+                f"--files-from={flist_path}",
+                "-e",
+                ssh,
+                f"{args.user}@{args.host}:./",
+                str(store) + os.sep,
+            ]
+            print(f"[store-cache] pulling {len(missing)} jacket thumbnails from {args.host}", file=sys.stderr, flush=True)
+            _run(thumb_cmd)
+        finally:
+            os.unlink(flist_path)
+    except Exception as error:
+        print(f"[store-cache] warning: jacket thumbnail prefetch skipped: {error}", file=sys.stderr, flush=True)
+
+
 def push(args: argparse.Namespace) -> None:
     store = args.store.resolve()
     if not store.is_dir():
@@ -148,7 +224,7 @@ def push(args: argparse.Namespace) -> None:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("pull", "push"):
+    for name in ("pull", "pull-meta", "push"):
         cmd = sub.add_parser(name)
         cmd.add_argument("--store", required=True, type=Path)
         cmd.add_argument("--host", required=True)
@@ -164,6 +240,8 @@ def main(argv: list[str] | None = None) -> int:
         normalize_known_hosts(args.known_hosts, args.host)
         if args.command == "pull":
             pull(args)
+        elif args.command == "pull-meta":
+            pull_meta(args)
         else:
             push(args)
     except Exception as error:

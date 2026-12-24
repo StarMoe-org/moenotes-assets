@@ -22,16 +22,18 @@ except ImportError:
 
 try:
     from .protocol import (CURRENT_NAME, RELEASES_NAME, ManifestError, _atomic_write, _fsync_directory,
-                           current_document, read_current, validate_release, _safe_path)
+                           current_document, read_current, validate_release, write_manifest, _safe_path)
 except ImportError:
     from protocol import (CURRENT_NAME, RELEASES_NAME, ManifestError, _atomic_write, _fsync_directory,
-                          current_document, read_current, validate_release, _safe_path)
+                          current_document, read_current, validate_release, write_manifest, _safe_path)
 
 
 DEFAULT_ROOT = Path("/mnt/storage/moenotes-assets")
 DEFAULT_KEEP = 3
 DEFAULT_MAX_FILES = 500_000
 DEFAULT_MAX_BYTES = 300 * 1024 * 1024 * 1024
+LINKS_NAME = "links.json"
+LINKS_FORMAT = "moenotes.site-links/1"
 
 
 def _revision(value: str) -> str:
@@ -87,7 +89,12 @@ def _set_tree(root: Path, *, frozen: bool, owner: str | None, group: str | None,
             os.chown(path, 0 if frozen else (uid if uid is not None else -1),
                      (serve_gid if serve_gid is not None else gid) if frozen else (gid if gid is not None else -1))
     for path in files:
-        path.chmod(0o440 if frozen else 0o660)
+        if frozen:
+            # Hardlinked blobs shared with store-cache stay readable by both nginx (www-data) and store-pull.
+            shared = path.lstat().st_nlink > 1
+            path.chmod(0o444 if shared else 0o440)
+        else:
+            path.chmod(0o660)
     for path in reversed(directories + [root]):
         path.chmod(0o550 if frozen else 0o2770)
 
@@ -259,6 +266,77 @@ def publish(args: argparse.Namespace) -> dict:
         return _publish_locked(root, revision, args)
 
 
+def _staging_id(value: str) -> str:
+    if not (16 <= len(value) <= 64) or any(char not in "0123456789abcdef" for char in value):
+        raise ValueError("invalid staging id")
+    return value
+
+
+def _assemble_links(root: Path, staging: Path, store_cache: Path) -> int:
+    links_path = staging / LINKS_NAME
+    if links_path.is_symlink() or not links_path.is_file():
+        raise ManifestError("Missing delta links.json")
+    document = json.loads(links_path.read_bytes())
+    if not isinstance(document, dict) or document.get("format") != LINKS_FORMAT or not isinstance(document.get("links"), dict):
+        raise ManifestError("Invalid delta links.json")
+    store_root = store_cache.resolve()
+    staging_root = staging.resolve()
+    linked = 0
+    for dest_rel, src_rel in sorted(document["links"].items()):
+        dest_clean = _safe_path(dest_rel)
+        src_clean = _safe_path(src_rel)
+        if not src_clean.startswith("store/"):
+            raise ManifestError(f"Delta link source must live under store/: {src_clean}")
+        src = store_root.joinpath(*src_clean.split("/"))
+        if src.is_symlink() or not src.is_file() or not src.resolve().is_relative_to(store_root):
+            raise ManifestError(f"Missing store-cache blob for delta link: {src_clean}")
+        dst = staging_root.joinpath(*dest_clean.split("/"))
+        if not dst.resolve().is_relative_to(staging_root):
+            raise ManifestError(f"Delta link destination escapes staging: {dest_clean}")
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if dst.exists():
+            if dst.is_symlink() or not dst.is_file():
+                raise ManifestError(f"Unexpected existing target at delta link: {dest_clean}")
+            if dst.stat().st_ino != src.stat().st_ino or dst.stat().st_dev != src.stat().st_dev:
+                raise ManifestError(f"Conflicting file at delta link: {dest_clean}")
+            continue
+        os.link(src, dst)
+        linked += 1
+    links_path.chmod(0o660)
+    links_path.unlink()
+    return linked
+
+
+def publish_delta(args: argparse.Namespace) -> dict:
+    root = _real_directory(args.root, create=True)
+    _real_directory(root / "incoming", create=True)
+    _real_directory(root / RELEASES_NAME, create=True)
+    store_cache = _real_directory(args.store_cache if args.store_cache else root / "store-cache")
+    staging_id = _staging_id(args.revision)
+    with _publish_lock(root):
+        staging = root / "incoming" / staging_id
+        if not _version_directory(staging):
+            raise RuntimeError("missing staged delta release")
+        _remove_store_lock(staging)
+        linked = _assemble_links(root, staging, store_cache)
+        manifest = write_manifest(
+            staging,
+            source=args.source or "delta",
+            entrypoint="build.json",
+            max_files=args.max_files,
+            max_bytes=args.max_bytes,
+        )
+        revision = manifest["revision"]
+        target_staging = root / "incoming" / revision
+        if target_staging != staging:
+            if _version_directory(target_staging):
+                _discard_upload(target_staging)
+            os.replace(staging, target_staging)
+        result = _publish_locked(root, revision, args)
+        result["linked_files"] = linked
+        return result
+
+
 def status(args: argparse.Namespace) -> dict:
     root = _real_directory(args.root)
     with _publish_lock(root):
@@ -284,9 +362,11 @@ def prune(args: argparse.Namespace) -> dict:
 
 def parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("publish", "status", "prune"))
-    parser.add_argument("revision", nargs="?", help="SHA-256 release revision for publish")
+    parser.add_argument("command", choices=("publish", "publish-delta", "status", "prune"))
+    parser.add_argument("revision", nargs="?", help="SHA-256 release revision for publish or staging id for publish-delta")
     parser.add_argument("--root", type=Path, default=DEFAULT_ROOT)
+    parser.add_argument("--store-cache", type=Path, default=None)
+    parser.add_argument("--source", default="delta")
     parser.add_argument("--keep", type=int, default=DEFAULT_KEEP)
     parser.add_argument("--max-files", type=int, default=DEFAULT_MAX_FILES)
     parser.add_argument("--max-bytes", type=int, default=DEFAULT_MAX_BYTES)
@@ -298,13 +378,20 @@ def parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
-    if args.command == "publish" and args.revision is None:
-        print("publish requires a revision", file=sys.stderr)
+    if args.command in ("publish", "publish-delta") and args.revision is None:
+        print(f"{args.command} requires a revision or staging id", file=sys.stderr)
         return 2
     try:
-        result = publish(args) if args.command == "publish" else status(args) if args.command == "status" else prune(args)
+        if args.command == "publish":
+            result = publish(args)
+        elif args.command == "publish-delta":
+            result = publish_delta(args)
+        elif args.command == "status":
+            result = status(args)
+        else:
+            result = prune(args)
     except (KeyError, ManifestError, OSError, RuntimeError, ValueError) as error:
-        print(f"asset publication aborted ({type(error).__name__})", file=sys.stderr)
+        print(f"asset publication aborted ({type(error).__name__}): {error}", file=sys.stderr)
         return 2
     print(json.dumps(result, sort_keys=True))
     return 0

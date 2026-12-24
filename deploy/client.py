@@ -105,6 +105,46 @@ def publish(args: argparse.Namespace) -> dict:
     return {"local": summary, "remote": report}
 
 
+def publish_delta(args: argparse.Namespace) -> dict:
+    if shutil.which("rsync") is None:
+        raise DeployError("rsync is required for delta deployment")
+    if shutil.which("ssh") is None:
+        raise DeployError("ssh is required for remote deployment")
+    if args.remote_root.rstrip("/") != "/mnt/storage/moenotes-assets":
+        raise DeployError("remote root differs from the restricted server configuration")
+    if args.input.is_symlink() or not args.input.is_dir():
+        raise DeployError("input must be a real delta site directory")
+    source_dir = args.input.resolve()
+    links_file = source_dir / "links.json"
+    if not links_file.is_file():
+        raise DeployError("delta directory is missing links.json (run updater.site with --link-manifest)")
+    if args.known_hosts and args.known_hosts.is_file():
+        from .store_cache import normalize_known_hosts
+        normalize_known_hosts(args.known_hosts, args.host)
+    import hashlib
+    staging_id = hashlib.sha256(links_file.read_bytes() + (source_dir / "build.json").read_bytes()).hexdigest()[:32]
+    ssh = _ssh_base(args)
+    rsync = [
+        "rsync",
+        "-rltp",
+        "-c",
+        "--partial",
+        "--info=stats2",
+        "-e",
+        " ".join(shlex.quote(part) for part in ssh[:-1]),
+        str(source_dir) + os.sep,
+        f"{ssh[-1]}:{staging_id}/",
+    ]
+    _run(rsync)
+    remote_cmd = ssh + [f"publish-delta {staging_id} {args.source}"]
+    result = _run(remote_cmd, quiet=True)
+    try:
+        report = json.loads(result.stdout)
+    except json.JSONDecodeError as error:
+        raise DeployError(f"remote publisher returned invalid JSON: {result.stdout[:300]}") from error
+    return {"staging_id": staging_id, "remote": report}
+
+
 def publish_local(args: argparse.Namespace) -> dict:
     from . import remote
 
@@ -133,7 +173,7 @@ def publish_local(args: argparse.Namespace) -> dict:
 def parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("prepare", "publish", "publish-local"):
+    for name in ("prepare", "publish", "publish-delta", "publish-local"):
         command = sub.add_parser(name)
         command.add_argument("--input", type=Path, required=True, help="combined site directory")
         command.add_argument("--source", default="combined")
@@ -143,9 +183,9 @@ def parser() -> argparse.ArgumentParser:
         command.add_argument("--keep", type=int, default=3)
         if name == "publish-local":
             command.add_argument("--remote-root", required=True, type=Path)
-        elif name == "publish":
+        elif name in ("publish", "publish-delta"):
             command.add_argument("--remote-root", default="/mnt/storage/moenotes-assets", help="Expected server-side deployment root")
-        if name == "publish":
+        if name in ("publish", "publish-delta"):
             command.add_argument("--host", required=True)
             command.add_argument("--user", default="moenotes-assets-deploy")
             command.add_argument("--port", type=int, default=22)
@@ -162,6 +202,8 @@ def main(argv: list[str] | None = None) -> int:
             result = prepare(args)
         elif args.command == "publish":
             result = publish(args)
+        elif args.command == "publish-delta":
+            result = publish_delta(args)
         else:
             result = publish_local(args)
     except (DeployError, ManifestError, OSError, ValueError) as error:

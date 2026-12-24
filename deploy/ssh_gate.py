@@ -14,6 +14,7 @@ RSYNC_PATH = "/usr/local/libexec/moenotes-assets/rrsync"
 PUBLISHER = "/usr/local/sbin/moenotes-assets-publish"
 SUDO = "/usr/bin/sudo"
 _REVISION = re.compile(r"publish ([0-9a-f]{64})")
+_DELTA = re.compile(r"publish-delta ([0-9a-f]{16,64}) ([A-Za-z0-9_.:/-]{1,128})")
 
 
 def _exec_rrsync(mode: list[str], root: str, rewritten_command: str | None = None) -> int:
@@ -36,6 +37,12 @@ def main() -> int:
     match = _REVISION.fullmatch(original)
     if match:
         os.execv(SUDO, [SUDO, "-n", PUBLISHER, "publish", match.group(1),
+                        "--upload-owner", "moenotes-assets-deploy", "--upload-group", "moenotes-assets-upload",
+                        "--serve-group", "www-data"])
+    delta = _DELTA.fullmatch(original)
+    if delta:
+        os.execv(SUDO, [SUDO, "-n", PUBLISHER, "publish-delta", delta.group(1),
+                        "--source", delta.group(2),
                         "--upload-owner", "moenotes-assets-deploy", "--upload-group", "moenotes-assets-upload",
                         "--serve-group", "www-data"])
     print("unsupported deployment command", file=sys.stderr)

@@ -121,6 +121,49 @@ class RemotePublicationTests(unittest.TestCase):
         self.assertEqual(read_current(self.root)["revision"], first["revision"])
         self.assertEqual(read_current(self.root)["generation"], 3)
 
+    def test_publish_delta_hardlinks_store_blobs_and_publishes_atomically(self):
+        store_cache = self.root / "store-cache"
+        blob_path = store_cache / "store" / "ab" / ("ab" * 32 + ".png")
+        blob_path.parent.mkdir(parents=True, exist_ok=True)
+        blob_path.write_bytes(b"png-bytes")
+
+        staging_id = "0123456789abcdef0123456789abcdef"
+        staging = self.root / "incoming" / staging_id
+        staging.mkdir(parents=True)
+        (staging / "build.json").write_bytes(b'{"siteRoot":"versions/v1"}')
+        (staging / "links.json").write_text(json.dumps({
+            "format": "moenotes.site-links/1",
+            "links": {
+                "versions/v1/zh-Hans/Image/a.png": f"store/ab/{'ab' * 32}.png",
+                "versions/v1/zh-Hant/Image/a.png": f"store/ab/{'ab' * 32}.png",
+            },
+        }), encoding="utf-8")
+
+        delta_args = argparse.Namespace(
+            command="publish-delta",
+            revision=staging_id,
+            root=self.root,
+            store_cache=store_cache,
+            source="gha:test",
+            keep=3,
+            max_files=10,
+            max_bytes=1024,
+            upload_owner=None,
+            upload_group=None,
+            serve_group=None,
+        )
+        result = remote.publish_delta(delta_args)
+        self.assertTrue(result["published"])
+        self.assertEqual(result["linked_files"], 2)
+        version = self.root / "versions" / result["revision"]
+        self.assertFalse((version / "links.json").exists())
+        a = version / "versions" / "v1" / "zh-Hans" / "Image" / "a.png"
+        b = version / "versions" / "v1" / "zh-Hant" / "Image" / "a.png"
+        self.assertEqual(a.read_bytes(), b"png-bytes")
+        self.assertEqual(a.stat().st_ino, blob_path.stat().st_ino)
+        self.assertEqual(b.stat().st_ino, blob_path.stat().st_ino)
+        self.assertEqual(remote.status(argparse.Namespace(root=self.root, max_files=10, max_bytes=1024))["valid"], True)
+
     def test_corrupt_stage_does_not_change_live_pointer_and_can_retry(self):
         client.publish_local(self.publish_local_args)
         before = (self.root / CURRENT_NAME).read_bytes()

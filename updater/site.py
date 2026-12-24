@@ -8,12 +8,14 @@ from . import companions, player_site
 from .assets import check_output
 from .music_site import MARKER, immutable, outputs
 from .pipeline import SOURCES
-from .publication import ROOT, IntegrityError, digest, encode, root_collections, root_pointer
+from .publication import ROOT, IntegrityError, digest, encode, object_key, root_collections, root_pointer
 from .release import COLLECTIONS, validate_assets
 from .storage import Conflict, LocalStore, _validate_key
 
 
 FORMAT = "moenotes.site/1"
+LINKS_FILE = "links.json"
+LINKS_FORMAT = "moenotes.site-links/1"
 LOCALES = [locale for region, locale in SOURCES.values()]
 
 
@@ -113,7 +115,7 @@ def browser_documents(publications):
     return documents
 
 
-def publish(store, output, *, player=None):
+def publish(store, output, *, player=None, link_manifest=False):
     if not store.is_dir() or store.resolve().is_relative_to(output.resolve()) or output.resolve().is_relative_to(store.resolve()):
         raise ValueError("Expected an existing store and an independent output directory")
     if player is not None and (player.resolve().is_relative_to(output.resolve()) or output.resolve().is_relative_to(player.resolve())):
@@ -169,22 +171,34 @@ def publish(store, output, *, player=None):
         extra["companions"] = dict(companion.metadata, revision=companion.revision)
     index = encode(dict(format=FORMAT, root=root, music=music, servers=servers, files=hashes, **extra))
     directory = f"versions/{digest(index)}"
+    links = {}
     for name, ref in paths.items():
-        if ref.get("_companions"):
-            value = companions.load(source, ref["sha256"])
-            if digest(value) != ref["sha256"]:
-                raise IntegrityError(f"Companion object changed during export: {name}")
+        target_rel = f"{directory}/{name}"
+        if link_manifest:
+            links[target_rel] = companions.blob_key(ref["sha256"]) if ref.get("_companions") else object_key(ref)
         else:
-            value = scores.load(ref)
-        immutable(site, f"{directory}/{name}", value)
+            if ref.get("_companions"):
+                value = companions.load(source, ref["sha256"])
+                if digest(value) != ref["sha256"]:
+                    raise IntegrityError(f"Companion object changed during export: {name}")
+            else:
+                value = scores.load(ref)
+            immutable(site, target_rel, value)
     for name, value in data.items():
         immutable(site, f"{directory}/{name}", value)
     for name, sha in player_files.items():
-        value = player_site.load(source, sha) if pinned else player_site.read_file(player, name)
-        if digest(value) != sha:
-            raise Conflict(f"Player file changed during export: {name}")
-        immutable(site, f"{directory}/chart-site/{name}", value)
+        target_rel = f"{directory}/chart-site/{name}"
+        if link_manifest and pinned:
+            links[target_rel] = player_site.blob_key(sha)
+        else:
+            value = player_site.load(source, sha) if pinned else player_site.read_file(player, name)
+            if digest(value) != sha:
+                raise Conflict(f"Player file changed during export: {name}")
+            immutable(site, target_rel, value)
     immutable(site, f"{directory}/index.json", index)
+    if link_manifest:
+        site.write(LINKS_FILE, encode(dict(format=LINKS_FORMAT, links=links)),
+                   site.read(LINKS_FILE)[1] if site.read(LINKS_FILE) else None)
     marker = dict(format=FORMAT, root=root, generation=generation, siteRoot=directory, music=music,
                   servers=servers, assets=len(paths), files=len(hashes), **extra)
     if source.read(ROOT) != initial:
@@ -203,9 +217,12 @@ def main():
     parser.add_argument("--store", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--player", type=Path, help="Include an existing local format 2 chart/model site")
+    parser.add_argument("--link-manifest", action="store_true",
+                        help="Emit links.json referencing store/ blobs instead of copying large blobs into output")
     args = parser.parse_args()
     try:
-        print(json.dumps(publish(args.store, args.output, player=args.player), sort_keys=True))
+        print(json.dumps(publish(args.store, args.output, player=args.player, link_manifest=args.link_manifest),
+                         sort_keys=True))
     except Exception as error:
         print(f"Site export aborted ({type(error).__name__}): {error}", file=sys.stderr)
         return 2

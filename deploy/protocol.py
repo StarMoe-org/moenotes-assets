@@ -95,7 +95,23 @@ def _safe_revision(value: object) -> str:
     return value
 
 
-def _hash_file(path: Path) -> tuple[int, str]:
+def _hash_file(path: Path, cache: dict[tuple[int, int], tuple[int, str]] | None = None) -> tuple[int, str]:
+    if cache is not None:
+        st = path.stat()
+        if st.st_ino != 0:
+            key = (st.st_dev, st.st_ino)
+            cached = cache.get(key)
+            if cached is not None and cached[0] == st.st_size:
+                return cached
+            total = 0
+            hasher = hashlib.sha256()
+            with path.open("rb") as handle:
+                while chunk := handle.read(1024 * 1024):
+                    total += len(chunk)
+                    hasher.update(chunk)
+            result = (total, hasher.hexdigest())
+            cache[key] = result
+            return result
     total = 0
     hasher = hashlib.sha256()
     with path.open("rb") as handle:
@@ -188,8 +204,9 @@ def build_manifest(root: Path, *, source: str = "combined", entrypoint: str = "b
     entrypoint = _safe_path(entrypoint)
     files = []
     total_bytes = 0
+    inode_cache: dict[tuple[int, int], tuple[int, str]] = {}
     for relative, path in _iter_files(root):
-        size, checksum = _hash_file(path)
+        size, checksum = _hash_file(path, inode_cache)
         files.append({"path": relative, "bytes": size, "sha256": checksum})
         total_bytes += size
         if max_files is not None and len(files) > max_files:
@@ -254,8 +271,9 @@ def validate_release(root: Path, *, expected_revision: str | None = None, max_fi
         raise ManifestError(f"Missing release file: {missing[0]}")
     if extra:
         raise ManifestError(f"Unexpected release file: {extra[0]}")
+    inode_cache: dict[tuple[int, int], tuple[int, str]] = {}
     for path, item in expected.items():
-        size, checksum = _hash_file(actual[path])
+        size, checksum = _hash_file(actual[path], inode_cache)
         if size != item["bytes"] or checksum != item["sha256"]:
             raise ManifestError(f"Release file checksum mismatch: {path}")
     return {
