@@ -64,21 +64,42 @@ def stage(store, directory, previous=None):
     return revision
 
 
-def restore(store, revision):
+def validate_counts(counts):
+    if not isinstance(counts, dict) or not set(counts) <= {"charts", "models", "apk_data"}:
+        raise IntegrityError("Invalid player counts")
+    for kind, value in counts.items():
+        if type(value) is not int or value < 0:
+            raise IntegrityError("Invalid player count")
+    if not any(counts.values()):
+        raise IntegrityError("No player charts, models, or APK-derived data")
+    return counts
+
+
+def restore(store, revision, *, verify_blobs=True):
     index = read_version(store, revision, "player", FORMAT)
     files = index.get("files")
     if not isinstance(files, dict):
         raise IntegrityError("Invalid player file map")
+    counts = index.get("counts")
+    if not verify_blobs:
+        for name, sha in files.items():
+            try:
+                _validate_key(name)
+            except ValueError as error:
+                raise IntegrityError("Invalid player file path") from error
+            checked_hash(sha)
+        validate_counts(counts)
+        return files, counts
 
     def read(name):
         if name not in files:
             raise IntegrityError(f"Missing player file: {name}")
         return load(store, files[name])
 
-    hashes, counts = _verify(read, files.__contains__)
-    if hashes != files or counts != index.get("counts"):
+    hashes, verified_counts = _verify(read, files.__contains__)
+    if hashes != files or verified_counts != counts:
         raise IntegrityError("Player snapshot differs from its manifests")
-    return hashes, counts
+    return hashes, verified_counts
 
 
 def _check_references(read, kind, doc):

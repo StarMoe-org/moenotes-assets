@@ -159,7 +159,8 @@ def publish(store, output, *, player=None, link_manifest=False):
     player_files = {}
     extra = {}
     if pinned or player is not None:
-        player_files, counts = player_site.restore(source, pinned) if pinned else player_site.verify(player)
+        player_files, counts = (player_site.restore(source, pinned, verify_blobs=verify_blobs)
+                               if pinned else player_site.verify(player))
         for kind in ("charts", "models", "apk_data"):
             if prior_player.get(kind) and not counts.get(kind):
                 raise IntegrityError(f"Missing previously included player {kind}")

@@ -80,9 +80,9 @@ def publish(store, rollback=None, *, player=None, player_revision=None, companio
             refs["player"] = player_site.stage(store, player, prior.get("player"))
         elif player_revision is not None:
             player_revision = checked_hash(player_revision)
-            _, counts = player_site.restore(store, player_revision)
+            _, counts = player_site.restore(store, player_revision, verify_blobs=verify_blobs)
             if prior.get("player"):
-                old_counts = player_site.restore(store, prior["player"])[1]
+                old_counts = player_site.restore(store, prior["player"], verify_blobs=verify_blobs)[1]
                 for kind in ("charts", "models", "apk_data"):
                     if old_counts.get(kind) and not counts.get(kind):
                         raise IntegrityError(f"Missing previously published player {kind}")
@@ -111,7 +111,7 @@ def publish(store, rollback=None, *, player=None, player_revision=None, companio
 
     validate(**pubs, verify_blobs=verify_blobs)
     if "player" in refs:
-        player_site.restore(store, refs["player"])
+        player_site.restore(store, refs["player"], verify_blobs=verify_blobs)
     if rollback is None:
         if revision != previous:
             key = version_key(revision, "root")
