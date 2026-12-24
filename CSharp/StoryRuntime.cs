@@ -162,6 +162,8 @@ public static class StoryRuntime
         {
             var path = NodePath(node);
             if (path == "UIAdvWidget") continue;
+            // Unity allows duplicate sibling names (e.g. decorative separators); StoryUI addresses nodes by path.
+            if (aggregate.ContainsKey(path)) continue;
             AddNode(aggregate, order, ProjectUiNode(CloneObject(node)), path);
         }
         var talkViewIndex = order.IndexOf(TalkWindowParent);
@@ -263,13 +265,6 @@ public static class StoryRuntime
                 AddResource(tables["textures"], path, TextureRecord(texture, path, ReferenceName(texture, "transition texture")), "textures");
                 AddResource(tables["transitions"], address, asset, "transitions");
             }
-        foreach (var path in order)
-        {
-            var projected = new PyObject();
-            foreach (var (key, value) in aggregate[path])
-                if (key != "components") projected[key] = value;
-            aggregate[path] = projected;
-        }
         var frontCanvas = aggregate["UIAdvWidget/FrontCanvas"];
         Require(frontCanvas.Get("canvas") is PyObject && frontCanvas.Get("canvasScaler") is PyObject,
             "FrontCanvas is missing its real Canvas or CanvasScaler component");
@@ -297,6 +292,13 @@ public static class StoryRuntime
         var dialogs = OptionalObject(uiManager, "dialogs") ?? OptionalObject(widget, "dialogs");
         var chatWidgetRecord = chatWidgetPrefab != null ? ProjectChatWidgetRecord(chatWidgetNodes)
             : OptionalObject(uiManager, "chatWidget") ?? OptionalObject(widget, "chatWidget");
+        foreach (var path in order)
+        {
+            var projected = new PyObject();
+            foreach (var (key, value) in aggregate[path])
+                if (key != "components") projected[key] = value;
+            aggregate[path] = projected;
+        }
 
         return new PyObject
         {
@@ -482,17 +484,17 @@ public static class StoryRuntime
         };
     }
 
-    static string ProjectLetterboxSprite(PyObject widget, IReadOnlyDictionary<string, PyObject> nodes)
+    static string? ProjectLetterboxSprite(PyObject widget, IReadOnlyDictionary<string, PyObject> nodes)
     {
-        var names = new List<string>();
+        var names = new List<string?>();
         foreach (var path in new[] { "UIAdvWidget/AdvLetterBoxCanvas/TopBand", "UIAdvWidget/AdvLetterBoxCanvas/BottomBand" })
         {
             Require(nodes.TryGetValue(path, out var node) && node!.Get("image") is PyObject, $"Real letterbox Image missing: {path}");
-            var name = ((PyObject)node!["image"]!).Get("sprite") as string;
-            Require(!string.IsNullOrWhiteSpace(name), $"{path} has no serialized Sprite");
-            names.Add(name!);
+            names.Add(((PyObject)node!["image"]!).Get("sprite") as string);
         }
-        Require(names.Distinct(StringComparer.Ordinal).Count() == 1, "Letterbox bands do not share one Sprite");
+        if (names.All(name => name == null)) return null;
+        Require(names.All(name => !string.IsNullOrWhiteSpace(name)) && names.Distinct(StringComparer.Ordinal).Count() == 1,
+            "Letterbox bands do not share one Sprite");
         return names[0];
     }
 
@@ -656,6 +658,14 @@ public static class StoryRuntime
                     if (type.Split('.').Last() is "Sprite" or "Material" or "Texture2D" or "AnimatorController" or
                         "AnimatorOverrideController" or "RuntimeAnimatorController" or "AnimationClip" or "TMP_FontAsset")
                         return name is { Length: > 0 } ? name : throw new InvalidDataException($"{label}.{field} asset reference has no real name");
+                    if (type.Split('.').Last() == "Shader")
+                    {
+                        var shaderName = obj.Get("shader") as string ?? name;
+                        return shaderName is { Length: > 0 } ? shaderName : throw new InvalidDataException($"{label}.{field} shader reference has no real name");
+                    }
+                    if (type.Split('.').Last() == "MonoBehaviour" && obj.Get("script") is string script &&
+                        script.Length > 0 && name is { Length: > 0 })
+                        return name;
                     throw new InvalidDataException($"{label}.{field} has an unresolved UI PPtr of type {type}");
                 }
                 var output = new PyObject();
@@ -889,14 +899,29 @@ public static class StoryRuntime
             AddResource(tables["materialKeywords"], name, keywords.Cast<object?>().ToList(), "materialKeywords");
         }
 
+        static (string Key, object? Value) PropertyPair(object? item, string materialName, string kind)
+        {
+            if (item is PyObject row)
+            {
+                var key = row.Get("first") as string ?? throw new InvalidDataException($"Material {materialName} has unnamed {kind} property");
+                Require(row.ContainsKey("second"), $"Material {materialName} property {key} has no value");
+                return (key, row["second"]);
+            }
+            if (item is IList pair && pair.Count == 2)
+            {
+                var key = pair[0] as string ?? throw new InvalidDataException($"Material {materialName} has unnamed {kind} property");
+                return (key, pair[1]);
+            }
+            throw new InvalidDataException($"Material {materialName} has invalid {kind} property");
+        }
+
         void ProjectTextureProperties(object? value, string materialName, PyObject output)
         {
             if (value is not IList list) return;
             foreach (var item in list.Cast<object?>())
             {
-                var row = item as PyObject ?? throw new InvalidDataException($"Material {materialName} has invalid texture property");
-                var key = row.Get("first") as string ?? throw new InvalidDataException($"Material {materialName} has unnamed texture property");
-                var setting = row.Get("second") as PyObject ?? throw new InvalidDataException($"Material {materialName} texture {key} has no serialized value");
+                var (key, rawSetting) = PropertyPair(item, materialName, "texture");
+                var setting = rawSetting as PyObject ?? throw new InvalidDataException($"Material {materialName} texture {key} has no serialized value");
                 var texture = setting.Get("m_Texture");
                 if (texture == null) continue;
                 Require(texture is PyObject && ReferenceType(texture) == "Texture2D",
@@ -916,10 +941,8 @@ public static class StoryRuntime
             if (value is not IList list) return;
             foreach (var item in list.Cast<object?>())
             {
-                var row = item as PyObject ?? throw new InvalidDataException($"Material {materialName} has invalid scalar property");
-                var key = row.Get("first") as string ?? throw new InvalidDataException($"Material {materialName} has unnamed scalar property");
-                Require(row.ContainsKey("second"), $"Material {materialName} property {key} has no value");
-                output[key] = Clone(row["second"]);
+                var (key, scalar) = PropertyPair(item, materialName, "scalar");
+                output[key] = Clone(scalar);
             }
         }
 
@@ -928,10 +951,9 @@ public static class StoryRuntime
             if (value is not IList list) return;
             foreach (var item in list.Cast<object?>())
             {
-                var row = item as PyObject ?? throw new InvalidDataException($"Material {materialName} has invalid color property");
-                var key = row.Get("first") as string ?? throw new InvalidDataException($"Material {materialName} has unnamed color property");
-                Require(row.Get("second") is PyObject, $"Material {materialName} property {key} has no serialized color");
-                output[key] = Clone(row["second"]);
+                var (key, color) = PropertyPair(item, materialName, "color");
+                Require(color is PyObject, $"Material {materialName} property {key} has no serialized color");
+                output[key] = Clone(color);
             }
         }
     }
@@ -1470,14 +1492,12 @@ public static class StoryRuntime
         var list = RequiredList(prefab!, "nodes", $"{label}.nodes");
         Require(list.Count > 0, $"{label}.nodes is empty");
         var result = new List<PyObject>(list.Count);
-        var paths = new HashSet<string>(StringComparer.Ordinal);
         foreach (var item in list)
         {
             Require(item is PyObject, $"{label}.nodes contains a non-object");
             var node = (PyObject)item!;
             var path = RequiredString(node, "path", $"{label} node path");
             SafePath(path, $"{label} node path");
-            Require(paths.Add(path), $"duplicate {label} node path {path}");
             result.Add(node);
         }
         if (expectedRoot != null)

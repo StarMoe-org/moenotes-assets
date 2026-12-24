@@ -41,6 +41,8 @@ public sealed partial class AssetService
     {
         async Task<PlayerStoryRuntimePrefab> ReadSetting(string key)
         {
+            if (apk.Data.StoryRuntime.TryGetValue(key, out var embedded))
+                return ParseApkStoryRuntimePrefab(key, embedded);
             var target = source.Catalog.Target(key);
             if (target.ResourceType != "UnityEngine.TextAsset")
                 return await ExportRuntimeDocument(source, key, apk.Directory, token);
@@ -96,11 +98,16 @@ public sealed partial class AssetService
 
         async Task<PlayerStoryRuntimePrefab> Prefab(string key)
         {
-            Require(source.Catalog.Keys.ContainsKey(key),
-                $"Missing Story runtime Catalog key {source.Region}/{source.Snapshot.Locale}/{key}");
             if (byKey.TryGetValue(key, out var cached)) return cached;
-            var result = await settings.Shared.GetOrAdd(key, id => new Lazy<Task<PlayerStoryRuntimePrefab>>(
-                () => ExportRuntimeDocument(source, id, apk.Directory, token))).Value;
+            if (!apk.Data.StoryRuntime.ContainsKey(key))
+                Require(source.Catalog.Keys.ContainsKey(key),
+                    $"Missing Story runtime Catalog key {source.Region}/{source.Snapshot.Locale}/{key}");
+            var result = await settings.Shared.GetOrAdd(key, id => new Lazy<Task<PlayerStoryRuntimePrefab>>(() =>
+            {
+                if (apk.Data.StoryRuntime.TryGetValue(id, out var embedded))
+                    return Task.FromResult(ParseApkStoryRuntimePrefab(id, embedded));
+                return ExportRuntimeDocument(source, id, apk.Directory, token);
+            })).Value;
             byKey.Add(key, result);
             return result;
         }
@@ -154,12 +161,12 @@ public sealed partial class AssetService
 
         var talkKeys = new Dictionary<string, string>(StringComparer.Ordinal)
         {
-            [RuntimeDefaultTalkWindowName] = ResolveTalkWindowKey(source, RuntimeDefaultTalkWindowName)
+            [RuntimeDefaultTalkWindowName] = ResolveTalkWindowKey(source, apk.Data, RuntimeDefaultTalkWindowName)
         };
         foreach (var resource in document.Episode.Resources.Where(resource => resource.Kind == "talkwindow"))
         {
             Require(resource.Present, $"Story runtime talk-window closure is missing {resource.Address}");
-            var key = ResolveTalkWindowKey(source, resource.Address);
+            var key = ResolveTalkWindowKey(source, apk.Data, resource.Address);
             var name = TalkWindowName(key);
             if (talkKeys.TryGetValue(name, out var previous))
                 Require(StringComparer.Ordinal.Equals(previous, key), $"Story runtime talk-window key conflict {name}");
@@ -226,7 +233,23 @@ public sealed partial class AssetService
         return ParseProductionStoryRuntimePrefab(key, export.Artifacts);
     }
 
-    private static PlayerStoryRuntimePrefab ParseProductionStoryRuntimePrefab(string key, IReadOnlyList<PlayerStoryArtifact> artifacts)
+    internal async Task<PlayerStoryDocument[]> BuildStoryRuntimesFromApk(IReadOnlyList<PlayerStoryDocument> documents, PlayerApk apk, CancellationToken token)
+    {
+        var settings = new Dictionary<string, StorySettings>(StringComparer.Ordinal);
+        foreach (var source in documents.Select(document => document.Plan.Source).DistinctBy(source => source.Snapshot.Id))
+            settings.Add(source.Snapshot.Id, await LoadStorySettings(source, apk, token));
+        return await BuildProductionStoryRuntimes(documents, settings, token);
+    }
+
+    private static PlayerStoryRuntimePrefab ParseApkStoryRuntimePrefab(string key, ApkData.StoryRuntimeEntry entry)
+    {
+        var artifacts = entry.Artifacts.Select(item => new PlayerStoryArtifact(
+            new Artifact(item.Name, $"embedded APK story runtime {key}", item.MediaType, item.Bytes.LongLength, item.Sha256, null),
+            item.Bytes)).ToArray();
+        return ParseProductionStoryRuntimePrefab(key, artifacts);
+    }
+
+    internal static PlayerStoryRuntimePrefab ParseProductionStoryRuntimePrefab(string key, IReadOnlyList<PlayerStoryArtifact> artifacts)
     {
         var asset = AdvScene.ExpectedContainerType(key) != "GameObject";
         var expected = asset ? "asset.json" : "prefab.json";
@@ -268,14 +291,15 @@ public sealed partial class AssetService
         }
         return shards;
     }
-    private static string ResolveTalkWindowKey(ChartSource source, string value)
+    private static string ResolveTalkWindowKey(ChartSource source, ApkData apk, string value)
     {
         var name = value.Contains('/') ? TalkWindowName(value) : value;
         var ui = $"UI/Prefab/Parts/Adv/Talk/{AdvStory.RequirePath(name)}";
         var emb = $"EmbUI/Prefab/Parts/Adv/Talk/{AdvStory.RequirePath(name)}";
-        if (source.Catalog.Keys.ContainsKey(value) && IsTalkWindowPath(value, name)) return value;
-        if (source.Catalog.Keys.ContainsKey(ui)) return ui;
-        if (source.Catalog.Keys.ContainsKey(emb)) return emb;
+        bool Has(string key) => apk.StoryRuntime.ContainsKey(key) || source.Catalog.Keys.ContainsKey(key);
+        if (Has(value) && IsTalkWindowPath(value, name)) return value;
+        if (Has(ui)) return ui;
+        if (Has(emb)) return emb;
         throw new InvalidDataException($"Missing Story runtime talk-window Catalog key {source.Region}/{source.Snapshot.Locale}/{name}");
     }
 
