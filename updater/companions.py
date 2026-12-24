@@ -1608,6 +1608,8 @@ class _Closure:
             if (type(model.get("format")) is not int or model["format"] != 2 or model.get("name") != model_id
                     or model.get("key") != row["key"] or not isinstance(model_config, dict)):
                 raise CompanionError("Invalid model.json identity")
+            if type(model.get("motionSync")) is not bool:
+                raise CompanionError("Invalid model.json motionSync")
             textures = model_config.get("textures")
             required_files = [model_config.get("moc3"), model_config.get("prefab"), model_config.get("shaders"),
                               *(textures if isinstance(textures, list) else [])]

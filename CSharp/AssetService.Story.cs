@@ -517,7 +517,7 @@ public sealed partial class AssetService
                 var runtime = primary.Runtime ?? throw new InvalidDataException(
                     $"Story {advId} has no C# runtime producer output for {primary.Plan.Source.Region}/{primary.Plan.Source.Snapshot.Locale}");
                 var episode = LocalizedStoryEpisode(primary.Episode, available);
-                var common = PutProductionStoryRuntimeArtifacts(writer, runtime);
+                var common = PutProductionStoryRuntimeArtifacts(writer, runtime, primary.Episode.Resources);
                 var media = PutStoryMedia(primary, runtime, writer, common);
                 common["episode.json"] = writer.PutJson($"story/{advId}-episode.json", episode.Document());
                 common[$"story/{advId}.json"] = writer.PutJson($"story/{advId}.json", primary.Episode.Document());

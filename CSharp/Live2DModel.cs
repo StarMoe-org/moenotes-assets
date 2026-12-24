@@ -24,10 +24,12 @@ namespace MoenotesAssets;
 /// </summary>
 public static class Live2DModel
 {
-    public const int Format = 1;                          // model.json "format"
+    public const int Format = 2;                          // model.json "format" (nnnotes webmodel.MODEL_FORMAT)
     public const string Index = "model.json";
     public const string MaskKeyword = "CUBISM_MASK_ON";  // a drawable material's keyword: the drawable is masked
     public const string SummaryFile = "summary.json";   // written next to the files; not part of the model
+    public static readonly string[] StoryKeywords = ["_ADDITIONAL_LIGHTS_VERTEX"];
+    static readonly string[] MotionSyncComponents = ["CubismMotionSyncController", "Live2DMotionSyncCriAudioInput"];
     static readonly string[] StubAssets = ["CubismMoc"];  // the moc is written as <name>.moc3; the prefab names it only
 
     public static Artifact[] Build(WorkerJob job)
@@ -42,6 +44,23 @@ public static class Live2DModel
             return ex.Model(job.Target.Key, job.Target.Internal, job.Output);
         }
         finally { manager.UnloadAll(true); }
+    }
+
+    /// <summary>The prefab's root has a MotionSync controller with its CRI audio input (nnnotes has_motion_sync).</summary>
+    internal static bool HasMotionSync(PyObject prefab)
+    {
+        var classes = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var item in UnityTree.List(prefab["nodes"]))
+        {
+            var node = UnityTree.Obj(item);
+            if (UnityTree.Str(node["path"]).Contains('/')) continue;
+            foreach (var component in UnityTree.List(node["components"]))
+            {
+                var c = UnityTree.Obj(component);
+                if ((c.Get("class") as string ?? c.Get("type") as string) is { } name) classes.Add(name);
+            }
+        }
+        return MotionSyncComponents.All(classes.Contains);
     }
 
     /// <summary>CanvasInfo of a moc3 (section table at 0x40; entry 1 is the canvas info).</summary>
@@ -755,9 +774,10 @@ sealed class Live2DExporter
             ["canvas"] = canvas,
             ["shaders"] = "shaders/shaders.json",
             ["resources"] = resources,
+            ["motionSync"] = Live2DModel.HasMotionSync(prefab),
         };
         if (materials.Any(m => List(m["keywords"]).Contains(Live2DModel.MaskKeyword))) materials.AddRange(resources.Select(p => UnityTree.Obj(p.Value)));
-        var shaderFiles = ShaderDump.Files(dumps, materials);
+        var shaderFiles = ShaderDump.Files(dumps, materials, Live2DModel.StoryKeywords);
 
         var written = new List<Artifact>();
         void Put(string path, byte[] data, string mime)

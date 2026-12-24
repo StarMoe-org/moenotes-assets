@@ -25,7 +25,7 @@ public static partial class ModelSite
     public const string IndexFile = "models.json";
     public const string Live2DPrefix = "Character/Live2D/";
     // Part of every model's inputs: bump it when the model export changes to rebuild them all.
-    public const int BuildVersion = 1;
+    public const int BuildVersion = 2;
     static readonly string[] NameFields = ["character", "names", "label"];
     // MasterText columns by language code (nnnotes languages.LANGUAGES order)
     static readonly (string Code, string Column)[] Languages = [("ja", "_japanese"), ("en", "_english"), ("zh-Hant", "_traditionalChinese"), ("zh-Hans", "_simplifiedChinese"), ("ko", "_korean")];

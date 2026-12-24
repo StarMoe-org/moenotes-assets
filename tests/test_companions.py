@@ -175,12 +175,15 @@ def write_story_index(root, prefix, manifest, model_bytes):
     write(root, prefix + "stories.json", encode(dict(format="ournotes.stories/1", stories=[row])))
 
 
-def story_site_tree(root, prefix="", *, shared_ui=False, mutate=None, story_id=1, model_id="m",
+def story_site_tree(root, prefix="", *, shared_ui=False, mutate=None, mutate_model=None, story_id=1, model_id="m",
                     model_group="001_adv", asset="fixture"):
     model_key = f"Character/Live2D/{model_group}/{model_id}/model/{model_id}"
-    model_data = encode(dict(format=2, name=model_id, key=model_key, moc3=model_id + ".moc3",
-                             prefab=model_id + ".prefab.json", textures=["textures/body.png"],
-                             shaders="shaders/shaders.json"))
+    model_document = dict(format=2, name=model_id, key=model_key, moc3=model_id + ".moc3",
+                          prefab=model_id + ".prefab.json", textures=["textures/body.png"],
+                          shaders="shaders/shaders.json", motionSync=False)
+    if mutate_model:
+        mutate_model(model_document)
+    model_data = encode(model_document)
     model_files = {"model.json": site_asset(root, model_data, prefix=prefix)}
     for name, data, ext in ((model_id + ".moc3", ("synthetic moc3 " + model_id).encode(), "moc3"), (model_id + ".prefab.json", b"{}", "json"),
                             ("textures/body.png", b"\x89PNG\r\nsynthetic", "png"),
@@ -451,6 +454,18 @@ class CompanionTests(unittest.TestCase):
         self.assertEqual(metadata["counts"]["models"], 1)
         self.assertEqual(metadata["roots"], ["stories.json"])
         self.assertTrue(any(name.endswith(".json.gz") for name in hashes))
+
+    def test_story_site_rejects_invalid_model_json_identity_and_motion_sync(self):
+        for label, message, mutate in (
+            ("format 1", "Invalid model.json identity", lambda doc: doc.update(format=1)),
+            ("missing motionSync", "Invalid model.json motionSync", lambda doc: doc.pop("motionSync")),
+            ("non-bool motionSync", "Invalid model.json motionSync", lambda doc: doc.update(motionSync="yes")),
+        ):
+            with self.subTest(label=label):
+                source = {}
+                story_site_tree(source, mutate_model=mutate)
+                with self.assertRaisesRegex(CompanionError, message):
+                    companions._verify(source.__getitem__, source)
 
     def test_story_site_rejects_each_missing_required_runtime_logical_file(self):
         required = [(None, logical) for logical in ("story.json", "episode.json", "scene.json")]

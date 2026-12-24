@@ -130,6 +130,32 @@ public sealed class ModelSiteTests
         Assert.Equal(new[] { "S.json", "S/gles3/s0p0_vertex_0.glsl", "S/gles3/s0p0_vertex_3.glsl" },
             ShaderDump.Files(dumps, [M(), M("CUBISM_MASK_ON", "CUBISM_INVERT_ON"), M("_OTHER")]));
         Assert.Throws<InvalidDataException>(() => ShaderDump.Files(dumps, [new PyObject { ["shader"] = new PyObject { ["shader"] = "T" }, ["keywords"] = new List<object?>() }]));
+        var story = new Dictionary<string, ShaderDump.Dump>
+        {
+            ["S"] = new("S", "CAB-x", new PyObject(), [V(0), V(4, "_ADDITIONAL_LIGHTS_VERTEX")]),
+        };
+        Assert.Equal(new[] { "S.json", "S/gles3/s0p0_vertex_0.glsl", "S/gles3/s0p0_vertex_4.glsl" },
+            ShaderDump.Files(story, [M()], Live2DModel.StoryKeywords));
+        Assert.Equal(new[] { "S.json", "S/gles3/s0p0_vertex_0.glsl" }, ShaderDump.Files(story, [M()]));
+    }
+
+    [Fact]
+    public void DetectsMotionSyncOnThePrefabRoot()
+    {
+        PyObject P(params (string Path, string Type, bool Class)[] nodes) => new()
+        {
+            ["nodes"] = nodes.Select(n => (object?)new PyObject
+            {
+                ["path"] = n.Path,
+                ["components"] = new List<object?> { n.Class ? new PyObject { ["class"] = n.Type } : new PyObject { ["type"] = n.Type } },
+            }).ToList(),
+        };
+        Assert.Equal(2, Live2DModel.Format);
+        Assert.True(Live2DModel.HasMotionSync(P(
+            ("root", "CubismMotionSyncController", true), ("root", "Live2DMotionSyncCriAudioInput", true), ("root/child", "Other", false))));
+        Assert.False(Live2DModel.HasMotionSync(P(("root", "CubismMotionSyncController", true))));
+        Assert.False(Live2DModel.HasMotionSync(P(
+            ("root", "CubismMotionSyncController", true), ("root/child", "Live2DMotionSyncCriAudioInput", true))));
     }
 
     [Fact]

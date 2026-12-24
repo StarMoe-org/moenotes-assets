@@ -207,6 +207,30 @@ public sealed partial class ProductionPlayerTests
         return new(scene, ui, fonts, languages, [new("widget", ui, [.. artifacts])]);
     }
 
+    [Fact]
+    public void ProductionStoryDoesNotPublishUiEmbeddedPrefabTexturesAsRootLogicalFiles()
+    {
+        using var dir = new TempDirectory();
+        var plan = Assert.Single(ProductionStories([StorySource("tw", "zh-Hant")]));
+        var document = StoryDocument(plan);
+        var png = FixturePng();
+        var pngPath = $"assets/{Convert.ToHexStringLower(SHA256.HashData(png))}.png";
+        var talk = "UIDefaultTalkWindow";
+        var window = Prefab("EmbUI/Prefab/Parts/Adv/Talk/UIDefaultTalkWindow",
+            TestNode(talk, Component("MonoBehaviour", new PyObject { ["_typingDelay"] = 0.05, ["texture"] = pngPath }, "UIAdvTalkWindow")));
+        var runtime = document.Runtime!;
+        runtime = runtime with
+        {
+            Prefabs = [.. runtime.Prefabs,
+            new("EmbUI/Prefab/Parts/Adv/Talk/UIDefaultTalkWindow", window, [TestArtifact(pngPath, png, "image/png")])]
+        };
+        WriteProductionStories(dir.Path, [document with { Runtime = runtime }], []);
+
+        var files = JsonNode.Parse(File.ReadAllBytes(Path.Combine(dir.Path, "stories", "1.json")))!["files"]!.AsObject();
+        Assert.DoesNotContain(pngPath, files.Select(pair => pair.Key));
+        Assert.Contains("ui/" + pngPath, files.Select(pair => pair.Key));
+    }
+
     private sealed class PlayerFactAttribute : FactAttribute
     {
         public PlayerFactAttribute()

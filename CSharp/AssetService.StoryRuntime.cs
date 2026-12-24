@@ -441,7 +441,8 @@ public sealed partial class AssetService
         _ => name is "asset.json" or "prefab.json" && mime == "application/json",
     };
 
-    private static PyObject PutProductionStoryRuntimeArtifacts(AdvStory.SiteWriter writer, PlayerStoryRuntime runtime)
+    private static PyObject PutProductionStoryRuntimeArtifacts(AdvStory.SiteWriter writer, PlayerStoryRuntime runtime,
+        IReadOnlyCollection<AdvStory.Resource> resources)
     {
         var files = new PyObject();
         var shaderRecords = new SortedDictionary<string, PyObject>(StringComparer.Ordinal);
@@ -450,13 +451,16 @@ public sealed partial class AssetService
         CollectRuntimeAssetReferences(runtime.Ui, uiPngs);
         var rootPngs = new HashSet<string>(StringComparer.Ordinal);
         CollectRuntimeAssetReferences(runtime.Scene, rootPngs);
+        // Only prefabs serialized into root-level scene/media documents own root-relative PNGs. UI-embedded prefabs
+        // (the default talk window, transitions, widget) resolve their textures under ui/ instead.
+        var rootPrefabKeys = resources.Where(resource => resource.Kind is not ("live2d" or "audio" or "video" or "transition"))
+            .Select(resource => resource.Address).ToHashSet(StringComparer.Ordinal);
         var images = new Dictionary<string, PlayerStoryArtifact>(StringComparer.Ordinal);
         foreach (var prefab in runtime.Prefabs)
         {
             var references = new HashSet<string>(StringComparer.Ordinal);
             CollectRuntimeAssetReferences(prefab.Document, references);
-            if (prefab.Key.StartsWith("Adv/", StringComparison.Ordinal) && !prefab.Key.StartsWith("Adv/Transition/", StringComparison.Ordinal) ||
-                prefab.Key.Contains("/Parts/Adv/Talk/", StringComparison.Ordinal)) rootPngs.UnionWith(references);
+            if (rootPrefabKeys.Contains(prefab.Key)) rootPngs.UnionWith(references);
             var artifacts = prefab.Artifacts.Where(item => item.Artifact.Name.StartsWith("assets/", StringComparison.Ordinal))
                 .ToDictionary(item => item.Artifact.Name, StringComparer.Ordinal);
             Require(references.SetEquals(artifacts.Keys), $"Story runtime prefab asset closure is incomplete {prefab.Key}");

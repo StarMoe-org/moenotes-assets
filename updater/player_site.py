@@ -119,7 +119,9 @@ def _check_references(read, kind, doc):
     try:
         if kind == "models":
             model = document("model.json")
-            if (model["format"] != 1 or model["name"] != doc["id"] or model["key"] != doc["key"]
+            if (type(model.get("format")) is not int or model["format"] not in (1, 2)
+                    or (model["format"] == 2 and type(model.get("motionSync")) is not bool)
+                    or model["name"] != doc["id"] or model["key"] != doc["key"]
                     or not isinstance(model["textures"], list)):
                 raise IntegrityError("Mismatched model.json")
             for path in (model["moc3"], model["prefab"], model["shaders"], *model["textures"]):

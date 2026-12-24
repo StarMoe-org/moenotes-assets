@@ -166,19 +166,32 @@ public static partial class ShaderDump
     }
 
     /// <summary>
-    /// The files of the shaders a model reads: per (shader, keyword set) of its materials the parsed file and the GLES3
-    /// program of subshader 0 pass 0 whose keywords are exactly the material's keywords among those the shader's
-    /// programs there use (nnnotes webmodel.shader_files).
+    /// The files of the shaders a model reads: per (shader, keyword set) of its materials, and with `extra` the set
+    /// plus those keywords, the parsed file and the GLES3 program of subshader 0 pass 0 whose keywords are exactly the
+    /// material's keywords among those the shader's programs there use (nnnotes webmodel.shader_files).
     /// </summary>
-    public static SortedSet<string> Files(IReadOnlyDictionary<string, Dump> dumps, IEnumerable<PyObject> materials)
+    public static SortedSet<string> Files(IReadOnlyDictionary<string, Dump> dumps, IEnumerable<PyObject> materials,
+        IEnumerable<string>? extra = null)
     {
         var files = new SortedSet<string>(StringComparer.Ordinal);
-        var sets = new HashSet<(string, string)>();
+        var extraKeywords = extra?.ToList() ?? [];
+        var seen = new HashSet<(string, string)>();
+        var sets = new List<(string Shader, List<string> Keywords)>();
+        void AddSet(string shader, IEnumerable<string> keywords)
+        {
+            var list = keywords.ToList();
+            if (seen.Add((shader, string.Join('\n', list)))) sets.Add((shader, list));
+        }
         foreach (var material in materials)
         {
             var shader = UnityTree.Str(UnityTree.Obj(material["shader"])["shader"]);
             var keywords = UnityTree.List(material["keywords"]).Select(UnityTree.Str).ToList();
-            if (!sets.Add((shader, string.Join('\n', keywords)))) continue;
+            AddSet(shader, keywords);
+            if (extraKeywords.Count > 0) AddSet(shader, keywords.Concat(extraKeywords));
+        }
+        foreach (var (shader, keywords) in sets.OrderBy(s => s.Shader, StringComparer.Ordinal)
+            .ThenBy(s => string.Join('\n', s.Keywords), StringComparer.Ordinal))
+        {
             Config.Require(dumps.TryGetValue(shader, out var dump), $"shader {shader}: not in the shader index");
             var variants = dump!.Variants.Where(v => v.SubShader == 0 && v.Pass == 0).ToList();
             var used = variants.SelectMany(v => v.Keywords).ToHashSet(StringComparer.Ordinal);
