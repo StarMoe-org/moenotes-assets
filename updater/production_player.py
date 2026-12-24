@@ -1,12 +1,23 @@
 """Build and immutably stage the C# player, songs page and optional story closure."""
+import hashlib
 import json
+import os
 import shutil
+import sys
 import tempfile
 from pathlib import Path
 
 from . import companions, player_site
-from .publication import ROOT, root_collections, root_pointer
-from .storage import LocalStore
+from .pipeline import SOURCES
+from .publication import (ROOT, IntegrityError, checked_hash, digest, encode, read_version,
+                          root_collections, root_pointer)
+from .storage import Conflict, LocalStore
+
+
+FINGERPRINT_FORMAT = "moenotes.player-fingerprint/1"
+FINGERPRINT_INPUTS_FORMAT = "moenotes.player-inputs/1"
+FINGERPRINT_STATE_KEY = "state/player-build-fingerprint.json"
+MASTER_REGIONS = ("hk-tw-mo", "en", "kr", "jp")
 
 
 class PlayerBuildError(RuntimeError):
@@ -254,8 +265,222 @@ def _stage_story_companions(backend, root, previous=None, *, skip_stories=False,
     return revision
 
 
-def build(source, store, apk_data, player_source, player_commit, *, skip_stories=False, extra_companions=()):
+def _real_directory(path, label):
+    root = Path(path)
+    if root.is_symlink() or not root.is_dir():
+        raise PlayerBuildError(f"{label} is missing or unsafe")
+    return root.absolute()
+
+
+def _file_sha256(path):
+    hasher = hashlib.sha256()
+    with Path(path).open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+def _walk_regular_files(root, *, suffix=None, skip_git=False):
+    relatives = []
+    for current, names, filenames in os.walk(root, topdown=True, followlinks=False):
+        base = Path(current)
+        if skip_git:
+            names[:] = [name for name in names if name != ".git"]
+        names.sort()
+        for name in names:
+            path = base / name
+            if path.is_symlink() or not path.is_dir():
+                raise PlayerBuildError("Player input contains a symlink or unsafe directory")
+        for name in sorted(filenames):
+            path = base / name
+            if path.is_symlink() or not path.is_file():
+                raise PlayerBuildError("Player input contains a symlink or unsafe file")
+            if suffix is not None and not name.endswith(suffix):
+                continue
+            relatives.append(path.relative_to(root).as_posix())
+    relatives.sort()
+    return relatives
+
+
+def _hashed_tree(root, relatives):
+    return [[relative, _file_sha256(root / relative)] for relative in relatives]
+
+
+def _master_inputs(master_root):
+    root = _real_directory(master_root, "Player master directory")
+    relatives = _walk_regular_files(root, suffix=".json", skip_git=True)
+    return _hashed_tree(root, relatives)
+
+
+def _apk_inputs(apk_data):
+    root = _real_directory(apk_data, "Verified APK-derived input directory")
+    relatives = _walk_regular_files(root, suffix=None, skip_git=False)
+    return _hashed_tree(root, relatives)
+
+
+def _normalize_catalog_snapshots(catalog_snapshots):
+    if isinstance(catalog_snapshots, dict):
+        catalog_snapshots = catalog_snapshots_sorted(catalog_snapshots)
+    if not isinstance(catalog_snapshots, (list, tuple)):
+        raise PlayerBuildError("Invalid player catalog snapshots")
+    rows = []
+    for row in catalog_snapshots:
+        if not isinstance(row, (list, tuple)) or len(row) != 4:
+            raise PlayerBuildError("Invalid player catalog snapshot identity")
+        region, locale, resource_version, snapshot = row
+        if any(not isinstance(value, str) or not value for value in row):
+            raise PlayerBuildError("Invalid player catalog snapshot identity")
+        rows.append([region, locale, resource_version, snapshot])
+    if len(rows) != len(SOURCES) or len({tuple(row) for row in rows}) != len(rows):
+        raise PlayerBuildError("Player fingerprint requires five distinct catalog snapshots")
+    rows.sort()
+    return rows
+
+
+def catalog_snapshots_sorted(languages):
+    rows = []
+    for language in SOURCES:
+        origin = languages.get(language) if isinstance(languages, dict) else None
+        if isinstance(origin, dict) and "source" in origin:
+            origin = origin.get("source")
+        if not isinstance(origin, dict):
+            raise PlayerBuildError(f"Missing player catalog snapshot for {language}")
+        region, locale = SOURCES[language]
+        if (origin.get("region"), origin.get("locale")) != (region, locale):
+            raise PlayerBuildError(f"Mismatched player catalog snapshot scope for {language}")
+        resource_version, snapshot = origin.get("resource_version"), origin.get("snapshot")
+        if not isinstance(resource_version, str) or not resource_version or not isinstance(snapshot, str) or not snapshot:
+            raise PlayerBuildError(f"Incomplete player catalog snapshot identity for {language}")
+        rows.append((region, locale, resource_version, snapshot))
+    return rows
+
+
+def catalog_snapshots_from_languages(languages):
+    return catalog_snapshots_sorted(languages)
+
+
+def catalog_snapshots_from_store(store):
+    pointer = store.read("published/scores/current.json")
+    if not pointer:
+        raise PlayerBuildError("Missing published score snapshot pointer")
+    try:
+        revision = checked_hash(json.loads(pointer[0]).get("revision"))
+    except (ValueError, TypeError, AttributeError, IntegrityError) as error:
+        raise PlayerBuildError("Invalid published score pointer") from error
+    try:
+        document = read_version(store, revision, "scores", "moenotes.scores/1")
+    except (IntegrityError, ValueError) as error:
+        raise PlayerBuildError("Invalid published score snapshot") from error
+    return catalog_snapshots_sorted(document.get("languages"))
+
+
+def player_inputs_fingerprint(catalog_snapshots, master_root, apk_data, *, skip_stories=False, assembly_sha256=None):
+    if not isinstance(skip_stories, bool):
+        raise PlayerBuildError("Player fingerprint skip_stories must be boolean")
+    if isinstance(assembly_sha256, Path):
+        assembly_sha256 = _file_sha256(assembly_sha256)
+    try:
+        assembly = checked_hash(assembly_sha256)
+    except IntegrityError as error:
+        raise PlayerBuildError("Player fingerprint requires a valid assembly SHA-256") from error
+    document = {
+        "format": FINGERPRINT_INPUTS_FORMAT,
+        "catalog": _normalize_catalog_snapshots(catalog_snapshots),
+        "master": _master_inputs(master_root),
+        "apk": _apk_inputs(apk_data),
+        "skip_stories": skip_stories,
+        "assembly_sha256": assembly,
+    }
+    return digest(encode(document))
+
+
+def _read_fingerprint_state(store):
+    item = store.read(FINGERPRINT_STATE_KEY)
+    if not item:
+        return None
+    try:
+        document = json.loads(item[0])
+        if not isinstance(document, dict) or document.get("format") != FINGERPRINT_FORMAT:
+            return None
+        checked_hash(document.get("inputs_sha256"))
+        checked_hash(document.get("player_revision"))
+        player_site.validate_counts(document.get("counts"))
+        if not isinstance(document.get("skip_stories"), bool):
+            return None
+    except (ValueError, UnicodeDecodeError, TypeError, IntegrityError):
+        return None
+    return document
+
+
+def _write_fingerprint_state(store, document):
+    data = encode(document)
+    for _ in range(2):
+        existing = store.read(FINGERPRINT_STATE_KEY)
+        try:
+            store.write(FINGERPRINT_STATE_KEY, data, existing[1] if existing else None)
+            return
+        except Conflict:
+            continue
+    raise PlayerBuildError("Player fingerprint state changed concurrently")
+
+
+def _reusable_player(backend, prior_root, *, inputs_sha256, force_rebuild, skip_stories):
+    prior_player = prior_root.get("player")
+    if force_rebuild or not skip_stories or not prior_player or inputs_sha256 is None:
+        return None
+    state = _read_fingerprint_state(backend)
+    if (state is None or state["inputs_sha256"] != inputs_sha256
+            or state["player_revision"] != prior_player or state["skip_stories"] is not True):
+        return None
+    try:
+        _, counts = player_site.restore(backend, prior_player, verify_blobs=False)
+    except (IntegrityError, ValueError, KeyError, TypeError, OSError):
+        return None
+    if counts != state.get("counts"):
+        return None
+    if any(counts.get(kind, 0) <= 0 for kind in ("charts", "models", "apk_data")):
+        return None
+    return prior_player, counts
+
+
+def build(source, store, apk_data, player_source, player_commit, *, skip_stories=False,
+          extra_companions=(), force_rebuild=False, assembly_sha256=None, master_root=None,
+          catalog_snapshots=None):
     """Build charts/models and optional ADV stories from pinned C# and player inputs."""
+    backend = store if isinstance(store, LocalStore) else LocalStore(Path(store))
+    pointer = backend.read(ROOT)
+    prior_root = root_collections(backend, root_pointer(pointer)[0]) if pointer else {}
+    if not force_rebuild and os.environ.get("MOENOTES_FORCE_PLAYER_REBUILD", "").strip().lower() in ("1", "true", "yes"):
+        force_rebuild = True
+    if master_root is None:
+        master_root = os.environ.get("MOENOTES_PLAYER_MASTER_ROOT")
+    if assembly_sha256 is None:
+        candidate = Path("CSharp/bin/Release/net10.0/MoenotesAssets.dll")
+        if candidate.is_file() and not candidate.is_symlink():
+            assembly_sha256 = _file_sha256(candidate)
+    inputs_sha256 = None
+    if master_root:
+        try:
+            snapshots = catalog_snapshots if catalog_snapshots is not None else catalog_snapshots_from_store(backend)
+            inputs_sha256 = player_inputs_fingerprint(
+                snapshots, master_root, apk_data, skip_stories=skip_stories, assembly_sha256=assembly_sha256)
+        except (PlayerBuildError, IntegrityError, OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
+            inputs_sha256 = None
+    reused = _reusable_player(backend, prior_root, inputs_sha256=inputs_sha256,
+                              force_rebuild=force_rebuild, skip_stories=skip_stories)
+    if reused is not None:
+        prior_player, counts = reused
+        print(f"[player] inputs unchanged; reusing verified player revision {prior_player}", file=sys.stderr, flush=True)
+        with tempfile.TemporaryDirectory(prefix="player-reuse-") as temp_name:
+            root = Path(temp_name) / "root"
+            root.mkdir()
+            _copy_player_pages(root, player_source, player_commit, skip_stories=True)
+            companions_revision = _stage_story_companions(
+                backend, root, prior_root.get("companions"), skip_stories=True, extra_sources=extra_companions)
+        return dict(revision=prior_player, companions_revision=companions_revision,
+                    charts=counts["charts"], models=counts["models"], apk_data=counts["apk_data"],
+                    stories=0, story_models=0, player_reused=True)
+
     output = source.build_player(skip_stories=skip_stories)
     root = Path(output["path"])
     if root.is_symlink() or not root.is_dir():
@@ -281,15 +506,17 @@ def build(source, store, apk_data, player_source, player_commit, *, skip_stories
             or output.get("jp_apk_sha256") != json.loads((destination / "jp" / "apk.json").read_bytes())["apk"]["sha256"]):
         raise PlayerBuildError("C# player counts or APK provenance mismatch")
 
-    backend = store if isinstance(store, LocalStore) else LocalStore(Path(store))
-    pointer = backend.read(ROOT)
-    prior_root = root_collections(backend, root_pointer(pointer)[0]) if pointer else {}
     player_revision = player_site.stage(backend, root, prior_root.get("player"))
     restored, saved_counts = player_site.restore(backend, player_revision)
     if restored != files or saved_counts != counts:
         raise PlayerBuildError("Staged player revision does not match its build")
+    if inputs_sha256 is not None:
+        _write_fingerprint_state(backend, dict(
+            format=FINGERPRINT_FORMAT, inputs_sha256=inputs_sha256, player_revision=player_revision,
+            counts=counts, skip_stories=skip_stories))
     companions_revision = _stage_story_companions(backend, root, prior_root.get("companions"), skip_stories=skip_stories,
                                                   extra_sources=extra_companions)
     return dict(revision=player_revision, companions_revision=companions_revision,
                 charts=counts["charts"], models=counts["models"], apk_data=counts["apk_data"],
-                stories=output.get("story_count", 0), story_models=output.get("story_models", 0))
+                stories=output.get("story_count", 0), story_models=output.get("story_models", 0),
+                player_reused=False)

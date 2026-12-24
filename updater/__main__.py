@@ -1,4 +1,5 @@
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -14,6 +15,7 @@ from .jackets import JacketEncoder
 from .master import MasterData, MasterError
 from .music import MusicEncoder
 from .pipeline import ConflictDuringBuild, SOURCES, Updater, run_pipelines
+from . import production_player
 from .production_player import build as build_player
 from .publication import IntegrityError
 from .replay import Replay
@@ -30,6 +32,8 @@ def main():
                         help="Defer story assets and skip player story production (scope all)")
     parser.add_argument("--skip-player", action="store_true",
                         help="Build and verify selected language data without staging the multi-region player (scope all)")
+    parser.add_argument("--force-player", action="store_true",
+                        help="Force a full player rebuild even when its inputs are unchanged")
     parser.add_argument("--asset", nargs=3, action="append", metavar=("CONVERTER", "PREFIX", "KEY"),
                         help="Repeat to select desired keys for --scope assets (image/text/audio/video/cri)")
     parser.add_argument("--master-root", help="MasterData sync HTTPS root or local mirror with index.json (scores/all)")
@@ -125,11 +129,23 @@ def main():
             player_commit = os.environ.get("MOENOTES_PLAYER_COMMIT")
             if not player_source or not Path(player_source).is_dir() or not player_commit:
                 parser.error("--scope all requires pinned MOENOTES_PLAYER_SOURCE and MOENOTES_PLAYER_COMMIT")
+            assembly_sha256 = hashlib.sha256(args.assembly.read_bytes()).hexdigest()
+            force_player = args.force_player or os.environ.get("MOENOTES_FORCE_PLAYER_REBUILD", "").strip().lower() in ("1", "true", "yes")
             def after_prepare(source):
+                prepared_scores = getattr(scores, "prepared", None)
+                snapshots = None
+                if isinstance(prepared_scores, dict):
+                    try:
+                        snapshots = production_player.catalog_snapshots_from_languages(prepared_scores)
+                    except production_player.PlayerBuildError:
+                        snapshots = None
                 player = build_player(source, store, apk_data, player_source, player_commit,
                                       skip_stories=args.skip_stories,
-                                      extra_companions=args.companions_source or ())
+                                      extra_companions=args.companions_source or (),
+                                      force_rebuild=force_player, assembly_sha256=assembly_sha256,
+                                      master_root=master_root, catalog_snapshots=snapshots)
                 return dict(player_revision=player["revision"], companions_revision=player["companions_revision"],
+                            player_reused=player.get("player_reused", False),
                             player_charts=player["charts"], player_models=player["models"], player_apk_data=player["apk_data"],
                             player_stories=player["stories"], player_story_models=player["story_models"])
         with open_source(args.assembly, args.config) as source:
