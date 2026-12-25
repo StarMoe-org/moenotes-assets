@@ -533,7 +533,9 @@ class BuildReleaseSpecsTests(unittest.TestCase):
                 "stories": [{"id": "201", "manifest": "stories/201.json", "asset": "b", "playbackMode": 1}],
             }))
             from updater.story_pool import StoryPoolIngester
-            StoryPoolIngester(pool_dir).update_pool_ready("tw", {555: {"advId": 555}})
+            ing = StoryPoolIngester(pool_dir)
+            ing.update_pool_ready("tw", {555: {"advId": 555}, 777: {"advId": 777}})
+            ing.update_pool_ready("jp", {777: {"advId": 777}})
 
             calls = {"plans": [], "build": None}
 
@@ -555,7 +557,8 @@ class BuildReleaseSpecsTests(unittest.TestCase):
                 assembly="asm.dll", config="cfg.toml", source_opener=opener,
             )
             self.assertEqual(len(calls["plans"]), 5)
-            self.assertEqual(calls["build"], {"story_skip_ids": [555], "story_batch_limit": 5})
+            # Only IDs ready in EVERY selected region are skipped (555 is missing in jp, so not skipped).
+            self.assertEqual(calls["build"], {"story_skip_ids": [777], "story_batch_limit": 5})
             self.assertEqual({(s["region"], s["advId"]) for s in specs}, {("tw", 101), ("jp", 201)})
             self.assertEqual(specs[0]["siteDir"], str(built.resolve()))
             self.assertEqual(specs[1]["siteDir"], str((built / "jp").resolve()))

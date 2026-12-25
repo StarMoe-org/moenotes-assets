@@ -287,7 +287,8 @@ def _master_snapshot_label(master_root: Path, region: str) -> str:
     return "unknown"
 
 
-def build_release_story_specs(
+@contextmanager
+def release_story_specs(
     pool_dir: str | Path,
     regions: Iterable[str],
     *,
@@ -297,11 +298,11 @@ def build_release_story_specs(
     assembly: str | Path,
     config: str | Path,
     source_opener: Callable[..., Any] | None = None,
-) -> list[dict[str, Any]]:
-    """Build candidate C# story sites (`stories_only=True`) and return producer specs for ingestion.
+) -> Iterator[list[dict[str, Any]]]:
+    """Build candidate C# story sites (`stories_only=True`) and keep the C# source temp dir alive while yielding specs.
 
-    For `max_stories > 0`, stories already listed in the requested pool-ready indexes are skipped so each run
-    advances to new episodes; `max_stories == 0` builds every eligible story to refresh changed fingerprints.
+    For `max_stories > 0`, only advIds already ready in EVERY requested region are skipped (intersection, not union),
+    so an episode ready in `tw` but missing in `jp` is never skipped during multi-region backfill.
     """
     if type(max_stories) is not int or max_stories < 0:
         raise StoryPoolError("max_stories must be a non-negative integer")
@@ -313,11 +314,16 @@ def build_release_story_specs(
     skip_ids: set[int] = set()
     if max_stories > 0:
         pool = StoryPoolIngester(pool_dir, publish_public_meta=False)
+        per_region: list[set[int]] = []
         for reg in selected_regions:
             doc = pool.read_pool_ready(reg)
+            ids: set[int] = set()
             for row in (doc or {}).get("stories", []):
                 if isinstance(row, dict) and type(row.get("advId")) is int and row["advId"] > 0:
-                    skip_ids.add(row["advId"])
+                    ids.add(row["advId"])
+            per_region.append(ids)
+        if per_region:
+            skip_ids = set.intersection(*per_region)
 
     if source_opener is None:
         from updater.source import open_source
@@ -333,43 +339,62 @@ def build_release_story_specs(
                 story_batch_limit=max_stories,
             )
 
-    specs: list[dict[str, Any]] = []
-    raw_path = result.get("path") if isinstance(result, dict) else None
-    if isinstance(raw_path, str) and raw_path and Path(raw_path).is_dir():
-        site_root = Path(raw_path).resolve()
-        for reg in selected_regions:
-            reg_root = site_root / "jp" if reg == "jp" else site_root
-            index_path = reg_root / "stories.json"
-            if not index_path.is_file():
-                continue
-            index = json.loads(index_path.read_text(encoding="utf-8"))
-            rows = index.get("stories") if isinstance(index, dict) else None
-            if not isinstance(rows, list):
-                continue
-            for row in rows:
-                if not isinstance(row, dict):
-                    continue
-                adv_id = None
-                if isinstance(row.get("id"), str) and row["id"].isdigit():
-                    adv_id = int(row["id"])
-                elif type(row.get("advId")) is int:
-                    adv_id = row["advId"]
-                elif isinstance(row.get("manifest"), str) and row["manifest"].rsplit("/", 1)[-1].endswith(".json"):
-                    stem = row["manifest"].rsplit("/", 1)[-1][:-5]
-                    adv_id = int(stem) if stem.isdigit() else None
-                if not adv_id or adv_id <= 0:
-                    continue
-                specs.append({
-                    "advId": adv_id,
-                    "region": reg,
-                    "clientVersion": _master_snapshot_label(master_path, reg),
-                    "resourceSnapshot": _master_snapshot_label(master_path, reg),
-                    "playbackMode": 1 if row.get("playbackMode") == 1 else 0,
-                    "asset": row.get("asset") if isinstance(row.get("asset"), str) else "",
-                    "title": row.get("title") if isinstance(row.get("title"), str) else None,
-                    "siteDir": str(reg_root),
-                })
-    return specs
+            specs: list[dict[str, Any]] = []
+            raw_path = result.get("path") if isinstance(result, dict) else None
+            if isinstance(raw_path, str) and raw_path and Path(raw_path).is_dir():
+                site_root = Path(raw_path).resolve()
+                for reg in selected_regions:
+                    reg_root = site_root / "jp" if reg == "jp" else site_root
+                    index_path = reg_root / "stories.json"
+                    if not index_path.is_file():
+                        continue
+                    index = json.loads(index_path.read_text(encoding="utf-8"))
+                    rows = index.get("stories") if isinstance(index, dict) else None
+                    if not isinstance(rows, list):
+                        continue
+                    for row in rows:
+                        if not isinstance(row, dict):
+                            continue
+                        adv_id = None
+                        if isinstance(row.get("id"), str) and row["id"].isdigit():
+                            adv_id = int(row["id"])
+                        elif type(row.get("advId")) is int:
+                            adv_id = row["advId"]
+                        elif isinstance(row.get("manifest"), str) and row["manifest"].rsplit("/", 1)[-1].endswith(".json"):
+                            stem = row["manifest"].rsplit("/", 1)[-1][:-5]
+                            adv_id = int(stem) if stem.isdigit() else None
+                        if not adv_id or adv_id <= 0:
+                            continue
+                        specs.append({
+                            "advId": adv_id,
+                            "region": reg,
+                            "clientVersion": _master_snapshot_label(master_path, reg),
+                            "resourceSnapshot": _master_snapshot_label(master_path, reg),
+                            "playbackMode": 1 if row.get("playbackMode") == 1 else 0,
+                            "asset": row.get("asset") if isinstance(row.get("asset"), str) else "",
+                            "title": row.get("title") if isinstance(row.get("title"), str) else None,
+                            "siteDir": str(reg_root),
+                        })
+            yield specs
+
+
+def build_release_story_specs(
+    pool_dir: str | Path,
+    regions: Iterable[str],
+    *,
+    max_stories: int,
+    master_root: str | Path,
+    apk_data: str | Path,
+    assembly: str | Path,
+    config: str | Path,
+    source_opener: Callable[..., Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Build candidate C# story sites (`stories_only=True`) and return producer specs for ingestion."""
+    with release_story_specs(
+        pool_dir, regions, max_stories=max_stories, master_root=master_root,
+        apk_data=apk_data, assembly=assembly, config=config, source_opener=source_opener,
+    ) as specs:
+        return specs
 
 
 def _build_arg_parser() -> argparse.ArgumentParser:
@@ -407,27 +432,6 @@ def main(argv: list[str] | None = None) -> int:
         field_map = build_adv_field_map(args.adv_story_cs)
         write_adv_field_map(args.pool_dir, field_map)
 
-    if args.from_release:
-        if not (args.master_root and args.apk_data and args.config):
-            raise SystemExit("--from-release requires --master-root, --apk-data and --config")
-        try:
-            regions = parse_regions(args.regions)
-        except StoryPoolError as error:
-            raise SystemExit(str(error)) from error
-        specs = build_release_story_specs(
-            args.pool_dir, regions, max_stories=args.max_stories,
-            master_root=args.master_root, apk_data=args.apk_data,
-            assembly=args.assembly, config=args.config,
-        )
-    else:
-        if not args.specs:
-            raise SystemExit("either --specs or --from-release is required")
-        raw = sys.stdin.read() if args.specs == "-" else Path(args.specs).read_text(encoding="utf-8")
-        parsed = json.loads(raw)
-        specs = parsed.get("stories") if isinstance(parsed, dict) else parsed
-        if not isinstance(specs, list):
-            raise SystemExit("--specs must decode to a JSON list of story specs")
-
     builder_override = None
     if args.build_command:
         template = args.build_command
@@ -439,10 +443,34 @@ def main(argv: list[str] | None = None) -> int:
 
         builder_override = default_builder
 
-    summary = produce_story_pool(
-        specs, args.pool_dir, args.region, builder=builder_override,
-        extract_media_maps=args.extract_media_maps, adv_field_map=field_map,
-    )
+    if args.from_release:
+        if not (args.master_root and args.apk_data and args.config):
+            raise SystemExit("--from-release requires --master-root, --apk-data and --config")
+        try:
+            regions = parse_regions(args.regions)
+        except StoryPoolError as error:
+            raise SystemExit(str(error)) from error
+        with release_story_specs(
+            args.pool_dir, regions, max_stories=args.max_stories,
+            master_root=args.master_root, apk_data=args.apk_data,
+            assembly=args.assembly, config=args.config,
+        ) as specs:
+            summary = produce_story_pool(
+                specs, args.pool_dir, args.region, builder=builder_override,
+                extract_media_maps=args.extract_media_maps, adv_field_map=field_map,
+            )
+    else:
+        if not args.specs:
+            raise SystemExit("either --specs or --from-release is required")
+        raw = sys.stdin.read() if args.specs == "-" else Path(args.specs).read_text(encoding="utf-8")
+        parsed = json.loads(raw)
+        specs = parsed.get("stories") if isinstance(parsed, dict) else parsed
+        if not isinstance(specs, list):
+            raise SystemExit("--specs must decode to a JSON list of story specs")
+        summary = produce_story_pool(
+            specs, args.pool_dir, args.region, builder=builder_override,
+            extract_media_maps=args.extract_media_maps, adv_field_map=field_map,
+        )
     if args.sync_meta:
         sync_meta_summary = sync_public_story_meta(args.pool_dir, adv_story_cs=args.adv_story_cs)
         summary["syncMeta"] = sync_meta_summary
