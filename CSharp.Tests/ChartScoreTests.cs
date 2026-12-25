@@ -96,11 +96,18 @@ public sealed class ChartScoreTests
         var ekind = ev.GetValueKind(); var akind = av.GetValueKind();
         if (ekind == JsonValueKind.Number && akind == JsonValueKind.Number)
         {
-            if (ev.GetValue<double>().Equals(ToDouble(av))) return;
+            var field = path.Split('.')[^1];
+            if (Float32Fields.Contains(field))
+            {
+                if (BitConverter.SingleToInt32Bits(ev.GetValue<float>()) == BitConverter.SingleToInt32Bits(av.GetValue<float>())) return;
+            }
+            else if (ev.GetValue<double>().Equals(ToDouble(av))) return;
             Fail(path, expected, actual); return;
         }
         if (ekind != akind || expected.ToJsonString() != actual.ToJsonString()) Fail(path, expected, actual);
     }
+    static readonly HashSet<string> Float32Fields = new(StringComparer.Ordinal)
+        { "barProgress", "laneStartFloat", "laneEndFloat", "width", "laneIndexFloat", "widthFloat", "bpm", "beatsPerBar" };
     static double ToDouble(JsonValue v) => v.TryGetValue<double>(out var d) ? d : double.Parse(v.ToJsonString(), CultureInfo.InvariantCulture);
     static void Fail(string path, object? expected, object? actual) =>
         throw new Xunit.Sdk.XunitException($"{path}: expected {(expected as JsonNode)?.ToJsonString() ?? expected} got {(actual as JsonNode)?.ToJsonString() ?? actual}");

@@ -373,12 +373,13 @@ public sealed partial class ProductionPlayerTests
         }
         var storyEntry = manifest["files"]!["story.json"]!;
         var storyPath = (string)storyEntry["asset"]!;
-        var runtimeStory = JsonNode.Parse(File.ReadAllBytes(Path.Combine(dir.Path, storyPath.Replace('/', Path.DirectorySeparatorChar))))!;
+        var writer = new AdvStory.SiteWriter(dir.Path);
+        var runtimeStory = JsonNode.Parse(writer.Read(UnityTree.Obj(PyJson.Parse(Encoding.UTF8.GetBytes(storyEntry.ToJsonString())))))!;
         Assert.Equal("episode.json", (string?)runtimeStory["episode"]);
         Assert.Equal("scene.json", (string?)runtimeStory["scene"]);
         Assert.Equal("ui/ui.json", (string?)runtimeStory["ui"]);
         var englishAsset = (string)manifest["languages"]!["en"]!["files"]!["text.json"]!["asset"]!;
-        var english = JsonNode.Parse(File.ReadAllBytes(Path.Combine(dir.Path, englishAsset.Replace('/', Path.DirectorySeparatorChar))))!;
+        var english = JsonNode.Parse(writer.Read(UnityTree.Obj(PyJson.Parse(Encoding.UTF8.GetBytes(manifest["languages"]!["en"]!["files"]!["text.json"]!.ToJsonString())))))!;
         Assert.Equal("en", (string?)english["language"]);
         Assert.Equal("zh-Hant", (string?)english["sourceLocale"]);
         Assert.Equal("Text", (string?)english["text"]!["9"]);
@@ -409,7 +410,8 @@ public sealed partial class ProductionPlayerTests
         var files = manifest["files"]!.AsObject();
         var descriptorPair = Assert.Single(files, pair => pair.Key.StartsWith("resources/stage/", StringComparison.Ordinal));
         var descriptorAsset = (string)descriptorPair.Value!["asset"]!;
-        var descriptor = JsonNode.Parse(File.ReadAllBytes(Path.Combine(dir.Path, descriptorAsset.Replace('/', Path.DirectorySeparatorChar))))!;
+        var descriptor = JsonNode.Parse(new AdvStory.SiteWriter(dir.Path).Read(
+            UnityTree.Obj(PyJson.Parse(Encoding.UTF8.GetBytes(descriptorPair.Value!.ToJsonString())))))!;
         Assert.Equal(resource.Address, (string?)descriptor["address"]);
         Assert.Equal("stage", (string?)descriptor["kind"]);
         var artifactRow = descriptor["artifacts"]![0]!;

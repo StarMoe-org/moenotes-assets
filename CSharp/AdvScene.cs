@@ -773,7 +773,7 @@ public static class AdvScene
                 var big = asset.File.file.Header.Endianness;
                 var offset = CustomPayloadOffset(bytes, big);
                 int Int() { Require(offset + 4 <= bytes.Length, "Truncated UniversalAdditionalCameraData"); var v = ReadInt32(bytes, offset, big); offset += 4; return v; }
-                double Single() { Require(offset + 4 <= bytes.Length, "Truncated UniversalAdditionalCameraData"); var v = ReadSingle(bytes, offset, big); offset += 4; return v; }
+                float Single() { Require(offset + 4 <= bytes.Length, "Truncated UniversalAdditionalCameraData"); var v = ReadSingle(bytes, offset, big); offset += 4; return v; }
                 bool Bool() { Require(offset + 4 <= bytes.Length, "Truncated UniversalAdditionalCameraData"); var v = bytes[offset] != 0; offset += 4; return v; }
                 PyObject Ptr() { Require(offset + 12 <= bytes.Length, "Truncated UniversalAdditionalCameraData"); var fid = ReadInt32(bytes, offset, big); var pid = ReadInt64(bytes, offset + 4, big); offset += 12; return PtrValue(fid, pid); }
                 PyObject Vector4() => new() { ["x"] = Single(), ["y"] = Single(), ["z"] = Single(), ["w"] = Single() };
@@ -1377,7 +1377,7 @@ public static class AdvScene
             case byte b: return (long)b;
             case sbyte sb: return (long)sb;
             case float f:
-                Require(float.IsFinite(f), "Non-finite ADV scene float"); return (double)f;
+                Require(float.IsFinite(f), "Non-finite ADV scene float"); return f;
             case byte[] bytes:
                 Require(bytes.Length <= maxValues - counter.Values, "ADV scene typed-tree byte budget");
                 counter.Values += bytes.Length;

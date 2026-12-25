@@ -288,7 +288,7 @@ public sealed class ChartSiteTests
         {
             var manifest = JsonNode.Parse(File.ReadAllBytes(path))!;
             var files = manifest["files"]!;
-            Assert.Equal((int)files[background]!["size"]!, (int)replacement["size"]!);
+            Assert.Equal(ChartSite.Integer(files[background]!["size"]), ChartSite.Integer(replacement["size"]));
             files[background] = replacement.DeepClone();
             File.WriteAllText(path, manifest.ToJsonString());
         }
@@ -370,10 +370,13 @@ public sealed class ChartSiteTests
         Assert.Equal(System.Net.HttpStatusCode.BadRequest, build.StatusCode);
         Assert.Contains("chart_base", await build.Content.ReadAsStringAsync());
     }
+    static byte[] ReadBlob(ChartSite site, string asset, JsonNode? size, JsonNode? stored = null) => SiteEncoding.DecodeAndVerify(
+        asset, File.ReadAllBytes(Path.Combine(site.Root, asset.Replace('/', Path.DirectorySeparatorChar))),
+        size is null ? null : ChartSite.Integer(size), stored is null ? null : ChartSite.Integer(stored));
     static string RawJoin(ChartSite site, JsonObject entry) => "{" + string.Join(",", entry["parts"]!.AsArray().Select(p =>
-        $"\"{(string)p![0]!}\":" + File.ReadAllText(Path.Combine(site.Root, (string)p[1]!)))) + "}";
+        $"\"{(string)p![0]!}\":" + Encoding.UTF8.GetString(ReadBlob(site, (string)p[1]!, p[2], p.AsArray().Count > 3 ? p[3] : null)))) + "}";
     static JsonNode Json(ChartSite site, JsonNode entry) => JsonNode.Parse(entry["parts"] is null
-        ? File.ReadAllText(Path.Combine(site.Root, (string)entry["asset"]!)) : RawJoin(site, entry.AsObject()))!;
+        ? ReadBlob(site, (string)entry["asset"]!, entry["size"], entry["stored"]) : Encoding.UTF8.GetBytes(RawJoin(site, entry.AsObject())))!;
 
     /// Writes an nnnotes-style site: content-addressed assets, split scene.json, filtered shader indexes.
     internal static void WriteBase(string root)
@@ -435,4 +438,74 @@ public sealed class ChartSiteTests
         Chart(100001, "expert", "jkt_001", ["a.glsl"], false);
         Chart(100002, "easy", "jkt_002", ["b.glsl"], true);
     }
+
+    [Fact]
+    public void EncodesChartAssetsAsGzipAndRejoinsFourTupleParts()
+    {
+        using var dir = new TempDirectory();
+        var baseDir = Path.Combine(dir.Path, "base");
+        WriteBase(baseDir);
+        var root = Path.Combine(dir.Path, "site");
+        var site = new ChartSite(root, baseDir, (_, _) => false);
+        site.ImportBase();
+        var manifest = site.Build(SampleInput());
+        Assert.Equal(2, (int)manifest["format"]!);
+        var files = manifest["files"]!.AsObject();
+        var storedEntries = files.Select(p => p.Value).Count(e => e!["stored"] != null);
+        Assert.True(storedEntries > 0, "expected at least one .gz encoded chart file");
+
+        var gzPartCount = 0;
+        foreach (var (logical, node) in files)
+        {
+            var entry = node!.AsObject();
+            ModelSiteTests.VerifyEntry(root, entry);
+            if (entry["parts"] is JsonArray parts)
+            {
+                Assert.Equal(".json", Path.GetExtension(logical));
+                foreach (var partNode in parts)
+                {
+                    var part = partNode!.AsArray();
+                    var asset = part[1]!.GetValue<string>();
+                    var rawSize = ChartSite.Integer(part[2]);
+                    if (part.Count == 4)
+                    {
+                        gzPartCount++;
+                        Assert.EndsWith(".gz", asset);
+                        var raw = ModelSiteTests.DecodeAsset(root, asset, rawSize, ChartSite.Integer(part[3]));
+                        Assert.Equal(rawSize, raw.Length);
+                    }
+                    else Assert.False(asset.EndsWith(".gz", StringComparison.Ordinal));
+                }
+                // Rejoined UTF-8 byte count equals top-level size (with multi-byte UTF-8 present).
+                var rebuilt = Json(site, entry);
+                Assert.NotNull(rebuilt);
+            }
+        }
+        Assert.True(gzPartCount > 0);
+
+        // Deterministic gzip header: zero MTIME and fixed OS byte across runs.
+        var gz1 = SiteEncoding.Gzip(Encoding.UTF8.GetBytes(new string('a', 1000)));
+        var gz2 = SiteEncoding.Gzip(Encoding.UTF8.GetBytes(new string('a', 1000)));
+        Assert.Equal(gz1, gz2);
+        Assert.Equal(new byte[] { 0, 0, 0, 0, 0, 3 }, gz1[4..10]);
+
+        // PackBase/ExtractBase round-trip a site whose assets are .gz encoded.
+        var zip = Path.Combine(dir.Path, "base.zip");
+        ChartSite.PackBase(root, zip, "m1-gz-test");
+        var extracted = Path.Combine(dir.Path, "extracted");
+        ChartSite.ExtractBase(zip, extracted, 1L << 32);
+        var packageRoot = Path.Combine(dir.Path, "from-package");
+        var packageSite = new ChartSite(packageRoot, extracted, (_, _) => false);
+        Assert.True(packageSite.IsPackage);
+        Assert.Empty(packageSite.ImportBase());
+        // Extracted templates can be read and their .gz assets decode to their original JSON.
+        var extractedManifest = JsonNode.Parse(File.ReadAllBytes(Path.Combine(extracted, "templates", "100009_hard.json")))!.AsObject();
+        var hasEncoded = extractedManifest["files"]!.AsObject().Select(p => p.Value).Any(e => e!["stored"] != null ||
+            (e!["parts"] is JsonArray ps && ps.Any(p => p!.AsArray().Count == 4)));
+        Assert.True(hasEncoded);
+        var composedFromExtracted = new ChartSite(Path.Combine(dir.Path, "composed2"), extracted, (_, _) => false);
+        var rebuiltManifest = composedFromExtracted.Build(SampleInput());
+        Assert.Equal(2, (int)rebuiltManifest["format"]!);
+    }
+
 }

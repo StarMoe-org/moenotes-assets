@@ -1,5 +1,4 @@
 using System.Collections;
-using System.Security.Cryptography;
 using System.Text;
 using static MoenotesAssets.Config;
 namespace MoenotesAssets;
@@ -198,9 +197,7 @@ public static partial class AdvStory
     static string AssetName(object? value)
     {
         var path = RequirePath(UnityTree.Str(value));
-        var name = path.StartsWith("assets/", StringComparison.Ordinal) ? path[7..] : "";
-        Require(name.Length > 65 && name[64] == '.' && name.AsSpan(0, 64).IndexOfAnyExcept("0123456789abcdef") < 0 &&
-            name[65..].Length <= 16 && name[65..].All(char.IsAsciiLetterOrDigit), "Invalid story content address");
+        SiteEncoding.ValidateAssetPath(path);
         return path;
     }
     static long EntrySize(object? value)
@@ -213,18 +210,27 @@ public static partial class AdvStory
     }
     static void ValidateEntry(PyObject entry)
     {
-        Require(entry.ContainsKey("size") && entry.Count == 2 && entry.ContainsKey("asset") != entry.ContainsKey("parts"), "Invalid story file descriptor");
+        Require(entry.ContainsKey("size") && entry.ContainsKey("asset") != entry.ContainsKey("parts"), "Invalid story file descriptor");
         var size = EntrySize(entry["size"]);
-        if (entry.ContainsKey("asset")) { _ = AssetName(entry["asset"]); return; }
-        Require(entry["parts"] is IList parts && parts.Count is >= 2 and <= MaxRows, "Invalid story JSON parts");
-        var keys = new HashSet<string>(StringComparer.Ordinal); long whole = 1;
+        if (entry.ContainsKey("asset"))
+        {
+            Require(entry.Count == (entry.ContainsKey("stored") ? 3 : 2), "Invalid story file descriptor fields");
+            var asset = AssetName(entry["asset"]);
+            var stored = entry.TryGetValue("stored", out var st) ? EntrySize(st) : (long?)null;
+            Require(SiteEncoding.IsGzipAsset(asset) == stored.HasValue, "Story stored size requires a .gz asset");
+            return;
+        }
+        Require(entry.Count == 2 && entry["parts"] is IList parts && parts.Count is >= 2 and <= MaxRows, "Invalid story JSON parts");
+        var keys = new HashSet<string>(StringComparer.Ordinal); long whole = 2; var index = 0;
         foreach (var item in (IList)entry["parts"]!)
         {
-            Require(item is IList part && part.Count == 3, "Invalid story JSON part");
+            Require(item is IList part && part.Count is 3 or 4, "Invalid story JSON part");
             var row = (IList)item!; var key = UnityTree.Str(row[0]);
             Require(SplitKey(key) && keys.Add(key), "Duplicate or unsafe story JSON part key");
-            _ = AssetName(row[1]); var length = EntrySize(row[2]);
-            whole = AddSize(whole, AddSize(PyJson.Minified(key).LongLength + 2, length));
+            var asset = AssetName(row[1]); var length = EntrySize(row[2]);
+            var stored = row.Count == 4 ? EntrySize(row[3]) : (long?)null;
+            Require(SiteEncoding.IsGzipAsset(asset) == stored.HasValue, "Story part stored size requires a .gz asset");
+            whole = AddSize(whole, AddSize(index++ > 0 ? 1 : 0, AddSize(PyJson.Minified(key).LongLength + 1, length)));
         }
         Require(whole == size, "Story JSON part sizes do not rejoin");
     }
@@ -244,26 +250,22 @@ public static partial class AdvStory
                 "Invalid story store");
             Root = Path.GetFullPath(root); this.limit = limit; this.totalLimit = totalLimit ?? limit;
         }
-        public PyObject Put(string path, byte[] data)
+        public PyObject Put(string path, byte[] data, bool compress = true)
         {
             RequirePath(path);
             var extension = Path.GetExtension(path).TrimStart('.').ToLowerInvariant();
-            if (extension.Length == 0) extension = "bin";
-            Require(extension.Length <= 16 && extension.All(char.IsAsciiLetterOrDigit), "Invalid story asset extension");
-            var hash = Convert.ToHexStringLower(SHA256.HashData(data));
-            var relative = $"assets/{hash}.{extension}";
+            Require(extension.Length == 0 || extension.Length is <= 16 && extension.All(char.IsAsciiLetterOrDigit), "Invalid story asset extension");
+            var encoded = SiteEncoding.Encode(path, data, compress);
+            var relative = $"assets/{encoded.Name}";
+            var diskSize = encoded.DiskBytes.LongLength;
             if (!used.ContainsKey(relative))
                 Require(data.LongLength <= limit && data.LongLength <= totalLimit - total, "Story output budget");
             var target = Local(relative);
-            var matches = false;
-            if (File.Exists(target))
-            {
-                using var input = File.OpenRead(target);
-                matches = input.Length == data.LongLength && Convert.ToHexStringLower(SHA256.HashData(input)) == hash;
-            }
-            if (!matches) WriteAtomic(relative, data);
+            var matches = File.Exists(target) && new FileInfo(target).Length == diskSize &&
+                File.ReadAllBytes(target).AsSpan().SequenceEqual(encoded.DiskBytes);
+            if (!matches) WriteAtomic(relative, encoded.DiskBytes);
             if (used.TryAdd(relative, data.LongLength)) total += data.LongLength;
-            return new() { ["asset"] = relative, ["size"] = data.LongLength };
+            return SiteEncoding.EntryPy(relative, data.LongLength, encoded.StoredSize);
         }
         public PyObject PutJson(string path, object? document, bool splitAlways = false, int splitMinBytes = 512 * 1024)
         {
@@ -275,7 +277,9 @@ public static partial class AdvStory
             foreach (var (key, value) in obj)
             {
                 var text = CanonicalJson(value); var entry = Put("part.json", text);
-                parts.Add(new object?[] { key, entry["asset"], text.LongLength });
+                parts.Add(entry.TryGetValue("stored", out var stored)
+                    ? new object?[] { key, entry["asset"], text.LongLength, stored }
+                    : new object?[] { key, entry["asset"], text.LongLength });
             }
             var result = new PyObject { ["size"] = data.LongLength, ["parts"] = parts };
             ValidateEntry(result);
@@ -286,25 +290,26 @@ public static partial class AdvStory
         {
             ValidateEntry(entry);
             Require(EntrySize(entry["size"]) <= limit && EntrySize(entry["size"]) <= int.MaxValue, "Story read budget");
-            if (entry.ContainsKey("asset")) return ReadAsset(entry["asset"], EntrySize(entry["size"]));
+            if (entry.ContainsKey("asset"))
+                return ReadAsset(entry["asset"], EntrySize(entry["size"]), entry.TryGetValue("stored", out var st) ? EntrySize(st) : null);
             using var output = new MemoryStream(); output.WriteByte((byte)'{'); var first = true;
             foreach (var item in (IList)entry["parts"]!)
             {
                 var part = (IList)item!;
                 if (!first) output.WriteByte((byte)','); first = false;
-                output.Write(PyJson.Minified(part[0])); output.WriteByte((byte)':'); output.Write(ReadAsset(part[1], EntrySize(part[2])));
+                output.Write(PyJson.Minified(part[0])); output.WriteByte((byte)':');
+                output.Write(ReadAsset(part[1], EntrySize(part[2]), part.Count == 4 ? EntrySize(part[3]) : null));
             }
             output.WriteByte((byte)'}');
             Require(output.Length == EntrySize(entry["size"]), "Story JSON size mismatch");
             return output.ToArray();
         }
-        byte[] ReadAsset(object? asset, long size)
+        byte[] ReadAsset(object? asset, long size, long? stored)
         {
             var relative = AssetName(asset); var target = Local(relative); var info = new FileInfo(target);
-            Require(info.Exists && info.Length == size && size <= limit && size <= int.MaxValue, "Missing or wrong-sized story blob");
-            var data = File.ReadAllBytes(target);
-            Require(relative.AsSpan(7, 64).SequenceEqual(Convert.ToHexStringLower(SHA256.HashData(data))), "Story blob hash mismatch");
-            return data;
+            var diskSize = stored ?? size;
+            Require(info.Exists && info.Length == diskSize && diskSize <= limit && diskSize <= int.MaxValue && size <= limit, "Missing or wrong-sized story blob");
+            return SiteEncoding.DecodeAndVerify(relative, File.ReadAllBytes(target), size, stored);
         }
         public PyObject WriteManifest(long advId, PyObject story, PyObject files, PyObject? languages = null,
             PyObject? models = null, ManifestOptions? options = null, PyObject? host = null, bool motionSync = false)

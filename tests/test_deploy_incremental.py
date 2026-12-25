@@ -2,6 +2,7 @@
 import argparse
 import json
 import os
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -84,6 +85,48 @@ class PublishDeltaShortPathTests(unittest.TestCase):
         self.assertFalse(staging.exists())
 
 
+    def test_slim_index_without_files_short_circuits_and_still_checks_counts_and_nonlinks(self):
+        base = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        root, store_cache, rel_blob = self.make_server(base)
+        links = {"versions/v1/zh-Hans/Image/a.png": rel_blob}
+        slim_index = json.dumps({"format": "moenotes.site/1", "root": "a" * 64, "music": {}, "servers": {}}).encode()
+        build = b'{"format":"moenotes.site/1","siteRoot":"versions/v1"}'
+
+        self.stage(root, "1" * 32, build, links, slim_index)
+        first = remote.publish_delta(self.args(root, store_cache, "1" * 32))
+        self.assertTrue(first["published"])
+
+        self.stage(root, "2" * 32, build, links, slim_index)
+        with patch.object(remote, "_assemble_links", side_effect=AssertionError("assemble must be skipped")):
+            second = remote.publish_delta(self.args(root, store_cache, "2" * 32))
+        self.assertTrue(second.get("unchanged"))
+        self.assertFalse(second["published"])
+
+        # Direct _unchanged_delta checks: slim index allows absent files map, but file_count and non-link bytes still bind.
+        current = remote.read_current(root)
+        for label, changed_links, index_payload in (
+            ("extra link breaks file_count", {**links, "versions/v1/zh-Hans/Image/b.png": rel_blob}, slim_index),
+            ("legacy files key mismatch still rejected", links,
+             json.dumps({"format": "moenotes.site/1", "files": {"zh-Hans/Image/a.png": "e" * 64}}).encode()),
+        ):
+            staging = self.stage(root, "3" * 32, build, changed_links, index_payload)
+            _, staged_files = remote._tree(staging)
+            with self.subTest(label=label):
+                self.assertFalse(remote._unchanged_delta(
+                    root, staging, current,
+                    {"format": "moenotes.site-links/1", "links": changed_links},
+                    build, staged_files))
+            shutil.rmtree(staging)
+
+        # A non-link byte change defeats the slim-index short path too.
+        changed_index = slim_index + b" "
+        staging = self.stage(root, "4" * 32, build, links, changed_index)
+        _, staged_files = remote._tree(staging)
+        self.assertFalse(remote._unchanged_delta(
+            root, staging, current, {"format": "moenotes.site-links/1", "links": links}, build, staged_files))
+        shutil.rmtree(staging)
+
+
 class SetTreePermissionTests(unittest.TestCase):
     def test_skips_matching_mode_and_fixes_wrong_mode_and_owner(self):
         import stat as stat_module
@@ -155,6 +198,8 @@ class SetTreePermissionTests(unittest.TestCase):
             remote._set_tree(root, frozen=True, owner="u", group="g", serve_group=None)
         # frozen targets uid=0, gid=1000; only file_ok has a mismatched uid.
         self.assertEqual(chown_calls, [(file_ok.resolve(), 0, 1000)])
+
+
 
 
 if __name__ == "__main__":

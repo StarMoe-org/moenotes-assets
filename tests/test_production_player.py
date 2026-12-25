@@ -66,6 +66,41 @@ class ProductionPlayerClosureTests(unittest.TestCase):
             self.assertIn("jp/story/index.html", names)
             self.assertIn("jp/ournotes-player.story.element.min.js", names)
 
+    def test_manifest_refs_decodes_gzip_resource_descriptor_and_four_tuple_parts(self):
+        import gzip
+        from updater.publication import digest
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            raw_descriptor = json.dumps({"artifacts": [{"asset": "assets/art.png"}]}).encode()
+            gz_descriptor = gzip.compress(raw_descriptor, mtime=0)
+            descriptor_asset = f"assets/{digest(raw_descriptor)}.json.gz"
+            self._write(root, descriptor_asset, gz_descriptor)
+
+            part_raw = b"\"a\":1"
+            gz_part = gzip.compress(part_raw, mtime=0)
+            gz_part_asset = f"assets/{digest(part_raw)}.json.gz"
+            self._write(root, gz_part_asset, gz_part)
+            model = {
+                "format": 3,
+                "files": {
+                    "m.prefab.json": {"size": len(b"{" + part_raw + b"}"),
+                                      "parts": [["a", gz_part_asset, len(part_raw), len(gz_part)]]},
+                },
+            }
+            self._write(root, "models/m.json", json.dumps(model).encode())
+            assets = set()
+            production_player._manifest_refs(root, "models/m.json", assets)
+            self.assertIn(gz_part_asset, assets)
+
+            story = {"files": {"resources/stage/main.json": {
+                "asset": descriptor_asset, "size": len(raw_descriptor), "stored": len(gz_descriptor),
+            }}}
+            self._write(root, "stories/1.json", json.dumps(story).encode())
+            assets = set()
+            production_player._manifest_refs(root, "stories/1.json", assets)
+            self.assertIn(descriptor_asset, assets)
+            self.assertIn("assets/art.png", assets)
+
     def test_rejects_story_output_without_songs_page(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

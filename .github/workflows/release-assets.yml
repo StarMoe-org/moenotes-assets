@@ -241,7 +241,7 @@ jobs:
 
           echo "=== Step 5: Emit lightweight link-manifest site (~45 MB) & hardlink-publish on $MOENOTES_ASSET_DEPLOY_HOST ==="
           rm -rf "$DELTA"
-          "$PYTHON" -B -m updater.site --store "$STORE" --output "$DELTA" --link-manifest
+          "$PYTHON" -B -m updater.site --store "$STORE" --output "$DELTA" --link-manifest --omit-site-index-hashes
           "$PYTHON" -B -m deploy.client publish-delta \
             --input "$DELTA" \
             --source "gha:${GITHUB_SHA}" \

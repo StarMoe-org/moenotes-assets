@@ -232,5 +232,62 @@ class RemotePublicationTests(unittest.TestCase):
         self.assertEqual(result["remote"]["revision"], self.summary["revision"])
 
 
+
+class StepFiveRsyncAndNginxTests(unittest.TestCase):
+    def test_publish_delta_uses_compression_and_never_link_dest_outside_incoming(self):
+        with tempfile.TemporaryDirectory() as temp:
+            source = Path(temp) / "delta"
+            source.mkdir()
+            (source / "links.json").write_bytes(b'{"format":"moenotes.site-links/1","links":{}}')
+            (source / "build.json").write_bytes(b'{"format":"moenotes.site/1","siteRoot":"versions/x"}')
+            calls = []
+
+            def fake_run(command, quiet=False):
+                calls.append(command)
+                return type("Result", (), {"stdout": json.dumps({"published": True, "revision": "a" * 64})})()
+
+            with patch.object(client.shutil, "which", return_value="/usr/bin/tool"), \
+                    patch.object(client, "_run", side_effect=fake_run):
+                client.publish_delta(argparse.Namespace(
+                    input=source, source="test", remote_root="/mnt/storage/moenotes-assets",
+                    host="asset.example", user="deploy", port=22,
+                    identity=Path("deploy.key"), known_hosts=Path("known_hosts"), ssh_option=[],
+                ))
+            rsync_cmd = calls[0]
+            self.assertIn("-z", rsync_cmd)
+            self.assertIn("-c", rsync_cmd)
+            self.assertFalse(any(arg == "--link-dest" or arg.startswith("--link-dest=") for arg in rsync_cmd))
+            self.assertFalse(any(arg.startswith("/mnt/storage/moenotes-assets/versions") for arg in rsync_cmd))
+
+    def test_ssh_gate_keeps_rrsync_write_only_confined_to_incoming(self):
+        import os
+        from deploy import ssh_gate
+        calls = []
+        with patch.dict(os.environ, {"SSH_ORIGINAL_COMMAND": "rsync --server -logDtprze.iLsfxCIvu . /mnt/storage/moenotes-assets/incoming"}), \
+                patch.object(ssh_gate, "_exec_rrsync", side_effect=lambda mode, root, rewritten_command=None: calls.append((mode, root, rewritten_command)) or 0):
+            self.assertEqual(ssh_gate.main(), 0)
+        self.assertEqual(calls, [(["-wo", "-no-del"], "/mnt/storage/moenotes-assets/incoming", None)])
+
+    def test_nginx_gzip_cors_and_no_gzip_static(self):
+        root = Path(__file__).resolve().parent.parent
+        conf = (root / "deploy" / "moenotes-assets.nginx.conf").read_text(encoding="utf-8")
+        self.assertIn("gzip on;", conf)
+        self.assertIn("gzip_vary on;", conf)
+        self.assertIn("gzip_types application/json application/javascript text/javascript application/wasm text/plain;", conf)
+        self.assertNotIn("gzip_static on", conf)
+        self.assertFalse(any(line.strip().startswith("gzip_static") for line in conf.splitlines() if not line.strip().startswith("#")))
+        self.assertNotIn("application/gzip", conf)
+        blocks = conf.split("location ")[1:]
+        self.assertEqual(len(blocks), 2)
+        for block in blocks:
+            self.assertIn("add_header", block)
+            self.assertIn('add_header Access-Control-Allow-Origin "*" always;', block)
+            self.assertIn('add_header Access-Control-Expose-Headers "Content-Length, Content-Range, Accept-Ranges, ETag" always;', block)
+            self.assertIn("autoindex off;", block)
+            self.assertNotIn("Content-Encoding", block)
+
+        workflow = (root / ".github" / "workflows" / "release-assets.yml").read_text(encoding="utf-8")
+        self.assertIn("updater.site --store \"$STORE\" --output \"$DELTA\" --link-manifest --omit-site-index-hashes", workflow)
+
 if __name__ == "__main__":
     unittest.main()

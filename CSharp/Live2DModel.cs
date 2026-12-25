@@ -69,7 +69,7 @@ public static class Live2DModel
         Require(moc.Length > 0x48 && moc.AsSpan(0, 4).SequenceEqual("MOC3"u8), "not a moc3");
         var offset = (int)System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(moc.AsSpan(0x44));
         Require(offset >= 0 && offset + 20 <= moc.Length, "moc3 canvas info outside the file");
-        double F(int i) => System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian(moc.AsSpan(offset + 4 * i));
+        float F(int i) => System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian(moc.AsSpan(offset + 4 * i));
         return new() { ["pixelsPerUnit"] = F(0), ["originX"] = F(1), ["originY"] = F(2), ["width"] = F(3), ["height"] = F(4), ["mocVersion"] = (long)moc[4] };
     }
 
@@ -369,7 +369,7 @@ sealed class Live2DExporter
                 foreach (var (key, item) in o) output[key] = Value(owner, item);
                 return output;
             case List<object?> list:
-                if (list.All(x => x is null or bool or long or ulong or double or string)) return new List<object?>(list);
+                if (list.All(x => x is null or bool or long or ulong or float or double or string)) return new List<object?>(list);
                 return list.Select(x => Value(owner, x)).ToList();
             case byte[] bytes: return Convert.ToHexStringLower(bytes);
             default: return v;
@@ -710,23 +710,23 @@ sealed class Live2DExporter
         if (words.Count == 0) return frames;
         var buffer = new byte[words.Count * 4];
         for (var i = 0; i < words.Count; i++) System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(buffer.AsSpan(4 * i), (uint)Long(words[i]));
-        var at = 0; double lastTime = 0; var lastCount = 0;
+        var at = 0; float lastTime = 0; var lastCount = 0;
         while (at < buffer.Length)
         {
             Require(at + 8 <= buffer.Length, "streamed clip frame header truncated");
-            var time = (double)System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian(buffer.AsSpan(at));
+            var time = System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian(buffer.AsSpan(at));
             var n = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(buffer.AsSpan(at + 4)); at += 8;
             Require(n >= 0 && at + 20L * n <= buffer.Length, "streamed clip keys truncated");
             var keys = new List<object?>(n);
             for (var k = 0; k < n; k++, at += 20)
             {
-                double F(int j) => System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian(buffer.AsSpan(at + 4 + 4 * j));
+                float F(int j) => System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian(buffer.AsSpan(at + 4 + 4 * j));
                 keys.Add(new List<object?> { (long)System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(buffer.AsSpan(at)), F(0), F(1), F(2), F(3) });
             }
             frames.Add(new List<object?> { time, keys });
             lastTime = time; lastCount = n;
         }
-        Require(double.IsPositiveInfinity(lastTime) && lastCount == 0, $"streamed clip does not close with an empty +inf frame: {lastTime}");
+        Require(float.IsPositiveInfinity(lastTime) && lastCount == 0, $"streamed clip does not close with an empty +inf frame: {lastTime}");
         frames.RemoveAt(frames.Count - 1);
         return frames;
     }

@@ -546,8 +546,10 @@ public sealed partial class AssetService
             Require(IsStoryArtifact(kind, name, artifact.MediaType) && names.Add(name) && item.Bytes.LongLength == artifact.Bytes && artifact.Bytes > 0 &&
                 artifact.Sha256 == Convert.ToHexStringLower(SHA256.HashData(item.Bytes)),
                 $"Invalid story resource artifact descriptor {resource.Kind}/{resource.Address}/{name}");
+            // Resource descriptor artifacts are fetched directly by content address without an AssetStore manifest
+            // descriptor, so their bytes on disk must remain raw (never pre-encoded .gz).
             var stored = writer.Put(name.StartsWith("assets/", StringComparison.Ordinal)
-                ? name : $"resource-blobs/{kind}/{id}/{name}", item.Bytes);
+                ? name : $"resource-blobs/{kind}/{id}/{name}", item.Bytes, compress: false);
             Require((string?)stored["asset"] is { Length: > 0 } asset &&
                 asset.StartsWith("assets/", StringComparison.Ordinal) && asset[7..].StartsWith(artifact.Sha256, StringComparison.Ordinal) &&
                 (!name.StartsWith("assets/", StringComparison.Ordinal) || asset == name),
@@ -841,7 +843,7 @@ public sealed partial class AssetService
                     foreach (var partNode in parts)
                     {
                         var part = partNode?.AsArray() ?? throw new InvalidDataException("Invalid projected model JSON part");
-                        Require(part.Count == 3 && part[1] is JsonValue value && value.TryGetValue<string>(out _),
+                        Require(part.Count is 3 or 4 && part[1] is JsonValue value && value.TryGetValue<string>(out _),
                             "Invalid projected model part identity");
                         CopyModelAsset(source, destination, part[1]!.GetValue<string>());
                     }

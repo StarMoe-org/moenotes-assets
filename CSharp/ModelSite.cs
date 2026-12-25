@@ -1,4 +1,3 @@
-using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -20,12 +19,13 @@ namespace MoenotesAssets;
 /// </summary>
 public static partial class ModelSite
 {
-    public const int Format = 2;
+    public const int Format = 2;          // models.json index format (companions.py requires 2)
+    public const int ManifestFormat = 3;  // models/<id>.json manifest format: format 3 allows encoded (`stored`) files
     public const string ModelsDir = "models";
     public const string IndexFile = "models.json";
     public const string Live2DPrefix = "Character/Live2D/";
     // Part of every model's inputs: bump it when the model export changes to rebuild them all.
-    public const int BuildVersion = 2;
+    public const int BuildVersion = 3;
     static readonly string[] NameFields = ["character", "names", "label"];
     // MasterText columns by language code (nnnotes languages.LANGUAGES order)
     static readonly (string Code, string Column)[] Languages = [("ja", "_japanese"), ("en", "_english"), ("zh-Hant", "_traditionalChinese"), ("zh-Hans", "_simplifiedChinese"), ("ko", "_korean")];
@@ -125,7 +125,13 @@ public static partial class ModelSite
             entries[path] = parts == null ? Put(root, path, data) : new JsonObject
             {
                 ["size"] = data.Length,
-                ["parts"] = new JsonArray([.. parts.Select(p => (JsonNode)new JsonArray(p.Key, (string)Put(root, $"{path}#{p.Key}.json", p.Text)["asset"]!, p.Text.Length))]),
+                ["parts"] = new JsonArray([.. parts.Select(p =>
+                {
+                    var part = Put(root, $"{path}#{p.Key}.json", p.Text);
+                    return part["stored"] is { } stored
+                        ? new JsonArray(p.Key, (string)part["asset"]!, p.Text.Length, (long)stored)
+                        : new JsonArray(p.Key, (string)part["asset"]!, p.Text.Length);
+                })]),
             };
         }
         var model = new JsonObject
@@ -140,7 +146,7 @@ public static partial class ModelSite
         foreach (var (path, entry) in entries) manifestFiles[path] = entry;
         var manifest = new JsonObject
         {
-            ["format"] = Format,
+            ["format"] = ManifestFormat,
             ["id"] = id,
             ["key"] = key,
             ["model"] = model,
@@ -255,6 +261,7 @@ public static partial class ModelSite
             var path = ManifestPath(root, id);
             if (!ModelId().IsMatch(id) || !File.Exists(path)) return null;
             if (JsonNode.Parse(File.ReadAllBytes(path)) is not JsonObject manifest
+                || (int?)manifest["format"] is not (2 or 3)
                 || (string?)manifest["id"] != id || (string?)manifest["inputs"] != inputs
                 || manifest["files"] is not JsonObject files || files.Count == 0) return null;
             var assets = new SortedSet<string>(StringComparer.Ordinal);
@@ -264,18 +271,19 @@ public static partial class ModelSite
                 var hasAsset = false;
                 if (entry["asset"] is JsonValue assetNode && assetNode.TryGetValue<string>(out var asset))
                 {
-                    if (!AddVerifiedAsset(assets, root, asset, entry["size"])) return null;
+                    if (!AddVerifiedAsset(assets, root, asset, entry["size"], entry["stored"])) return null;
                     hasAsset = true;
                 }
+                else if (entry["stored"] != null) return null;
                 if (entry["parts"] is JsonArray parts)
                 {
-                    if (parts.Count == 0 && !hasAsset) return null;
+                    if (parts.Count == 0 || hasAsset) return null;
                     foreach (var partNode in parts)
                     {
-                        if (partNode is not JsonArray part || part.Count < 3) return null;
+                        if (partNode is not JsonArray part || part.Count is < 3 or > 4) return null;
                         var partAssetNode = part[1] as JsonValue;
                         if (partAssetNode == null || !partAssetNode.TryGetValue<string>(out var partAsset)
-                            || !AddVerifiedAsset(assets, root, partAsset, part[2])) return null;
+                            || !AddVerifiedAsset(assets, root, partAsset, part[2], part.Count >= 4 ? part[3] : null)) return null;
                     }
                 }
                 else if (!hasAsset) return null;
@@ -289,15 +297,19 @@ public static partial class ModelSite
         }
     }
 
-    static bool AddVerifiedAsset(SortedSet<string> assets, string root, string asset, JsonNode? sizeNode)
+    static bool AddVerifiedAsset(SortedSet<string> assets, string root, string asset, JsonNode? sizeNode, JsonNode? storedNode = null)
     {
         if (!asset.StartsWith("assets/", StringComparison.Ordinal) || asset.Contains('\\')) return false;
         if (asset.Split('/').Any(segment => segment.Length == 0 || segment is "." or "..")) return false;
+        SiteEncoding.ValidateAssetPath(asset);
         var expectedSize = ChartSite.Integer(sizeNode);
-        if (expectedSize < 0) return false;
+        var expectedStored = storedNode == null ? (long?)null : ChartSite.Integer(storedNode);
+        if (expectedSize < 0 || expectedStored < 0 || SiteEncoding.IsGzipAsset(asset) != expectedStored.HasValue) return false;
         var full = Path.Combine(root, asset.Replace('/', Path.DirectorySeparatorChar));
         if (!File.Exists(full) || (File.GetAttributes(full) & FileAttributes.ReparsePoint) != 0
-            || new FileInfo(full).Length != expectedSize) return false;
+            || new FileInfo(full).Length != (expectedStored ?? expectedSize)) return false;
+        if (expectedStored.HasValue)
+            _ = SiteEncoding.DecodeAndVerify(asset, File.ReadAllBytes(full), expectedSize, expectedStored);
         assets.Add(asset);
         return true;
     }
@@ -331,15 +343,15 @@ public static partial class ModelSite
     static JsonObject Put(string root, string path, ReadOnlySpan<byte> data)
     {
         var assets = Path.Combine(root, "assets"); Directory.CreateDirectory(assets);
-        var extension = Path.GetExtension(path.Split('#')[^1]).TrimStart('.').ToLowerInvariant();
-        var name = $"{Convert.ToHexStringLower(SHA256.HashData(data))}.{(extension.Length > 0 ? extension : "bin")}";
-        var target = Path.Combine(assets, name);
-        if (!File.Exists(target) || new FileInfo(target).Length != data.Length)
+        var encoded = SiteEncoding.Encode(path, data);
+        var relative = $"assets/{encoded.Name}";
+        var target = Path.Combine(assets, encoded.Name);
+        if (!File.Exists(target) || new FileInfo(target).Length != encoded.DiskBytes.Length)
         {
             var temporary = Path.Combine(assets, $".{Guid.NewGuid():N}.part");
-            File.WriteAllBytes(temporary, data.ToArray()); File.Move(temporary, target, true);
+            File.WriteAllBytes(temporary, encoded.DiskBytes); File.Move(temporary, target, true);
         }
-        return new() { ["asset"] = $"assets/{name}", ["size"] = data.Length };
+        return SiteEncoding.EntryJson(relative, encoded.RawSize, encoded.StoredSize);
     }
     static byte[] Dump(JsonNode node) => [.. JsonSerializer.SerializeToUtf8Bytes(Sorted(node), Indented), (byte)'\n'];
     static JsonNode? Sorted(JsonNode? node) => node switch

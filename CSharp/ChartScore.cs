@@ -732,7 +732,7 @@ public static class ChartScore
         return ToJson(ordered, tc, bpmEvents, barEvents, fevers, skills, calls, barLineMs, log, mirror, startNoteId);
     }
 
-    static JsonObject PosJson(Pos p) => new() { ["bar"] = p.Bar, ["rhythm"] = p.Rhythm, ["rhythmicUnit"] = p.Unit, ["barProgress"] = (double)p.Progress, ["timeMs"] = p.Ms };
+    static JsonObject PosJson(Pos p) => new() { ["bar"] = p.Bar, ["rhythm"] = p.Rhythm, ["rhythmicUnit"] = p.Unit, ["barProgress"] = p.Progress, ["timeMs"] = p.Ms };
     static JsonObject With(JsonObject head, JsonObject tail) { foreach (var (k, v) in tail.ToList()) { tail.Remove(k); head[k] = v; } return head; }
     static JsonArray Ints(IEnumerable<int> values) => new([.. values.Select(v => (JsonNode?)v)]);
 
@@ -752,12 +752,12 @@ public static class ChartScore
                 ["bar"] = n.Pos.Bar,
                 ["rhythm"] = n.Pos.Rhythm,
                 ["rhythmicUnit"] = n.Pos.Unit,
-                ["barProgress"] = (double)n.Pos.Progress,
+                ["barProgress"] = n.Pos.Progress,
                 ["laneStart"] = n.LaneStart,
                 ["laneEnd"] = n.LaneEnd,
-                ["laneStartFloat"] = (double)n.LaneStartF,
-                ["laneEndFloat"] = (double)n.LaneEndF,
-                ["width"] = (double)n.Width,
+                ["laneStartFloat"] = n.LaneStartF,
+                ["laneEndFloat"] = n.LaneEndF,
+                ["width"] = n.Width,
                 ["critical"] = n.Crit,
                 ["direction"] = DirectionNames[n.Direction],
                 ["slideAlong"] = n.SlideAlong,
@@ -773,7 +773,7 @@ public static class ChartScore
             };
             if (n.Info is { } info)
             {
-                rec["tick"] = info.Tick; rec["laneIndexFloat"] = (double)info.LaneF; rec["widthFloat"] = (double)info.WidthF;
+                rec["tick"] = info.Tick; rec["laneIndexFloat"] = info.LaneF; rec["widthFloat"] = info.WidthF;
                 rec["laneIndex"] = info.Lane; rec["laneWidth"] = info.Width; rec["lineIndices"] = Ints(info.Lines);
                 rec["visible"] = info.Visible; rec["alpha"] = Fades[info.Alpha]; rec["src"] = Ints(info.Src);
             }
@@ -798,11 +798,11 @@ public static class ChartScore
             ["counts"] = counts,
             ["notes"] = outNotes,
             ["lines"] = new JsonArray([.. lines.Values.OrderBy(l => (int)l["lineId"]!)]),
-            ["bpmChanges"] = new JsonArray([.. bpmEvents.Select(b => With(new() { ["bpm"] = (double)b.Value }, PosJson(b.P)))]),
-            ["barChanges"] = new JsonArray([.. barEvents.Select(b => With(new() { ["beatsPerBar"] = (double)b.Value }, PosJson(b.P)))]),
+            ["bpmChanges"] = new JsonArray([.. bpmEvents.Select(b => With(new() { ["bpm"] = b.Value }, PosJson(b.P)))]),
+            ["barChanges"] = new JsonArray([.. barEvents.Select(b => With(new() { ["beatsPerBar"] = b.Value }, PosJson(b.P)))]),
             ["tickSegments"] = new JsonObject
             {
-                ["bpm"] = new JsonArray([.. tc.Bpm.Select(s => new JsonObject { ["startTick"] = s.Tick, ["startTimeMs"] = s.Ms, ["bpm"] = (double)s.Bpm })]),
+                ["bpm"] = new JsonArray([.. tc.Bpm.Select(s => new JsonObject { ["startTick"] = s.Tick, ["startTimeMs"] = s.Ms, ["bpm"] = s.Bpm })]),
                 ["sig"] = new JsonArray([.. tc.Sig.Select(s => new JsonObject { ["startTick"] = s.Tick, ["startBar"] = s.Bar, ["ticksPerMeasure"] = s.Tpm, ["numerator"] = s.Num, ["denominator"] = s.Den })]),
             },
             ["barLineTimeMs"] = Ints(barLineMs),

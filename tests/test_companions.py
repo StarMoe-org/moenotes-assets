@@ -485,6 +485,69 @@ class CompanionTests(unittest.TestCase):
         self.assertEqual(metadata["roots"], ["stories.json"])
         self.assertTrue(any(name.endswith(".json.gz") for name in hashes))
 
+    def test_story_site_four_tuple_gzip_parts_and_stored_integrity(self):
+        import gzip
+        root = {}
+        story_site_tree(root)
+        manifest = json.loads(root["stories/1.json"])
+        scene = manifest["files"]["scene.json"]
+        converted = []
+        four_tuple_assets = []
+        for part in scene["parts"]:
+            key, asset_path, raw_size = part[:3]
+            raw = root[asset_path]
+            if raw[:2] == b"\x1f\x8b":
+                raw = gzip.decompress(raw)
+            gz = gzip.compress(raw, mtime=0)
+            if len(gz) < len(raw):
+                gz_path = f"assets/{digest(raw)}.json.gz"
+                root[gz_path] = gz
+                converted.append([key, gz_path, raw_size, len(gz)])
+                four_tuple_assets.append(gz_path)
+            else:
+                converted.append([key, asset_path, raw_size])
+        scene["parts"] = converted
+        self.assertTrue(four_tuple_assets)
+        referenced = set()
+
+        def collect(value):
+            if isinstance(value, str) and value.startswith("assets/"):
+                referenced.add(value)
+            elif isinstance(value, dict):
+                for item in value.values():
+                    collect(item)
+            elif isinstance(value, list):
+                for item in value:
+                    collect(item)
+
+        write_story_index(root, "", manifest, json.loads(root["models.json"])["models"][0]["bytes"])
+        for name, blob in root.items():
+            if name.endswith(".json"):
+                try:
+                    collect(json.loads(blob))
+                except (ValueError, UnicodeDecodeError):
+                    pass
+        for name in list(root):
+            if name.startswith("assets/") and name not in referenced:
+                del root[name]
+        companions._verify(root.__getitem__, root)
+
+        # Dropping stored from a 4-tuple (leaving a bare 3-tuple on a .gz asset) is rejected.
+        for mutate in ("missing_stored", "wrong_stored", "corrupt_gzip"):
+            bad = dict(root)
+            bad_manifest = copy.deepcopy(manifest)
+            row = next(p for p in bad_manifest["files"]["scene.json"]["parts"] if len(p) == 4)
+            if mutate == "missing_stored":
+                target_idx = bad_manifest["files"]["scene.json"]["parts"].index(row)
+                bad_manifest["files"]["scene.json"]["parts"][target_idx] = [row[0], row[1], row[2]]
+            elif mutate == "wrong_stored":
+                row[3] += 1
+            else:
+                bad[row[1]] = b"not-a-valid-gzip-payload"
+            write_story_index(bad, "", bad_manifest, json.loads(bad["models.json"])["models"][0]["bytes"])
+            with self.subTest(mutate=mutate), self.assertRaises(CompanionError):
+                companions._verify(bad.__getitem__, bad)
+
     def test_story_site_rejects_invalid_model_json_identity_and_motion_sync(self):
         for label, message, mutate in (
             ("format 1", "Invalid model.json identity", lambda doc: doc.update(format=1)),

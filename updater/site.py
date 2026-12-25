@@ -140,7 +140,7 @@ def asset_release_manifest(scores):
     return {"regions": regions, "pending": {}}
 
 
-def publish(store, output, *, player=None, link_manifest=False):
+def publish(store, output, *, player=None, link_manifest=False, omit_index_hashes=False):
     if not store.is_dir() or store.resolve().is_relative_to(output.resolve()) or output.resolve().is_relative_to(store.resolve()):
         raise ValueError("Expected an existing store and an independent output directory")
     if player is not None and (player.resolve().is_relative_to(output.resolve()) or output.resolve().is_relative_to(player.resolve())):
@@ -199,7 +199,14 @@ def publish(store, output, *, player=None, link_manifest=False):
     companion = pubs.get("companions")
     if companion is not None:
         extra["companions"] = dict(companion.metadata, revision=companion.revision)
-    index = encode(dict(format=FORMAT, root=root, music=music, servers=servers, files=hashes, **extra))
+    if omit_index_hashes:
+        # Slim root index: keep site routing metadata, pointers, and a single cryptographic digest over all
+        # path hashes so `versions/<digest(index)>` stays sensitive to every file change without a 49 MB JSON map.
+        index = encode(dict(format=FORMAT, root=root, generation=generation, music=music, servers=servers,
+                            assets=len(paths), counts=dict(files=len(hashes)),
+                            files_sha256=digest(encode(hashes)), **extra))
+    else:
+        index = encode(dict(format=FORMAT, root=root, music=music, servers=servers, files=hashes, **extra))
     directory = f"versions/{digest(index)}"
     links = {}
     for name, ref in paths.items():
@@ -249,9 +256,12 @@ def main():
     parser.add_argument("--player", type=Path, help="Include an existing local format 2 chart/model site")
     parser.add_argument("--link-manifest", action="store_true",
                         help="Emit links.json referencing store/ blobs instead of copying large blobs into output")
+    parser.add_argument("--omit-site-index-hashes", action="store_true",
+                        help="Omit the bulky per-path files hash table from versions/<hash>/index.json")
     args = parser.parse_args()
     try:
-        print(json.dumps(publish(args.store, args.output, player=args.player, link_manifest=args.link_manifest),
+        print(json.dumps(publish(args.store, args.output, player=args.player, link_manifest=args.link_manifest,
+                                 omit_index_hashes=args.omit_site_index_hashes),
                          sort_keys=True))
     except Exception as error:
         print(f"Site export aborted ({type(error).__name__}): {error}", file=sys.stderr)

@@ -4,7 +4,7 @@ namespace MoenotesAssets;
 /// <summary>
 /// Typetree values as UnityPy's read_typetree gives them (nnnotes reads every object that way): a class is an ordered
 /// object of its fields, a vector a list (a vector of bytes a list of integers), a pair a two-element list,
-/// TypelessData bytes, integers by their type, float32 fields as the double they widen to, bool as bool.
+/// TypelessData bytes, integers by their type, float32 fields as System.Single (shortest round-trip JSON), bool as bool.
 /// </summary>
 public static class UnityTree
 {
@@ -19,7 +19,7 @@ public static class UnityTree
         var template = field.TemplateField; var type = template.Type;
         if (type == "bool") return field.AsBool;
         if (Integers.Contains(type)) return Integer(field);
-        if (type == "float") return (double)field.AsFloat;
+        if (type == "float") return field.AsFloat;
         if (type == "double") return field.AsDouble;
         if (type == "string") return field.AsString;
         if (type == "TypelessData") return field.AsByteArray;
@@ -79,6 +79,7 @@ public static class UnityTree
         long l => l != 0,
         ulong u => u != 0,
         double d => d != 0,
+        float f => f != 0,
         string s => s.Length > 0,
         PyObject o => o.Count > 0,
         System.Collections.ICollection c => c.Count > 0,

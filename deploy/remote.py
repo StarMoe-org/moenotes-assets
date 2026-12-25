@@ -368,7 +368,12 @@ def _unchanged_delta(root: Path, staging: Path, current: dict, links_document: d
     if index_relative in nonlinks:
         try:
             index = json.loads((staging.joinpath(*index_relative.split("/"))).read_bytes())
-            file_hashes = index.get("files") if isinstance(index, dict) else None
+            if not isinstance(index, dict):
+                return False
+            if "files" not in index:
+                # Slim index.json omits per-path hashes; exact non-link bytes and file_count were checked above.
+                return True
+            file_hashes = index.get("files")
             if not isinstance(file_hashes, dict):
                 return False
             expected = {f"{site_root}/{name}" for name in file_hashes}

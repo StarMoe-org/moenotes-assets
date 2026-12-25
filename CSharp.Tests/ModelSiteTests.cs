@@ -51,7 +51,7 @@ public sealed class ModelSiteTests
         var moc = new byte[0x80]; "MOC3"u8.CopyTo(moc); moc[4] = 5;
         BitConverter.GetBytes(0x60u).CopyTo(moc, 0x44);
         foreach (var (i, v) in new[] { (0, 6000f), (1, 3000f), (2, 4500f), (3, 6000f), (4, 9000f) }) BitConverter.GetBytes(v).CopyTo(moc, 0x60 + 4 * i);
-        Assert.Equal("{\"pixelsPerUnit\":6000.0,\"originX\":3000.0,\"originY\":4500.0,\"width\":6000.0,\"height\":9000.0,\"mocVersion\":5}", PyJson.Dumps(Live2DModel.Canvas(moc)));
+        Assert.Equal("{\"pixelsPerUnit\":6000,\"originX\":3000,\"originY\":4500,\"width\":6000,\"height\":9000,\"mocVersion\":5}", PyJson.Dumps(Live2DModel.Canvas(moc)));
         Assert.Throws<InvalidDataException>(() => Live2DModel.Canvas(new byte[0x80]));
     }
 
@@ -326,4 +326,123 @@ public sealed class ModelSiteTests
         Assert.True(count > 0, "no models in the oracle site");
         Assert.True(failures.Count == 0, $"{failures.Count} differences in {count} models:\n" + string.Join("\n", failures.Take(20)));
     }
+
+    [Fact]
+    public void GzipEncodedModelsVerifyManifestFormatsAndSurviveCacheRoundTrip()
+    {
+        using var dir = new TempDirectory();
+        var siteRoot = Path.Combine(dir.Path, "site");
+        var cacheRoot = Path.Combine(dir.Path, "cache");
+        var work = Path.Combine(dir.Path, "work");
+        Directory.CreateDirectory(Path.Combine(work, "textures"));
+
+        var modelDoc = new PyObject { ["format"] = 2L, ["name"] = "m", ["pad"] = new string('x', 4000) };
+        File.WriteAllBytes(Path.Combine(work, "model.json"), PyJson.Minified(modelDoc));
+        var prefabDoc = new PyObject
+        {
+            ["key"] = "模型キー",
+            ["nodes"] = new List<object?> { new string('あ', 600 * 1024) },
+            ["canvas"] = new PyObject { ["w"] = 0.2f },
+        };
+        var prefabRaw = PyJson.Minified(prefabDoc);
+        File.WriteAllBytes(Path.Combine(work, "m.prefab.json"), prefabRaw);
+        File.WriteAllBytes(Path.Combine(work, "tiny.json"), "{}"u8.ToArray());
+        File.WriteAllBytes(Path.Combine(work, "m.moc3"), Encoding.UTF8.GetBytes(new string('m', 16000)));
+        var png = new byte[2048]; new Random(7).NextBytes(png);
+        File.WriteAllBytes(Path.Combine(work, "textures", "t.png"), png);
+        File.WriteAllBytes(Path.Combine(work, Live2DModel.SummaryFile), PyJson.Minified(new PyObject
+        {
+            ["canvas"] = Live2DModel.Canvas(CanvasMoc()),
+            ["textures"] = new List<object?> { "textures/t.png" },
+            ["nodes"] = 1L,
+        }));
+        var key = "Character/Live2D/003_adv/m/model/m";
+        ModelSite.Ingest(siteRoot, "m", key, work, ["model.json", "m.prefab.json", "tiny.json", "m.moc3", "textures/t.png"], null, "inputs-gz");
+
+        var manifestPath = Path.Combine(siteRoot, "models", "m.json");
+        var manifest = JsonNode.Parse(File.ReadAllBytes(manifestPath))!;
+        Assert.Equal(ModelSite.ManifestFormat, (int)manifest["format"]!);
+        Assert.Equal(3, ModelSite.ManifestFormat);
+        Assert.Equal(2, ModelSite.Format);
+        Assert.Contains("\"format\":2", Encoding.UTF8.GetString(ReadLogicalFile(siteRoot, manifest["files"]!["model.json"]!)));
+
+        var (count, used) = ModelSite.WriteIndex(siteRoot);
+        Assert.Equal(1, count);
+        var index = JsonNode.Parse(File.ReadAllBytes(Path.Combine(siteRoot, "models.json")))!;
+        Assert.Equal(2, (int)index["format"]!);
+        Assert.NotEmpty(used);
+
+        var files = manifest["files"]!.AsObject();
+        var prefabParts = files["m.prefab.json"]!["parts"]!.AsArray();
+        Assert.True(prefabParts.Count >= 2);
+        Assert.Contains(prefabParts, p => p!.AsArray().Count == 4);
+        Assert.Equal(prefabRaw.Length, (int)files["m.prefab.json"]!["size"]!);
+        Assert.True((int)files["m.prefab.json"]!["size"]! > 0);
+        Assert.Null(files["tiny.json"]!["stored"]);
+        Assert.Null(files["textures/t.png"]!["stored"]);
+        Assert.True(files["m.moc3"]!["stored"] != null);
+        foreach (var entry in files.Select(p => p.Value)) VerifyEntry(siteRoot, entry!);
+
+        Assert.True(ModelSite.SaveToCache(cacheRoot, siteRoot, "m", "inputs-gz"));
+        Directory.Delete(siteRoot, recursive: true);
+        Assert.True(ModelSite.TryRestoreFromCache(cacheRoot, siteRoot, "m", "inputs-gz"));
+        Assert.False(ModelSite.NeedsBuild(siteRoot, "m", false, "inputs-gz"));
+        Assert.Equal(File.ReadAllBytes(manifestPath), File.ReadAllBytes(Path.Combine(siteRoot, "models", "m.json")));
+        foreach (var entry in files.Select(p => p.Value)) VerifyEntry(siteRoot, entry!);
+
+        // A corrupted cached .gz blob must be rejected by verification instead of poisoning the site.
+        var gzAsset = files["m.moc3"]!["asset"]!.GetValue<string>();
+        var cachedGz = Path.Combine(cacheRoot, gzAsset.Replace('/', Path.DirectorySeparatorChar));
+        File.WriteAllBytes(cachedGz, new byte[new FileInfo(cachedGz).Length]);
+        Assert.False(ModelSite.TryRestoreFromCache(cacheRoot, Path.Combine(dir.Path, "site2"), "m", "inputs-gz"));
+
+        static byte[] CanvasMoc()
+        {
+            var moc = new byte[0x80]; "MOC3"u8.CopyTo(moc); moc[4] = 5;
+            BitConverter.GetBytes(0x60u).CopyTo(moc, 0x44);
+            foreach (var (i, v) in new[] { (0, 6000f), (1, 0f), (2, 0f), (3, 12000f), (4, 9000f) }) BitConverter.GetBytes(v).CopyTo(moc, 0x60 + 4 * i);
+            return moc;
+        }
+    }
+
+    internal static byte[] DecodeAsset(string root, string asset, long size, long? stored)
+    {
+        var disk = File.ReadAllBytes(Path.Combine(root, asset.Replace('/', Path.DirectorySeparatorChar)));
+        return SiteEncoding.DecodeAndVerify(asset, disk, size, stored);
+    }
+
+    static byte[] ReadLogicalFile(string root, JsonNode entry)
+    {
+        if (entry["asset"] is { } asset)
+            return DecodeAsset(root, asset.GetValue<string>(), ChartSite.Integer(entry["size"]), entry["stored"] is { } st ? ChartSite.Integer(st) : null);
+        using var output = new MemoryStream(); output.WriteByte((byte)'{'); var first = true;
+        foreach (var partNode in entry["parts"]!.AsArray())
+        {
+            var part = partNode!.AsArray();
+            if (!first) output.WriteByte((byte)','); first = false;
+            var keyBytes = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(part[0]!.GetValue<string>());
+            output.Write(keyBytes); output.WriteByte((byte)':');
+            output.Write(DecodeAsset(root, part[1]!.GetValue<string>(), ChartSite.Integer(part[2]), part.Count > 3 ? ChartSite.Integer(part[3]) : null));
+        }
+        output.WriteByte((byte)'}'); return output.ToArray();
+    }
+
+    internal static void VerifyEntry(string root, JsonNode entryNode)
+    {
+        var entry = entryNode.AsObject();
+        if (entry["asset"] is { } assetNode)
+        {
+            var asset = assetNode.GetValue<string>();
+            var size = ChartSite.Integer(entry["size"]);
+            long? stored = entry["stored"] is { } st ? ChartSite.Integer(st) : null;
+            if (stored.HasValue) Assert.EndsWith(".gz", asset);
+            var raw = DecodeAsset(root, asset, size, stored);
+            Assert.Equal(size, raw.Length);
+            return;
+        }
+        var rebuilt = ReadLogicalFile(root, entry);
+        Assert.Equal(ChartSite.Integer(entry["size"]), rebuilt.LongLength);
+        Assert.NotNull(System.Text.Json.Nodes.JsonNode.Parse(rebuilt));
+    }
+
 }

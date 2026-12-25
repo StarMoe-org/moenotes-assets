@@ -506,6 +506,40 @@ class SiteTests(unittest.TestCase):
         self.assertEqual(index["companions"]["game_ui"], {"tw": game_ui})
         self.assertEqual({path: index["files"][path] for path in files}, files)
 
+    def test_slim_index_omits_files_table_and_supports_cli_flag(self):
+        release.publish(self.store)
+        marker = site.publish(self.root, self.output, link_manifest=True, omit_index_hashes=True)
+        site_root = self.output / marker["siteRoot"]
+        raw = (site_root / "index.json").read_bytes()
+        self.assertLess(len(raw), 2048)
+        index = json.loads(raw)
+        self.assertEqual(index["format"], "moenotes.site/1")
+        self.assertNotIn("files", index)
+        for key in ("root", "generation", "music", "servers", "assets", "counts", "files_sha256"):
+            self.assertIn(key, index)
+        self.assertEqual(len(index["files_sha256"]), 64)
+        self.assertEqual(index["generation"], marker["generation"])
+        self.assertGreater(marker["files"], 0)
+        # Unchanged republish reuses the exact same slim index directory.
+        again = site.publish(self.root, self.output, link_manifest=True, omit_index_hashes=True)
+        self.assertFalse(again["published"])
+        self.assertEqual(again["siteRoot"], marker["siteRoot"])
+
+        # Also supported on the full-copy (non link-manifest) publish path and via CLI flag.
+        plain_out = self.output.parent / "plain-slim"
+        plain_marker = site.publish(self.root, plain_out, omit_index_hashes=True)
+        plain_index = json.loads((plain_out / plain_marker["siteRoot"] / "index.json").read_bytes())
+        self.assertNotIn("files", plain_index)
+
+        cli_out = self.output.parent / "cli-slim"
+        argv = ["updater.site", "--store", str(self.root), "--output", str(cli_out),
+                "--link-manifest", "--omit-site-index-hashes"]
+        with patch("sys.argv", argv):
+            self.assertEqual(site.main(), 0)
+        cli_marker = json.loads((cli_out / "build.json").read_bytes())
+        self.assertNotIn("files", json.loads((cli_out / cli_marker["siteRoot"] / "index.json").read_bytes()))
+
+
     def test_refuses_overlapping_or_unrelated_output(self):
         with self.assertRaises(ValueError):
             site.publish(self.root, self.root / "bad")

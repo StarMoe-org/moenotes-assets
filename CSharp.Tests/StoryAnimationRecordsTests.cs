@@ -141,7 +141,7 @@ public sealed class StoryAnimationRecordsTests
         Assert.Equal(5, curves.Count); Assert.Equal(8.25, Obj(curves["RectTransform.m_SizeDelta.x"])["constant"]);
         Assert.Equal(-4.5, Obj(curves["Transform.localEulerAngles.z"])["constant"]);
         var keys = List(Obj(curves["CanvasGroup.m_Alpha"])["keys"]);
-        Assert.Equal(2, keys.Count); Assert.Equal("[0.5,2.0,-1.0,3.0,0.5]", PyJson.Dumps(keys[1]));
+        Assert.Equal(2, keys.Count); Assert.Equal("[0.5,2,-1,3,0.5]", PyJson.Dumps(keys[1]));
         var raw = Obj(f.Component["m_Controller"]); var clip = Obj(Assert.Single(List(raw["clips"])));
         Assert.Equal("Fixture", raw["controller"]); Assert.Equal("Sample", clip["clip"]);
         Assert.Equal("localEulerAnglesRaw", Obj(List(clip["bindings"])[2])["attribute"]);

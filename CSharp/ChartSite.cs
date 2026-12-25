@@ -24,7 +24,7 @@ public sealed partial class ChartSite(string root, string baseDir, Func<string, 
     public const int Format = 2;
     public const string Builder = "moenotes-assets";
     // Part of every built chart's inputs (AssetService.ChartInputs): bump it when composition changes to rebuild them all.
-    public const int BuildVersion = 1;
+    public const int BuildVersion = 2;
     const int SplitMinBytes = 512 * 1024;
     [GeneratedRegex("^[A-Za-z0-9_$.\\-]+$")] private static partial Regex SplitKey();
     static readonly JsonSerializerOptions Compact = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping, MaxDepth = 1024 };
@@ -89,15 +89,14 @@ public sealed partial class ChartSite(string root, string baseDir, Func<string, 
     public JsonObject Put(string path, ReadOnlySpan<byte> data)
     {
         Directory.CreateDirectory(AssetsDir);
-        var extension = Path.GetExtension(path).TrimStart('.').ToLowerInvariant();
-        var name = $"{Convert.ToHexStringLower(SHA256.HashData(data))}.{(extension.Length > 0 ? extension : "bin")}";
-        var target = Path.Combine(AssetsDir, name);
-        if (!File.Exists(target) || new FileInfo(target).Length != data.Length)
+        var encoded = SiteEncoding.Encode(path, data);
+        var target = Path.Combine(AssetsDir, encoded.Name);
+        if (!File.Exists(target) || new FileInfo(target).Length != encoded.DiskBytes.Length)
         {
             var temporary = Path.Combine(AssetsDir, $".{Guid.NewGuid():N}.part");
-            File.WriteAllBytes(temporary, data.ToArray()); File.Move(temporary, target, true);
+            File.WriteAllBytes(temporary, encoded.DiskBytes); File.Move(temporary, target, true);
         }
-        return new() { ["asset"] = $"assets/{name}", ["size"] = data.Length };
+        return SiteEncoding.EntryJson($"assets/{encoded.Name}", encoded.RawSize, encoded.StoredSize);
     }
 
     /// <summary>A JSON file, stored per top-level key when it is a large object (the player rejoins the parts).</summary>
@@ -107,11 +106,15 @@ public sealed partial class ChartSite(string root, string baseDir, Func<string, 
         if (data.Length <= SplitMinBytes || node is not JsonObject obj || obj.Count < 2 || !obj.All(p => SplitKey().IsMatch(p.Key))) return Put(path, data);
         var parts = obj.Select(p => (p.Key, Text: Minify(p.Value))).ToArray();
         Require(Join(parts).AsSpan().SequenceEqual(data), "Split JSON does not rejoin");
-        return new()
+        var rows = new JsonArray();
+        foreach (var (key, text) in parts)
         {
-            ["size"] = data.Length,
-            ["parts"] = new JsonArray([.. parts.Select(p => (JsonNode)new JsonArray(p.Key, (string)Put($"{path}#{p.Key}.json", p.Text)["asset"]!, p.Text.Length))]),
-        };
+            var entry = Put($"{path}#{key}.json", text);
+            rows.Add(entry["stored"] is { } stored
+                ? new JsonArray(key, (string)entry["asset"]!, text.Length, (long)stored)
+                : new JsonArray(key, (string)entry["asset"]!, text.Length));
+        }
+        return new() { ["size"] = data.Length, ["parts"] = rows };
     }
 
     public static byte[] Minify(JsonNode? node) => JsonSerializer.SerializeToUtf8Bytes(node, Compact);
@@ -130,11 +133,20 @@ public sealed partial class ChartSite(string root, string baseDir, Func<string, 
         Require(asset.StartsWith("assets/", StringComparison.Ordinal) && SafeName(asset[7..]), "Invalid asset path");
         return Path.Combine(directory, asset);
     }
-    byte[] ReadAsset(string asset) => File.ReadAllBytes(AssetPath(BaseDir, asset));
+    byte[] ReadAsset(string asset, long? size = null, long? stored = null) => ReadAssetAt(BaseDir, asset, size, stored);
+    static byte[] ReadAssetAt(string directory, string asset, long? size = null, long? stored = null) =>
+        SiteEncoding.DecodeAndVerify(asset, File.ReadAllBytes(AssetPath(directory, asset)), size, stored);
+    static byte[] ReadEntryAt(string directory, JsonObject entry)
+    {
+        var data = entry["parts"] is JsonArray parts
+            ? Join(parts.Select(p => ((string)p![0]!, ReadAssetAt(directory, (string)p[1]!, ChartSite.Integer(p[2]), p.AsArray().Count > 3 ? ChartSite.Integer(p[3]) : null))))
+            : ReadAssetAt(directory, (string)entry["asset"]!, entry["size"] is { } size ? Integer(size) : null,
+                entry["stored"] is { } stored ? Integer(stored) : null);
+        Require(entry["size"] is not { } expected || data.LongLength == Integer(expected), "Rejoined JSON size differs from entry size");
+        return data;
+    }
     /// <summary>The text of a template's file (a split JSON file rejoined), read in the base directory.</summary>
-    byte[] Read(JsonObject entry) => entry["parts"] is JsonArray parts
-        ? Join(parts.Select(p => ((string)p![0]!, ReadAsset((string)p[1]!))))
-        : ReadAsset((string)entry["asset"]!);
+    byte[] Read(JsonObject entry) => ReadEntryAt(BaseDir, entry);
     /// <summary>Makes a base asset part of the site (a hard link when possible).</summary>
     void LinkAsset(string asset)
     {
@@ -227,7 +239,13 @@ public sealed partial class ChartSite(string root, string baseDir, Func<string, 
         if (sceneEntry["parts"] is JsonArray parts)
         {
             var part = parts.FirstOrDefault(p => (string)p![0]! == "sprites");
-            sprites = part is null ? null : Parse(read(new JsonObject { ["asset"] = (string)part[1]! }));
+            if (part is null) sprites = null;
+            else
+            {
+                var spriteEntry = new JsonObject { ["asset"] = (string)part[1]!, ["size"] = part[2]!.DeepClone() };
+                if (part.AsArray().Count > 3) spriteEntry["stored"] = part[3]!.DeepClone();
+                sprites = Parse(read(spriteEntry));
+            }
         }
         else sprites = Parse(read(sceneEntry))["sprites"];
         return (string?)sprites?["jacket"]?["texture"]?["texture"];
@@ -430,18 +448,25 @@ public sealed partial class ChartSite(string root, string baseDir, Func<string, 
             foreach (var key in changed) if (whole[key] is { } value) Patch(key, value);
             return PutJson("livescene/scene.json", whole);
         }
-        var result = new JsonArray(); long size = 1;
+        var result = new JsonArray(); long size = 2; var index = 0;
         foreach (var part in parts)
         {
-            var key = (string)part![0]!; var asset = (string)part[1]!; var length = (long)part[2]!;
+            var key = (string)part![0]!; var asset = (string)part[1]!;
+            var partArray = part.AsArray();
+            var rawLength = ChartSite.Integer(partArray[2]);
+            long? stored = partArray.Count > 3 ? ChartSite.Integer(partArray[3]) : null;
             if (changed.Contains(key))
             {
-                var text = Minify(Patch(key, Parse(ReadAsset(asset))));
-                asset = (string)Put($"livescene/scene.json#{key}.json", text)["asset"]!; length = text.Length;
+                var text = Minify(Patch(key, Parse(ReadAsset(asset, rawLength, stored))));
+                var partEntry = Put($"livescene/scene.json#{key}.json", text);
+                asset = (string)partEntry["asset"]!; rawLength = text.Length;
+                stored = partEntry["stored"] is { } value ? ChartSite.Integer(value) : null;
             }
             else LinkAsset(asset);
-            result.Add(new JsonArray(key, asset, length));
-            size += JsonSerializer.SerializeToUtf8Bytes(key).Length + 1 + length + 1;
+            size += (index++ > 0 ? 1 : 0) + JsonSerializer.SerializeToUtf8Bytes(key).Length + 1 + rawLength;
+            result.Add(stored.HasValue
+                ? new JsonArray(key, asset, rawLength, stored.Value)
+                : new JsonArray(key, asset, rawLength));
         }
         return new() { ["size"] = size, ["parts"] = result };
     }
@@ -512,9 +537,7 @@ public sealed partial class ChartSite(string root, string baseDir, Func<string, 
     public static JsonObject PackBase(string siteDir, string zipPath, string source)
     {
         siteDir = Path.GetFullPath(siteDir);
-        byte[] ReadSite(JsonObject entry) => entry["parts"] is JsonArray parts
-            ? Join(parts.Select(p => ((string)p![0]!, File.ReadAllBytes(AssetPath(siteDir, (string)p[1]!)))))
-            : File.ReadAllBytes(AssetPath(siteDir, (string)entry["asset"]!));
+        byte[] ReadSite(JsonObject entry) => ReadEntryAt(siteDir, entry);
         var manifests = Directory.GetFiles(Path.Combine(siteDir, "charts"), "*.json").Order(StringComparer.Ordinal).ToArray();
         Require(manifests.Length > 0, "No charts in the nnnotes site");
         var kept = new SortedSet<string>(StringComparer.Ordinal); var bands = new SortedSet<int>();
@@ -588,8 +611,9 @@ public sealed partial class ChartSite(string root, string baseDir, Func<string, 
             Require(new FileInfo(target).Length == entry.Length, $"{entry.FullName}: truncated");
             if (parts[0] == "assets")
             {
-                using var stream = File.OpenRead(target);
-                Require(parts[1].StartsWith(Convert.ToHexStringLower(SHA256.HashData(stream)) + ".", StringComparison.Ordinal), $"{entry.FullName}: content does not match its name");
+                var disk = File.ReadAllBytes(target);
+                var isGzip = parts[1].EndsWith(".gz", StringComparison.Ordinal);
+                _ = SiteEncoding.DecodeAndVerify($"assets/{parts[1]}", disk, null, isGzip ? disk.LongLength : null);
             }
         }
         var info = Parse(File.ReadAllBytes(Path.Combine(directory, "base.json")));

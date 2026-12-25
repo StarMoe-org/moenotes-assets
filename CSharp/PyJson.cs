@@ -31,10 +31,10 @@ public sealed class PyObject : IEnumerable<KeyValuePair<string, object?>>
 }
 
 /// <summary>
-/// JSON text as nnnotes writes it (Python's json.dumps with ensure_ascii=False): objects in insertion order, floats in
-/// Python's repr (shortest round-trip digits, "1.0", "1e-05", "3.4028234663852886e+38"), non-finite floats as the
+/// JSON text with insertion-ordered objects: System.Single values use shortest binary32 round-trip digits while
+/// System.Double values use Python's repr ("1.0", "1e-05", "3.4028234663852886e+38"), non-finite doubles as the
 /// out-of-range literals 1e999 / -1e999, NaN refused. Values: null, bool, string, integers, float/double,
-/// <see cref="PyObject"/> and lists. The same document gives the same bytes as nnnotes' minified site files.
+/// <see cref="PyObject"/> and lists. Double values match nnnotes' minified bytes; float32 values use binary32 shortest digits.
 /// </summary>
 public static class PyJson
 {
@@ -139,7 +139,22 @@ public static class PyJson
         output.Append('"');
     }
 
-    /// <summary>A float as Python's repr writes it (a float32 value is written as the double it widens to).</summary>
+    /// <summary>
+    /// A binary32 float as the shortest JSON number that round-trips to the exact same System.Single bits
+    /// (via System.Text.Json's float formatter, so 0.2f is "0.2", never 0.20000000298023224). True doubles stay
+    /// on the double overload and keep Python's repr layout.
+    /// </summary>
+    public static string Float(float f, string path = "")
+    {
+        if (float.IsNaN(f)) throw new InvalidDataException($"NaN at {(path.Length == 0 ? "/" : path)} (no JSON representation)");
+        if (float.IsPositiveInfinity(f)) return "1e999";
+        if (float.IsNegativeInfinity(f)) return "-1e999";
+        var buffer = new System.Buffers.ArrayBufferWriter<byte>();
+        using (var writer = new System.Text.Json.Utf8JsonWriter(buffer)) writer.WriteNumberValue(f);
+        return Encoding.UTF8.GetString(buffer.WrittenSpan);
+    }
+
+    /// <summary>A double as Python's repr writes it.</summary>
     public static string Float(double d, string path = "")
     {
         if (double.IsNaN(d)) throw new InvalidDataException($"NaN at {(path.Length == 0 ? "/" : path)} (no JSON representation)");

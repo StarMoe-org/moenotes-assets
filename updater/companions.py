@@ -62,8 +62,8 @@ _STORY_RESOURCE_KINDS = {"live2d", "stage", "still", "frame", "effect", "posteff
 _MODEL_MANIFEST = re.compile(r"models/[A-Za-z0-9][A-Za-z0-9_.-]*\.json\Z")
 _PAGE_SUFFIXES = {"css", "html", "ico", "js", "json", "map", "mjs", "png", "jpg", "jpeg", "svg", "txt", "webp",
                   "ttf", "woff", "woff2"}
-_SITE_ASSET_SUFFIXES = {"css", "exp3", "glsl", "html", "jpg", "jpeg", "js", "json", "jsonl", "m4a", "moc3", "mjs", "motion3",
-                        "physics3", "png", "pose3", "prefab", "svg", "txt", "webp", "webm"}
+_SITE_ASSET_SUFFIXES = {"atlas", "bin", "css", "exp3", "flac", "glb", "glsl", "html", "jpg", "jpeg", "js", "json", "jsonl", "m4a", "moc3", "mjs", "motion3",
+                        "physics3", "png", "pose3", "prefab", "skel", "svg", "txt", "webp", "webm"}
 _SONG_FILES = {"songs/index.html", "songs/catalog.js", "songs/expectation.js", "songs/ranking.js", "songs/pareto.js",
                "songs/songs.js", "songs/text.js", "songs/replay-panel.js", "songs/replay-worker.js", "songs/replay-preset.js"}
 _PLAYER_BUNDLES = {"ournotes-player.element.min.js", "ournotes-player.story.element.min.js", "ournotes-player.live2d.element.min.js"}
@@ -1111,8 +1111,10 @@ class _Closure:
         if not match or match[2] not in _SITE_ASSET_SUFFIXES:
             raise CompanionError("Story manifest references an unsupported asset path")
         path = prefix + name
-        raw = self.take(path, size=stored)
         compression = match[3]
+        if compression is not None and stored is None:
+            raise CompanionError("Compressed story asset must declare stored size")
+        raw = self.take(path, size=stored if stored is not None else size)
         try:
             if compression == "gz":
                 data = gzip.decompress(raw)

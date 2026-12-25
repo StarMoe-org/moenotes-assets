@@ -1,4 +1,5 @@
 """Verify the format 2 indexes, manifests and shared assets of a local C# player site."""
+import gzip
 import json
 import re
 
@@ -102,7 +103,35 @@ def restore(store, revision, *, verify_blobs=True):
     return hashes, verified_counts
 
 
-def _check_references(read, kind, doc):
+_ASSET_NAME = re.compile(r"assets/([a-f0-9]{64})\.([a-z0-9]+)(?:\.(gz))?\Z")
+_PART_KEY = re.compile(r"[a-zA-Z0-9_$.-]+")
+
+
+def _decode_player_asset(name, disk, size, stored):
+    match = _ASSET_NAME.fullmatch(name) if isinstance(name, str) else None
+    if match is None:
+        raise IntegrityError(f"Invalid player asset path: {name}")
+    if type(size) is not int or size < 0:
+        raise IntegrityError(f"Invalid player asset size: {name}")
+    if stored is not None and (type(stored) is not int or stored < 0):
+        raise IntegrityError(f"Invalid player asset stored size: {name}")
+    if (match.group(3) == "gz") != (stored is not None):
+        raise IntegrityError(f"Player asset stored/.gz mismatch: {name}")
+    if len(disk) != (stored if stored is not None else size):
+        raise IntegrityError(f"Player asset stored/disk size mismatch: {name}")
+    if match.group(3) == "gz":
+        try:
+            raw = gzip.decompress(disk)
+        except Exception as error:
+            raise IntegrityError(f"Invalid gzip player asset: {name}") from error
+    else:
+        raw = disk
+    if len(raw) != size or digest(raw) != match.group(1):
+        raise IntegrityError(f"Damaged player asset: {name}")
+    return raw
+
+
+def _check_references(read, kind, doc, entry_bytes):
     files = doc["files"]
 
     def require(path):
@@ -111,10 +140,7 @@ def _check_references(read, kind, doc):
         return files[path]
 
     def document(path):
-        entry = require(path)
-        if "asset" in entry:
-            return json.loads(read(entry["asset"]))
-        return {key: json.loads(read(asset)) for key, asset, _ in entry["parts"]}
+        return json.loads(entry_bytes(require(path)))
 
     try:
         if kind == "models":
@@ -318,45 +344,77 @@ def _apk_data_files(read, exists, hashes, prefix):
 
 def _verify(read, exists):
     hashes = {}
-    sizes = {}
+    seen_assets = {}
     counts = {}
 
-    def document(name):
+    def document(name, formats=(2,)):
         data = read(name)
         hashes[name] = digest(data)
         doc = json.loads(data)
-        if not isinstance(doc, dict) or type(doc.get("format")) is not int or doc["format"] != 2:
-            raise IntegrityError(f"Expected format 2: {name}")
+        if not isinstance(doc, dict) or type(doc.get("format")) is not int or doc["format"] not in formats:
+            raise IntegrityError(f"Unexpected player document format ({formats}): {name}")
         return doc
 
-    def asset(name, size):
-        if not isinstance(name, str) or not re.fullmatch(r"assets/[a-f0-9]{64}\.[a-z0-9]+", name):
+    def asset(name, size, stored=None):
+        # Validate argument types before consulting dedupe state so malformed repeat refs fail too.
+        if (type(size) is not int or size < 0
+                or (stored is not None and (type(stored) is not int or stored < 0))
+                or (isinstance(name, str) and name.endswith(".gz")) != (stored is not None)):
+            raise IntegrityError(f"Invalid player asset descriptor: {name}")
+        if not isinstance(name, str) or _ASSET_NAME.fullmatch(name) is None:
             raise IntegrityError(f"Invalid player asset path: {name}")
-        if name not in hashes:
-            data = read(name)
-            if digest(data) != name[7:71]:
-                raise IntegrityError(f"Damaged player asset: {name}")
-            hashes[name] = name[7:71]
-            sizes[name] = len(data)
-        if type(size) is not int or size != sizes[name]:
-            raise IntegrityError(f"Player asset size mismatch: {name}")
+        if name in seen_assets:
+            if seen_assets[name] != (size, stored):
+                raise IntegrityError(f"Conflicting player asset descriptors: {name}")
+            return
+        data = read(name)
+        _decode_player_asset(name, data, size, stored)
+        # Stored player blobs are indexed by the SHA-256 of the on-disk bytes (compressed bytes for .gz).
+        hashes[name] = digest(data)
+        seen_assets[name] = (size, stored)
+
+    def raw_asset(name, size, stored=None):
+        return _decode_player_asset(name, read(name), size, stored)
+
+    def entry_bytes(entry):
+        if "asset" in entry:
+            return raw_asset(entry["asset"], entry.get("size"), entry.get("stored"))
+        rebuilt = b"{" + b",".join(
+            json.dumps(part[0]).encode("ascii") + b":" +
+            raw_asset(part[1], part[2], part[3] if len(part) == 4 else None)
+            for part in entry["parts"]
+        ) + b"}"
+        if len(rebuilt) != entry["size"]:
+            raise IntegrityError("Player split JSON byte count mismatch")
+        return rebuilt
 
     def check_file(entry):
+        if not isinstance(entry, dict) or type(entry.get("size")) is not int or entry["size"] < 0:
+            raise IntegrityError("Invalid player file entry")
         size = entry["size"]
-        if type(size) is not int or size < 0 or ("asset" in entry) == ("parts" in entry):
+        if ("asset" in entry) == ("parts" in entry):
             raise IntegrityError("Invalid player file entry")
         if "asset" in entry:
-            asset(entry["asset"], size)
+            if set(entry) - {"asset", "size", "stored"}:
+                raise IntegrityError("Unknown player file entry fields")
+            asset(entry["asset"], size, entry.get("stored"))
         else:
+            if set(entry) - {"parts", "size"} or not isinstance(entry["parts"], list) or not entry["parts"]:
+                raise IntegrityError("Invalid player parts entry")
             keys = set()
             total = 2
-            for key, name, length in entry["parts"]:
-                if not re.fullmatch(r"[a-zA-Z0-9_$.-]+", key) or key in keys:
-                    raise IntegrityError(f"Invalid split key: {key}")
-                asset(name, length)
-                total += int(bool(keys)) + len(key) + 3 + length
+            for index, part in enumerate(entry["parts"]):
+                if not isinstance(part, list) or len(part) not in (3, 4):
+                    raise IntegrityError("Invalid split part tuple")
+                key, name, length = part[:3]
+                stored = part[3] if len(part) == 4 else None
+                if (not isinstance(key, str) or not _PART_KEY.fullmatch(key) or key in keys
+                        or type(length) is not int or length < 0):
+                    raise IntegrityError(f"Invalid split key or size: {key}")
+                asset(name, length, stored)
+                total += (1 if index else 0) + len(key.encode("utf-8")) + 3 + length
                 keys.add(key)
-            if not keys or total != size:
+            if total != size:
                 raise IntegrityError("Invalid split file length")
         return size
 
@@ -364,7 +422,7 @@ def _verify(read, exists):
         index = kind + ".json"
         if not exists(index):
             continue
-        rows = document(index).get(kind)
+        rows = document(index, (2,)).get(kind)
         if not isinstance(rows, list):
             raise IntegrityError(f"Expected player list: {index}")
         seen = set()
@@ -375,7 +433,7 @@ def _verify(read, exists):
                     or key in seen or row.get("manifest") != name):
                 raise IntegrityError(f"Invalid or duplicate player manifest: {name}")
             seen.add(key)
-            doc = document(name)
+            doc = document(name, (2, 3) if kind == "models" else (2,))
             files = doc.get("files")
             if not isinstance(files, dict) or type(row.get("bytes")) is not int:
                 raise IntegrityError(f"Invalid player file list: {name}")
@@ -391,7 +449,7 @@ def _verify(read, exists):
                 raise IntegrityError(f"Mismatched model: {name}")
             if sum(check_file(entry) for entry in files.values()) != row["bytes"]:
                 raise IntegrityError(f"Mismatched byte count: {name}")
-            _check_references(read, kind, doc)
+            _check_references(read, kind, doc, entry_bytes)
         counts[kind] = len(seen)
     apk_files = sum(_apk_data_files(read, exists, hashes, prefix) for prefix in ("apk-data/", "apk-data/jp/"))
     if apk_files:

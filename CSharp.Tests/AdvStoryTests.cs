@@ -1,3 +1,4 @@
+using System.Collections;
 using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
@@ -319,4 +320,82 @@ public sealed class AdvStoryTests
         Assert.Contains("frames.json", Assert.Throws<InvalidDataException>(() => AdvStory.BuildStoryIndex(
             frameEpisode, new PyObject(), new PyObject())).Message);
     }
+
+    [Fact]
+    public void SiteWriterWritesStoredGzipAndFourTuplePartsAndRejectsTampering()
+    {
+        using var dir = new TempDirectory();
+        var writer = new AdvStory.SiteWriter(dir.Path);
+        var text = new PyObject
+        {
+            ["title"] = "テキスト — é",
+            ["body"] = new string('日', 4000),
+        };
+        var whole = writer.Put("episode.json", AdvStory.CanonicalJson(text));
+        Assert.NotNull(whole["stored"]);
+        Assert.EndsWith(".gz", UnityTree.Str(whole["asset"]));
+        Assert.Equal(AdvStory.CanonicalJson(text), writer.Read(whole));
+
+        var split = writer.PutJson("scene.json", new PyObject
+        {
+            ["nodes"] = new List<object?> { new string('ノ', 600 * 1024) },
+            ["n"] = 1L,
+        }, splitAlways: true);
+        var parts = (IList)split["parts"]!;
+        Assert.Contains(parts.Cast<IList>(), part => part.Count == 4);
+        Assert.Equal(AdvStory.CanonicalJson(new PyObject
+        {
+            ["nodes"] = new List<object?> { new string('ノ', 600 * 1024) },
+            ["n"] = 1L,
+        }), writer.Read(split));
+        Assert.Equal(AdvStory.CanonicalJson(new PyObject
+        {
+            ["nodes"] = new List<object?> { new string('ノ', 600 * 1024) },
+            ["n"] = 1L,
+        }).LongLength, UnityTree.Long(split["size"]));
+
+        // Binary moc3 compresses; PNG / random bytes do not.
+        var moc = writer.Put("m.moc3", Encoding.UTF8.GetBytes(new string('m', 8192)));
+        Assert.EndsWith(".moc3.gz", UnityTree.Str(moc["asset"]));
+        var pngBytes = new byte[4096]; new Random(42).NextBytes(pngBytes);
+        var png = writer.Put("t.png", pngBytes);
+        Assert.Null(png.Get("stored"));
+        Assert.EndsWith(".png", UnityTree.Str(png["asset"]));
+        Assert.Equal(pngBytes, writer.Read(png));
+
+        var story = new PyObject { ["advId"] = 321L, ["commands"] = new[] { "Talk" } };
+        var files = new PyObject { ["scene.json"] = split, ["episode.json"] = whole, ["m.moc3"] = moc, ["t.png"] = png };
+        var manifest = writer.WriteManifest(321, story, files);
+        Assert.Equal("ournotes.story-manifest/2", manifest["format"]);
+
+        // Tampering with on-disk gzip bytes is caught by length/hash verification.
+        var relative = UnityTree.Str(whole["asset"]);
+        var diskPath = Path.Combine(dir.Path, relative.Replace('/', Path.DirectorySeparatorChar));
+        var originalDisk = File.ReadAllBytes(diskPath);
+        try
+        {
+            var corrupted = (byte[])originalDisk.Clone();
+            corrupted[^1] ^= 0xFF;
+            File.WriteAllBytes(diskPath, corrupted);
+            Assert.Throws<InvalidDataException>(() => writer.Read(whole));
+
+            var wrongStored = new PyObject { ["asset"] = relative, ["size"] = whole["size"], ["stored"] = originalDisk.LongLength + 1 };
+            Assert.Throws<InvalidDataException>(() => writer.Read(wrongStored));
+            var missingStored = new PyObject { ["asset"] = relative, ["size"] = whole["size"] };
+            Assert.Throws<InvalidDataException>(() => writer.Read(missingStored));
+        }
+        finally { File.WriteAllBytes(diskPath, originalDisk); }
+
+        // Malformed 4-tuples on uncompressed assets or non-UTF-8-rejoining sizes are rejected.
+        var rawAsset = UnityTree.Str(png["asset"]);
+        Assert.Throws<InvalidDataException>(() => AdvStory.BuildManifest(321, story, new PyObject
+        {
+            ["a.json"] = new PyObject
+            {
+                ["size"] = 10L,
+                ["parts"] = new List<object?> { new object?[] { "x", rawAsset, 2L, 2L }, new object?[] { "y", rawAsset, 2L } },
+            },
+        }));
+    }
+
 }

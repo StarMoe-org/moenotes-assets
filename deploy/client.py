@@ -91,6 +91,7 @@ def publish(args: argparse.Namespace) -> dict:
     rsync = [
         "rsync",
         "-rltp",
+        "-z",
         "-c",
         "--partial",
         "--append",
@@ -131,9 +132,12 @@ def publish_delta(args: argparse.Namespace) -> dict:
     import hashlib
     staging_id = hashlib.sha256(links_file.read_bytes() + (source_dir / "build.json").read_bytes()).hexdigest()[:32]
     ssh = _ssh_base(args)
+    # rrsync -wo confines uploads to UPLOAD_ROOT (incoming/), so --link-dest pointing at versions/ would be rejected.
+    # Use wire compression (-z, allowed by rrsync) plus server-side reuse of unchanged non-link files in remote.py.
     rsync = [
         "rsync",
         "-rltp",
+        "-z",
         "-c",
         "--partial",
         "--info=stats2",

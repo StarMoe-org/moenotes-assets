@@ -1,4 +1,5 @@
 """Build and immutably stage the C# player, songs page and optional story closure."""
+import gzip
 import hashlib
 import json
 import os
@@ -39,7 +40,7 @@ def _asset_refs(entry, output):
         output.add(entry["asset"])
     elif "parts" in entry and "asset" not in entry and isinstance(entry["parts"], list):
         for part in entry["parts"]:
-            if not isinstance(part, list) or len(part) < 3:
+            if not isinstance(part, list) or len(part) not in (3, 4):
                 raise PlayerBuildError("Story manifest split entry is invalid")
             output.add(part[1])
     else:
@@ -68,8 +69,11 @@ def _manifest_refs(root, relative, assets, prefix=""):
         # Decode only whole JSON descriptors; split resources are intentionally rejected here because C# writes them whole.
         if "asset" in entry:
             blob = root / (prefix + entry["asset"])
-            try: descriptor = json.loads(blob.read_bytes())
-            except (OSError, ValueError) as error: raise PlayerBuildError(f"Invalid resource descriptor: {path}") from error
+            try:
+                disk = blob.read_bytes()
+                raw = gzip.decompress(disk) if str(entry["asset"]).endswith(".gz") else disk
+                descriptor = json.loads(raw)
+            except (OSError, EOFError, ValueError) as error: raise PlayerBuildError(f"Invalid resource descriptor: {path}") from error
             for artifact in descriptor.get("artifacts", []):
                 asset = artifact.get("asset") if isinstance(artifact, dict) else None
                 if not isinstance(asset, str): raise PlayerBuildError(f"Resource descriptor has no artifact asset: {path}")

@@ -773,9 +773,9 @@ public sealed class ApkData
             ["defaultEaseType"] = (long)defaultEaseType,
             ["defaultUpdateType"] = (long)defaultUpdateType,
             ["defaultTimeScaleIndependent"] = defaultTimeScaleIndependent,
-            ["timeScale"] = (double)timeScale,
-            ["defaultEaseOvershootOrAmplitude"] = (double)defaultEaseOvershootOrAmplitude,
-            ["defaultEasePeriod"] = (double)defaultEasePeriod,
+            ["timeScale"] = timeScale,
+            ["defaultEaseOvershootOrAmplitude"] = defaultEaseOvershootOrAmplitude,
+            ["defaultEasePeriod"] = defaultEasePeriod,
         };
     }
 
