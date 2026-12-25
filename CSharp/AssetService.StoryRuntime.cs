@@ -66,9 +66,10 @@ public sealed partial class AssetService
     }
 
     private async Task<PlayerStoryDocument[]> BuildProductionStoryRuntimes(IReadOnlyList<PlayerStoryDocument> documents,
-        IReadOnlyDictionary<string, StorySettings> settings, CancellationToken token)
+        IReadOnlyDictionary<string, StorySettings> settings, CancellationToken token, StoryResourceCache? resourceCache = null)
     {
         var result = documents.ToArray();
+        resourceCache ??= new StoryResourceCache();
         // Match the two independently published roots; the international root has one shared runtime per id.
         var groups = Enumerable.Range(0, result.Length).GroupBy(i => (result[i].Plan.Source.Region == "jp", result[i].Plan.AdvId)).ToArray();
         await Parallel.ForEachAsync(groups, new ParallelOptions { MaxDegreeOfParallelism = Config.Workers, CancellationToken = token },
@@ -78,7 +79,7 @@ public sealed partial class AssetService
                 var primary = PrimaryStory(available);
                 try
                 {
-                    var runtime = await BuildProductionStoryRuntime(primary, available, settings[primary.Plan.Source.Snapshot.Id], ct);
+                    var runtime = await BuildProductionStoryRuntime(primary, available, settings[primary.Plan.Source.Snapshot.Id], resourceCache, token, ct);
                     result[group.Single(i => ReferenceEquals(result[i], primary))] = primary with { Runtime = runtime };
                 }
                 catch (Exception error) when (!ct.IsCancellationRequested)
@@ -90,7 +91,8 @@ public sealed partial class AssetService
     }
 
     private async Task<PlayerStoryRuntime> BuildProductionStoryRuntime(PlayerStoryDocument document,
-        PlayerStoryDocument[] available, StorySettings settings, CancellationToken token)
+        PlayerStoryDocument[] available, StorySettings settings, StoryResourceCache resourceCache,
+        CancellationToken buildToken, CancellationToken token)
     {
         var source = document.Plan.Source;
         var apk = settings.Apk;
@@ -106,8 +108,8 @@ public sealed partial class AssetService
             {
                 if (apk.Data.StoryRuntime.TryGetValue(id, out var embedded))
                     return Task.FromResult(ParseApkStoryRuntimePrefab(id, embedded));
-                return ExportRuntimeDocument(source, id, apk, token);
-            })).Value;
+                return ExportRuntimeDocument(source, id, apk, buildToken, resourceCache, buildToken);
+            })).Value.WaitAsync(token);
             byKey.Add(key, result);
             return result;
         }
@@ -227,9 +229,10 @@ public sealed partial class AssetService
         return new(scene, ui, fonts, languages, [.. runtimePrefabs]) { UiByLocale = uiByLocale, ChatShards = chatShards };
     }
 
-    private async Task<PlayerStoryRuntimePrefab> ExportRuntimeDocument(ChartSource source, string key, PlayerApk apk, CancellationToken token)
+    private async Task<PlayerStoryRuntimePrefab> ExportRuntimeDocument(ChartSource source, string key, PlayerApk apk, CancellationToken token,
+        StoryResourceCache? resourceCache = null, CancellationToken? buildToken = null)
     {
-        var export = await ExportPlayerStoryResource(source, new AdvStory.Resource("runtime-prefab", key, true), apk, token);
+        var export = await ExportPlayerStoryResource(source, new AdvStory.Resource("runtime-prefab", key, true), apk, token, resourceCache, buildToken);
         return ParseProductionStoryRuntimePrefab(key, export.Artifacts);
     }
 

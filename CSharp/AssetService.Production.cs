@@ -189,17 +189,24 @@ public sealed partial class AssetService
         var settings = new Dictionary<string, StorySettings>(StringComparer.Ordinal);
         foreach (var source in sources)
             settings.Add(source.Snapshot.Id, await LoadStorySettings(source, source.Region == "jp" ? japan : international, token));
+        var resourceCache = new StoryResourceCache();
         var storyDocuments = new List<PlayerStoryDocument>(storyPlans.Length);
+        var completedStories = 0;
         await Parallel.ForEachAsync(storyPlans, new ParallelOptions { MaxDegreeOfParallelism = Config.Workers, CancellationToken = token }, async (plan, ct) =>
         {
             try
             {
-                var document = await BuildPlayerStoryDocument(plan, settings[plan.Source.Snapshot.Id], ct);
+                var document = await BuildPlayerStoryDocument(plan, settings[plan.Source.Snapshot.Id], resourceCache, token, ct);
                 lock (storyDocuments) storyDocuments.Add(document);
+                var done = Interlocked.Increment(ref completedStories);
+                if (done % 10 == 0 || done == storyPlans.Length)
+                    Console.Error.WriteLine($"[player] story-docs {done}/{storyPlans.Length}");
             }
             catch (Exception error) when (!ct.IsCancellationRequested) { throw PlayerFailure(plan.Source, $"story/{plan.AdvId}", error); }
         });
-        return [.. await BuildProductionStoryRuntimes(storyDocuments, settings, token)];
+        var result = await BuildProductionStoryRuntimes(storyDocuments, settings, token, resourceCache);
+        Console.Error.WriteLine($"[player] story-resources total={resourceCache.Total} misses={resourceCache.Misses} l1_hits={resourceCache.L1Hits} l2_hits={resourceCache.L2Hits}");
+        return [.. result];
     }
 
     private async Task<PlayerModel[]> BuildSelectedStoryModels(IReadOnlyList<ChartSource> sources,

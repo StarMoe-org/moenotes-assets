@@ -352,7 +352,7 @@ def pull_meta(args: argparse.Namespace) -> None:
     # Step 1: pull published/ and state/ without walking the 40k+ file store/ tree.
     meta_cmd = [
         "rsync",
-        "-rltp",
+        "-rltpz",
         "--partial",
         "--info=stats2",
         "--rsync-path=store-pull",
@@ -381,7 +381,7 @@ def pull_meta(args: argparse.Namespace) -> None:
     try:
         blobs_cmd = [
             "rsync",
-            "-rltp",
+            "-rltpz",
             "--partial",
             "--info=stats2",
             "--rsync-path=store-pull",

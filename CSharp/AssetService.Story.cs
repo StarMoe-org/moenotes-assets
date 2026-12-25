@@ -1,4 +1,5 @@
 using System.Collections;
+using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -204,8 +205,57 @@ public sealed partial class AssetService
             new Artifact(item.Name, $"embedded APK story runtime {resource.Address}", item.MediaType, item.Bytes.LongLength, item.Sha256, null),
             item.Bytes)).ToArray());
 
+    internal static string StoryResourceL1Key(Config config, string classDataIdentity, ChartSource source,
+        AdvStory.Resource resource, Location target, IEnumerable<Location> locations, PlayerApk apk)
+    {
+        var sceneKind = resource.Kind is not ("audio" or "video");
+        var locationIdentities = locations.Select(location => location.Options != null && BundleIdentity.Candidate(location) != null
+            ? "b:" + BundleIdentity.Id(location)
+            : $"s:{source.Snapshot.Id}:{location.Id}").Order(StringComparer.Ordinal);
+        var parts = new List<string>
+        {
+            "story-resource-l1/1",
+            source.Region,
+            source.Snapshot.CdnRoot,
+            source.Snapshot.Assets?.BundleRoot ?? "",
+            resource.Kind,
+            resource.Address,
+            target.Internal,
+            target.ResourceType,
+            config.ForSnapshot(source.Snapshot).CriKey.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            classDataIdentity,
+            sceneKind ? apk.Sha256 : ""
+        };
+        parts.AddRange(locationIdentities);
+        return Crypto.Identity([.. parts]);
+    }
+
+    // Matches the Worker.cs CRI branch (Mode null -> CriMedia.Export) where target.Internal/ResourceType are unused.
+    internal static bool IsCriStoryResource(AdvStory.Resource resource, Location target, IReadOnlyList<Location> locations) =>
+        resource.Kind is ("audio" or "video") && locations.Count == 1 && locations[0].Provider == Catalog.Cri &&
+        (target.Provider == Catalog.Cri || target.ResourceType.StartsWith("CriWare.", StringComparison.Ordinal));
+
+    internal static string StoryResourceL2Key(Config config, string classDataIdentity, Snapshot snapshot,
+        AdvStory.Resource resource, Location target, IEnumerable<string> plainHashes, PlayerApk apk, bool cri = false)
+    {
+        var sceneKind = resource.Kind is not ("audio" or "video");
+        var parts = new List<string>
+        {
+            "story-resource-l2/1",
+            resource.Kind,
+            cri ? "cri" : target.Internal,
+            cri ? "cri" : target.ResourceType,
+            config.ForSnapshot(snapshot).CriKey.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            classDataIdentity,
+            sceneKind ? apk.Sha256 : ""
+        };
+        parts.AddRange(plainHashes.Order(StringComparer.Ordinal));
+        return Crypto.Identity([.. parts]);
+    }
+
     private async Task<PlayerStoryResourceExport> ExportPlayerStoryResource(ChartSource source,
-        AdvStory.Resource resource, PlayerApk apk, CancellationToken token)
+        AdvStory.Resource resource, PlayerApk apk, CancellationToken token,
+        StoryResourceCache? cache = null, CancellationToken? buildToken = null)
     {
         Require(resource.Present, $"Story resource closure is missing {resource.Kind}/{resource.Address}");
         if (resource.Kind is not ("audio" or "video") &&
@@ -215,75 +265,102 @@ public sealed partial class AssetService
         var locations = PlayerStoryResourceLocations(source, resource);
         Require(locations.Sum(location => location.Options?.Size ?? long.MaxValue) <= Config.ExpandedBytes,
             $"Story resource dependency set budget {resource.Kind}/{resource.Address}");
-        var videoBudget = resource.Kind == "video" ? Config.OutputBytes : 0L;
-        using var reservation = await Budget.ReserveAsync(checked(locations.Sum(location => location.Options!.Size) +
-            Config.InputBytes + Config.ExpandedBytes + videoBudget), token);
-        var leases = new List<SharedWork<Download>.Lease>();
-        var stage = Path.Combine(Config.DataDir, "tmp", "player-story-resource-" + Guid.NewGuid().ToString("N"));
-        try
+
+        cache ??= new StoryResourceCache();
+        var sharedToken = buildToken ?? token;
+        var sceneKind = resource.Kind is not ("audio" or "video");
+        var l1Key = StoryResourceL1Key(Config, classDataIdentity, source, resource, target, locations, apk);
+        // L1 lookup happens before Budget.ReserveAsync. The shared factory runs on the build's outer token,
+        // while each waiter awaits with its own token so canceling one waiter never aborts unrelated waiters.
+        return await cache.GetL1Async(l1Key, async () =>
         {
-            foreach (var location in locations)
-                leases.Add(await downloadWork.Join(source.Snapshot.Id + ":" + location.Id, ct => DownloadOne(source.Snapshot, location, ct), token));
-            Directory.CreateDirectory(stage);
-            var output = Path.Combine(stage, "out");
-            Artifact[] files;
-            await workers.WaitAsync(token);
+            var videoBudget = resource.Kind == "video" ? Config.OutputBytes : 0L;
+            using var reservation = await Budget.ReserveAsync(checked(locations.Sum(location => location.Options!.Size) +
+                Config.InputBytes + Config.ExpandedBytes + videoBudget), sharedToken);
+            var leases = new List<SharedWork<Download>.Lease>();
+            var stage = Path.Combine(Config.DataDir, "tmp", "player-story-resource-" + Guid.NewGuid().ToString("N"));
             try
             {
-                if (updaterSession != null) Interlocked.Increment(ref updaterSession.Extractions);
-                var sceneKind = resource.Kind is not ("audio" or "video");
-                files = await Processes.Worker(new(Config.ForSnapshot(source.Snapshot), target,
-                    leases.Select(lease => lease.Value.Input).ToArray(), output,
-                    Mode: sceneKind ? "adv-scene" : null, ApkData: sceneKind ? apk.Directory : null), stage, token);
-                if (resource.Kind == "video")
-                    files = await PrepareStoryVideoAsync(Config.ForSnapshot(source.Snapshot), output, files, token);
+                foreach (var location in locations)
+                    leases.Add(await downloadWork.Join(source.Snapshot.Id + ":" + location.Id, ct => DownloadOne(source.Snapshot, location, ct), sharedToken));
+
+                var l2Key = StoryResourceL2Key(Config, classDataIdentity, source.Snapshot, resource, target,
+                    leases.Select(lease => lease.Value.PlainHash), apk, IsCriStoryResource(resource, target, locations));
+                var exported = await cache.GetL2Async(l2Key, async () =>
+                {
+                    // Runs only on L2 miss under the owning L1 caller's budget reservation and stage directory.
+                    // Never reserve Budget here, and never dispose leases/stage before the L2 task completes.
+                    Directory.CreateDirectory(stage);
+                    var output = Path.Combine(stage, "out");
+                    Artifact[] files;
+                    await workers.WaitAsync(sharedToken);
+                    try
+                    {
+                        if (updaterSession != null) Interlocked.Increment(ref updaterSession.Extractions);
+                        files = await Processes.Worker(new(Config.ForSnapshot(source.Snapshot), target,
+                            leases.Select(lease => lease.Value.Input).ToArray(), output,
+                            Mode: sceneKind ? "adv-scene" : null, ApkData: sceneKind ? apk.Directory : null), stage, sharedToken);
+                        if (resource.Kind == "video")
+                            files = await PrepareStoryVideoAsync(Config.ForSnapshot(source.Snapshot), output, files, sharedToken);
+                    }
+                    finally { workers.Release(); }
+                    Require(files.Length > 0, $"Story resource produced no artifacts {resource.Kind}/{resource.Address}");
+                    var artifacts = new List<PlayerStoryArtifact>(files.Length);
+                    foreach (var file in files)
+                    {
+                        var name = AdvStory.RequirePath(file.Name);
+                        var nestedPng = IsRuntimePngArtifact(name);
+                        Require(file.Bytes > 0 && !string.IsNullOrWhiteSpace(file.Label) &&
+                            IsStoryArtifact(resource.Kind, name, file.MediaType),
+                            $"Invalid story resource artifact {resource.Kind}/{resource.Address}/{name}");
+                        var path = Path.GetFullPath(Path.Combine(output, file.Name.Replace('/', Path.DirectorySeparatorChar)));
+                        var outputRoot = Path.GetFullPath(output) + Path.DirectorySeparatorChar;
+                        Require(path.StartsWith(outputRoot, StringComparison.OrdinalIgnoreCase) && File.Exists(path) &&
+                            !File.GetAttributes(path).HasFlag(FileAttributes.ReparsePoint),
+                            $"Missing story resource artifact {resource.Kind}/{resource.Address}/{file.Name}");
+                        var bytes = await File.ReadAllBytesAsync(path, sharedToken);
+                        var digest = Convert.ToHexStringLower(SHA256.HashData(bytes));
+                        Require(bytes.LongLength == file.Bytes && digest == file.Sha256,
+                            $"Story resource artifact digest mismatch {resource.Kind}/{resource.Address}/{file.Name}");
+                        if (nestedPng) Require(file.Name == $"assets/{digest}.png",
+                            $"Story resource PNG is not content-addressed {resource.Kind}/{resource.Address}/{file.Name}");
+                        artifacts.Add(new(file, bytes));
+                    }
+                    return new PlayerStoryResourceExport(resource, [.. artifacts]);
+                }, sharedToken);
+                return exported.Resource == resource ? exported : exported with { Resource = resource };
             }
-            finally { workers.Release(); }
-            Require(files.Length > 0, $"Story resource produced no artifacts {resource.Kind}/{resource.Address}");
-            var artifacts = new List<PlayerStoryArtifact>(files.Length);
-            foreach (var file in files)
+            finally
             {
-                var name = AdvStory.RequirePath(file.Name);
-                var nestedPng = IsRuntimePngArtifact(name);
-                Require(file.Bytes > 0 && !string.IsNullOrWhiteSpace(file.Label) &&
-                    IsStoryArtifact(resource.Kind, name, file.MediaType),
-                    $"Invalid story resource artifact {resource.Kind}/{resource.Address}/{name}");
-                var path = Path.GetFullPath(Path.Combine(output, file.Name.Replace('/', Path.DirectorySeparatorChar)));
-                var outputRoot = Path.GetFullPath(output) + Path.DirectorySeparatorChar;
-                Require(path.StartsWith(outputRoot, StringComparison.OrdinalIgnoreCase) && File.Exists(path) &&
-                    !File.GetAttributes(path).HasFlag(FileAttributes.ReparsePoint),
-                    $"Missing story resource artifact {resource.Kind}/{resource.Address}/{file.Name}");
-                var bytes = await File.ReadAllBytesAsync(path, token);
-                var digest = Convert.ToHexStringLower(SHA256.HashData(bytes));
-                Require(bytes.LongLength == file.Bytes && digest == file.Sha256,
-                    $"Story resource artifact digest mismatch {resource.Kind}/{resource.Address}/{file.Name}");
-                if (nestedPng) Require(file.Name == $"assets/{digest}.png",
-                    $"Story resource PNG is not content-addressed {resource.Kind}/{resource.Address}/{file.Name}");
-                artifacts.Add(new(file, bytes));
+                try { RemoveTree(stage); }
+                finally { foreach (var lease in leases) await lease.DisposeAsync(); }
             }
-            return new(resource, [.. artifacts]);
-        }
-        finally
-        {
-            try { RemoveTree(stage); }
-            finally { foreach (var lease in leases) await lease.DisposeAsync(); }
-        }
+        }, token);
     }
 
-    private async Task<PlayerStoryResourceExport[]> ExportPlayerStoryResources(ChartSource source,
-        AdvStory.Resource[] resources, PlayerApk apk, CancellationToken token)
+    internal async Task<PlayerStoryResourceExport[]> ExportPlayerStoryResources(ChartSource source,
+        AdvStory.Resource[] resources, PlayerApk apk, CancellationToken token,
+        StoryResourceCache? cache = null, CancellationToken? buildToken = null,
+        Func<AdvStory.Resource, CancellationToken, Task<PlayerStoryResourceExport>>? exportOverride = null)
     {
-        var exports = new List<PlayerStoryResourceExport>();
         foreach (var resource in resources)
-        {
             Require(resource.Present, $"Story resource closure is missing {resource.Kind}/{resource.Address}");
-            if (resource.Kind == "live2d") continue;
-            exports.Add(await ExportPlayerStoryResource(source, resource, apk, token));
-        }
-        return [.. exports];
+        var exportable = resources.Where(resource => resource.Kind != "live2d").ToArray();
+        var exports = new PlayerStoryResourceExport[exportable.Length];
+        await Parallel.ForEachAsync(Enumerable.Range(0, exportable.Length),
+            new ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, Math.Min(Config.Workers, 4)), CancellationToken = token },
+            async (index, ct) =>
+            {
+                var resource = exportable[index];
+                exports[index] = exportOverride != null
+                    ? await exportOverride(resource, ct)
+                    : await ExportPlayerStoryResource(source, resource, apk, ct, cache, buildToken);
+            });
+        return exports;
     }
 
-    private async Task<PlayerStoryDocument> BuildPlayerStoryDocument(PlayerStoryPlan plan, StorySettings settings, CancellationToken token)
+    private async Task<PlayerStoryDocument> BuildPlayerStoryDocument(PlayerStoryPlan plan, StorySettings settings,
+        StoryResourceCache? cache, CancellationToken buildToken, CancellationToken token)
     {
         var presentKeys = plan.PresentKeys.Union(settings.Apk.Data.StoryRuntime.Keys, StringComparer.Ordinal).ToArray();
         var context = new AdvStory.WorkerContext(plan.AdvId, plan.Asset, presentKeys, plan.Master, plan.Title,
@@ -295,7 +372,7 @@ public sealed partial class AssetService
         if (episode.Commands.Any(c => !UnityTree.Truthy(c.Get("IgnoreData")) && c.Get("cmd") as string == "Timeline"))
             throw new InvalidDataException($"Story {episode.AdvId}: Timeline is unsupported by the pinned StorySession");
         ValidatePlayerStoryDocument(episode, requireResourceExports: false);
-        var exports = await ExportPlayerStoryResources(plan.Source, episode.Resources, settings.Apk, token);
+        var exports = await ExportPlayerStoryResources(plan.Source, episode.Resources, settings.Apk, token, cache, buildToken);
         ValidatePlayerStoryDocument(episode, exports);
         return new(plan, episode, exports);
     }
@@ -459,8 +536,11 @@ public sealed partial class AssetService
         };
     }
 
-    private async Task<PlayerModel[]> BuildProductionJpStoryModels(IReadOnlyList<PlayerStoryDocument> documents,
-        PlayerApk japan, CancellationToken token)
+    internal delegate Task StoryModelBuild(Snapshot snapshot, Catalog catalog, string id, string key, string inputs,
+        string apkData, JsonObject? names, CancellationToken token, string siteRoot);
+
+    internal async Task<PlayerModel[]> BuildProductionJpStoryModels(IReadOnlyList<PlayerStoryDocument> documents,
+        PlayerApk japan, CancellationToken token, StoryModelBuild? buildModel = null, string? siteRootOverride = null)
     {
         var plans = documents.Where(document => document.Plan.Source.Region == "jp")
             .SelectMany(document => document.Episode.Resources.Where(resource => resource.Kind == "live2d")
@@ -468,21 +548,31 @@ public sealed partial class AssetService
             .GroupBy(item => item.Resource.Address, StringComparer.Ordinal)
             .Select(group => group.First()).OrderBy(item => item.Resource.Address, StringComparer.Ordinal).ToArray();
         if (plans.Length == 0) return [];
-        var siteRoot = Path.Combine(ChartSiteRoot, "jp");
+        var siteRoot = siteRootOverride ?? Path.Combine(ChartSiteRoot, "jp");
         Directory.CreateDirectory(siteRoot);
-        var output = new List<PlayerModel>(plans.Length);
-        foreach (var plan in plans)
-        {
-            var id = ModelSite.Id(plan.Resource.Address) ?? throw new InvalidDataException("Invalid JP story model key");
-            var inputs = ModelSite.Inputs(japan.Sha256, plan.Source.Catalog.Target(plan.Resource.Address),
-                ModelBundles(plan.Source.Catalog, plan.Resource.Address));
-            await BuildModel(plan.Source.Snapshot, plan.Source.Catalog, id, plan.Resource.Address, inputs, japan.Directory,
-                ModelSite.Names(plan.Source.Master, plan.Source.Snapshot.Locale).GetValueOrDefault(plan.Resource.Address), token,
-                siteRoot);
-            output.Add(new(plan.Source, id, plan.Resource.Address, japan, ["jp"]));
-        }
+        var output = new PlayerModel[plans.Length];
+        var built = 0;
+        StoryModelBuild runBuild = buildModel ?? ((snapshot, catalog, id, key, inputs, apkData, names, ct, root) =>
+            BuildModel(snapshot, catalog, id, key, inputs, apkData, names, ct, root));
+        await Parallel.ForEachAsync(Enumerable.Range(0, plans.Length),
+            new ParallelOptions { MaxDegreeOfParallelism = Config.Workers, CancellationToken = token }, async (index, ct) =>
+            {
+                var plan = plans[index];
+                var id = ModelSite.Id(plan.Resource.Address) ?? throw new InvalidDataException("Invalid JP story model key");
+                try
+                {
+                    var inputs = ModelSite.Inputs(japan.Sha256, plan.Source.Catalog.Target(plan.Resource.Address),
+                        ModelBundles(plan.Source.Catalog, plan.Resource.Address));
+                    await runBuild(plan.Source.Snapshot, plan.Source.Catalog, id, plan.Resource.Address, inputs, japan.Directory,
+                        ModelSite.Names(plan.Source.Master, plan.Source.Snapshot.Locale).GetValueOrDefault(plan.Resource.Address), ct, siteRoot);
+                    output[index] = new(plan.Source, id, plan.Resource.Address, japan, ["jp"]);
+                    var done = Interlocked.Increment(ref built);
+                    if (done % 20 == 0) Console.Error.WriteLine($"[player] jp-models {done}/{plans.Length}");
+                }
+                catch (Exception error) when (!ct.IsCancellationRequested) { throw PlayerFailure(plan.Source, $"model/{id}", error); }
+            });
         _ = ChartSite.WriteIndex(siteRoot);
-        return [.. output];
+        return output;
     }
 
     internal static PlayerStorySiteResult WriteProductionStories(string root, IReadOnlyList<PlayerStoryDocument> documents,
@@ -982,6 +1072,85 @@ public sealed partial class AssetService
                 "Production player output contains a raw APK");
             using var stream = File.OpenRead(path);
             Require(!hashes.Contains(Convert.ToHexStringLower(SHA256.HashData(stream))), "Production player output contains raw APK bytes");
+        }
+    }
+}
+
+/// <summary>
+/// Build-scoped two-level cache for exported story resources. L1 deduplicates by download source + catalog bundle
+/// identity before download/budget/worker; L2 deduplicates by verified decrypted bundle hashes after download.
+/// Failed or canceled entries are evicted by exact key/lazy pair so transient failures are never cached.
+/// Total = misses + l1_hits (L1 lookups; misses equal CDN download passes). l2_hits is the subset of misses
+/// that skipped worker conversion after download, so worker conversions = misses - l2_hits.
+/// </summary>
+internal sealed class StoryResourceCache
+{
+    private readonly ConcurrentDictionary<string, Lazy<Task<AssetService.PlayerStoryResourceExport>>> l1 = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, Lazy<Task<AssetService.PlayerStoryResourceExport>>> l2 = new(StringComparer.Ordinal);
+    private long l1Hits, l2Hits, misses;
+
+    internal long L1Hits => Interlocked.Read(ref l1Hits);
+    internal long L2Hits => Interlocked.Read(ref l2Hits);
+    internal long Misses => Interlocked.Read(ref misses);
+    internal long Total => L1Hits + Misses;
+
+    internal Task<AssetService.PlayerStoryResourceExport> GetL1Async(string key,
+        Func<Task<AssetService.PlayerStoryResourceExport>> factory, CancellationToken waitToken = default)
+    {
+        var (lazy, creator) = GetOrAddLazy(l1, key, factory);
+        if (creator) Interlocked.Increment(ref misses);
+        else Interlocked.Increment(ref l1Hits);
+        return AwaitSharedAsync(l1, key, lazy, waitToken);
+    }
+
+    internal Task<AssetService.PlayerStoryResourceExport> GetL2Async(string key,
+        Func<Task<AssetService.PlayerStoryResourceExport>> factory, CancellationToken waitToken = default)
+    {
+        var (lazy, creator) = GetOrAddLazy(l2, key, factory);
+        if (!creator) Interlocked.Increment(ref l2Hits);
+        return AwaitSharedAsync(l2, key, lazy, waitToken);
+    }
+
+    private static (Lazy<Task<T>> Lazy, bool Creator) GetOrAddLazy<T>(ConcurrentDictionary<string, Lazy<Task<T>>> dictionary,
+        string key, Func<Task<T>> factory)
+    {
+        Lazy<Task<T>>? self = null;
+        self = new Lazy<Task<T>>(() =>
+        {
+            var task = factory();
+            _ = task.ContinueWith(completed =>
+            {
+                _ = completed.Exception;
+                ((ICollection<KeyValuePair<string, Lazy<Task<T>>>>)dictionary).Remove(new(key, self!));
+            }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously | TaskContinuationOptions.NotOnRanToCompletion, TaskScheduler.Default);
+            return task;
+        }, LazyThreadSafetyMode.ExecutionAndPublication);
+        var winner = dictionary.GetOrAdd(key, self);
+        return (winner, ReferenceEquals(winner, self));
+    }
+
+    private static async Task<T> AwaitSharedAsync<T>(ConcurrentDictionary<string, Lazy<Task<T>>> dictionary, string key,
+        Lazy<Task<T>> lazy, CancellationToken waitToken)
+    {
+        Task<T> task;
+        try
+        {
+            task = lazy.Value;
+        }
+        catch
+        {
+            ((ICollection<KeyValuePair<string, Lazy<Task<T>>>>)dictionary).Remove(new(key, lazy));
+            throw;
+        }
+        try
+        {
+            return await task.WaitAsync(waitToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            if (task.IsFaulted || task.IsCanceled)
+                ((ICollection<KeyValuePair<string, Lazy<Task<T>>>>)dictionary).Remove(new(key, lazy));
+            throw;
         }
     }
 }
