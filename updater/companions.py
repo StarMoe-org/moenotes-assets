@@ -562,10 +562,10 @@ def _story_media(story, episode, common, commands):
         elif cmd in ("ChatWindow", "ChatTalk", "ChatStamp", "ChatRead", "ChatTyping"):
             required.add("chat")
         elif cmd in ("Movie", "Clip"):
-            if (cmd == "Clip" and not row.get("VideoID") and isinstance(row.get("Parameter3"), str)
-                    and row["Parameter3"].lower() == "skipcliptarget"):
+            video_id = row.get("VideoID")
+            if video_id is None or (type(video_id) is int and video_id == 0) or video_id == "0":
                 continue
-            targets["videos"].add(str(_integer(row.get("VideoID"), "video id", 1, 2**63 - 1)))
+            targets["videos"].add(str(_integer(video_id, "video id", 1, 2**63 - 1)))
     required.update(key for key, names in targets.items() if names)
     for key, logical in _STORY_MEDIA.items():
         if key not in required:

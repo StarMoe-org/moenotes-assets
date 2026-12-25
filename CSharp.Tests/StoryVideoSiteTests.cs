@@ -143,4 +143,27 @@ public sealed class StoryVideoSiteTests
         UnityTree.Obj(episode.Videos["73"])["_assetName"] = "../preview";
         Assert.Throws<InvalidDataException>(() => PutStoryVideos(episode, [], writer));
     }
+
+    [Fact]
+    public void SkipsZeroVideoIdClipStopAndMovieNoopCommandsWhileRejectingNegativeIds()
+    {
+        using var temp = new TempDirectory();
+        var writer = new AdvStory.SiteWriter(temp.Path);
+        var episode = new AdvStory.Episode(10023, "episode10023",
+            [
+                new PyObject { ["cmd"] = "Clip", ["VideoID"] = 0L, ["Parameter1"] = "0.5" },
+                new PyObject { ["cmd"] = "Clip", ["Parameter3"] = "SkipClipTarget" },
+                new PyObject { ["cmd"] = "Movie", ["VideoID"] = 0L },
+                new PyObject { ["cmd"] = "Movie" }
+            ],
+            new(), new(), new(), new(), [], new(), null);
+        ValidatePlayerStoryDocument(episode, []);
+        Assert.Empty(PutStoryVideos(episode, [], writer));
+        var index = AdvStory.BuildStoryIndex(episode, new(), new());
+        Assert.Null(index["videos"]);
+
+        var invalid = episode with { Commands = [new PyObject { ["cmd"] = "Clip", ["VideoID"] = -1L }] };
+        Assert.Throws<InvalidDataException>(() => ValidatePlayerStoryDocument(invalid, []));
+        Assert.Throws<InvalidDataException>(() => PutStoryVideos(invalid, [], writer));
+    }
 }

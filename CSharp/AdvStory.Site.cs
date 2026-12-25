@@ -39,9 +39,10 @@ public static partial class AdvStory
         };
     }
 
-    internal static bool IsClipMarker(PyObject command) => command.Get("cmd") as string == "Clip" &&
-        (command.Get("VideoID") is null or 0 or 0L) &&
-        string.Equals(command.Get("Parameter3") as string, "SkipClipTarget", StringComparison.OrdinalIgnoreCase);
+    // Matches StorySession (Movie/Clip): VideoID == 0 (or omitted) stops/fades the active clip or no-ops without a video shard.
+    internal static bool IsClipMarker(PyObject command) =>
+        command.Get("cmd") as string is "Clip" or "Movie" &&
+        command.Get("VideoID") is null or 0 or 0L or "0";
     /// <summary>Builds the StorySession file index; media document paths are supplied only when their exporters ran.</summary>
     public static PyObject BuildStoryIndex(Episode episode, PyObject models, PyObject audio, PyObject? mediaPaths = null)
     {
