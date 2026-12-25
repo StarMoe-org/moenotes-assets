@@ -56,7 +56,7 @@ jobs:
       MOENOTES_PLAYER_REPOSITORY: https://github.com/empty-sekai/ournotes-player.git
       MOENOTES_PLAYER_REF: 578377d516e928d38cab6132b6987ca8d5fe6bad
       MOENOTES_UPDATER_DEBUG: "1"
-      MOENOTES_ASSET_WORKERS: "8"
+      MOENOTES_ASSET_WORKERS: "6"
     steps:
       - name: Free runner disk space
         run: |
@@ -135,9 +135,10 @@ jobs:
 
           # Tune runner config for 4 vCPU / 16 GiB GitHub Actions runner
           cp config.runner.toml "$WORK/config.gha.toml"
-          sed -i 's/^workers = .*/workers = 8/' "$WORK/config.gha.toml"
+          sed -i 's/^workers = .*/workers = 6/' "$WORK/config.gha.toml"
           sed -i 's/^videos = .*/videos = 2/' "$WORK/config.gha.toml"
           sed -i 's/^downloads = .*/downloads = 24/' "$WORK/config.gha.toml"
+          sed -i 's/^worker_memory_bytes = .*/worker_memory_bytes = 2147483648/' "$WORK/config.gha.toml"
           sed -i "s|^data_dir = .*|data_dir = \"$WORK/runner-data\"|" "$WORK/config.gha.toml"
 
           PYTHON="$MOENOTES_UPDATER_PYTHON"
