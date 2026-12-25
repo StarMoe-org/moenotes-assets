@@ -13,6 +13,7 @@ from PIL import Image
 
 from .master import REGIONS
 from .music import decode_facts
+from .music_compact import COMPACT_RECIPE, VALIDATORS
 from .pipeline import SOURCES
 from .publication import ROOT, IntegrityError, Publication, checked_hash, digest, encode, root_collections, root_pointer
 from .replay import TYPES
@@ -23,6 +24,9 @@ from .storage import Conflict, LocalStore, _validate_key
 FILE = "music-data.json"
 MARKER = "build.json"
 CATALOG = ("region", "locale", "metadata_region", "catalog_sha256", "resource_version", "resource_hash", "snapshot")
+_COVER_PIL_VERIFIED: set[str] = set()
+_BUNDLE_CACHE: dict = {}
+BUNDLE_CACHE_MAX = 64
 
 
 def selected(pub, language):
@@ -121,9 +125,14 @@ def covers(pub, scope, songs):
         entry = scope["entries"].get("Image/Jacket/" + name)
         if not entry or "music" not in entry or entry["music"]["file"]["media_type"] != "image/webp":
             raise IntegrityError(f"Missing music thumbnail: {name}")
-        data = pub.load(entry["music"]["file"])
-        with Image.open(io.BytesIO(data), formats=["WEBP"]) as image:
-            image.load()
+        ref = entry["music"]["file"]
+        data = pub.load(ref)
+        if ref["sha256"] not in _COVER_PIL_VERIFIED:
+            with Image.open(io.BytesIO(data), formats=["WEBP"]) as image:
+                image.load()
+            if len(_COVER_PIL_VERIFIED) > 4096:
+                _COVER_PIL_VERIFIED.clear()
+            _COVER_PIL_VERIFIED.add(ref["sha256"])
         files[f"jackets/{name}.webp"] = data
     if len({name.casefold() for name in files}) != len(files):
         raise IntegrityError("Conflicting jacket names")
@@ -171,6 +180,81 @@ def outputs(scores, jackets, language, root_revision=None, *, verify_blobs=True)
                 raise IntegrityError(f"Gzip round trip failed: {name}")
             files[name + ".gz"] = compressed
     return marker, files
+
+
+def _runtime_refs(record):
+    """Validate replay recipe binding and return runtime replay refs (no charts/*.json, no .gz/.br)."""
+    refs = record["replay_files"]
+    engines = {}
+    for name, ref in refs.items():
+        _validate_key(name)
+        if TYPES.get(Path(name).suffix) != ref["media_type"]:
+            raise IntegrityError(f"Invalid replay media type: {name}")
+        if name.startswith(("engine/", "recommend/")):
+            engines[name] = ref["sha256"]
+    if engines != record["recipe"]["replay"]["engines"]:
+        raise IntegrityError("Replay engine package differs from the published recipe")
+    return {name: ref for name, ref in refs.items()
+            if not name.startswith("charts/") and not name.endswith((".gz", ".br"))}
+
+
+def site_music_bundle(scores, jackets, language, root_revision, *, verify_blobs=False):
+    """CAS-linked music bundle for ``updater.site`` (no physical copies of replay/music-data/jackets).
+
+    Returns ``{"links": {relative_path: store_blob_ref}, "data": {music/<lang>/build.json: bytes}, "marker": ...}``.
+    All ``links`` point straight at existing content-addressed store blobs so ``site.py`` can emit them as
+    hard links via ``links.json`` (or copy them through in full-copy mode).  ``build.json`` stays tiny and
+    carries relative pointers to the shared compact contracts when the score scope published them.
+    """
+    cache_key = (scores.revision, jackets.revision, language, root_revision, bool(verify_blobs))
+    cached = _BUNDLE_CACHE.get(cache_key)
+    if cached is not None:
+        return dict(links=dict(cached["links"]), data=dict(cached["data"]), marker=json.loads(json.dumps(cached["marker"])))
+
+    scope = selected(scores, language)
+    images = selected(jackets, language)
+    check_source(language, scope, images)
+    for pub, selected_scope in ((scores, scope), (jackets, images)):
+        pub.validate({language: selected_scope}, verify=verify_blobs, changed=False)
+    record = scope["document"]
+    raw = scores.load(record["file"])
+    doc = json.loads(raw)
+    check_music(scores, scope, doc)
+    jacket_files = covers(jackets, images, doc["songs"])
+
+    prefix = f"replay/{checked_hash(doc['replay']['sha256'])}/"
+    links = {}
+    for name, ref in _runtime_refs(record).items():
+        links[f"music/{language}/{prefix}{name}"] = ref
+    links[f"music/{language}/{FILE}"] = record["file"]
+
+    pointers = {}
+    compact = scope.get("compact")
+    if compact is not None and compact.get("recipe") == COMPACT_RECIPE:
+        for field in ("metrics", "facts", "master"):
+            ref = compact[field]
+            if verify_blobs:
+                VALIDATORS[field](scores.load(ref))
+            shared = f"music/shared/music-{field}-{ref['sha256']}.json"
+            links[shared] = ref
+            pointers[field] = dict(file=f"../shared/music-{field}-{ref['sha256']}.json",
+                                   sha256=ref["sha256"], bytes=ref["bytes"])
+
+    p = doc["provenance"]
+    marker = dict(format="moenotes.music-data-build/1", file=FILE, sha256=digest(raw), bytes=len(raw),
+                  replay=doc["replay"], songs=len(doc["songs"]), charts=len(scope["facts"]),
+                  jackets=len(jacket_files),
+                  inputs=dict(language=language, scores=scores.revision, jackets=jackets.revision),
+                  provenance=dict(region=p["region"], client=p["client"], masterVersion=p["master"]["version"],
+                                  deckCommit=p["deck"]["commit"], exporterVersion=p["exporter"]["version"]),
+                  **pointers)
+    if root_revision is not None:
+        marker["inputs"]["root"] = root_revision
+    data = {f"music/{language}/{MARKER}": encode(marker)}
+    if len(_BUNDLE_CACHE) >= BUNDLE_CACHE_MAX:
+        _BUNDLE_CACHE.clear()
+    _BUNDLE_CACHE[cache_key] = dict(links=dict(links), data=dict(data), marker=marker)
+    return dict(links=links, data=data, marker=json.loads(json.dumps(marker)))
 
 
 def immutable(site, key, data):

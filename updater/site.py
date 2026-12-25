@@ -8,7 +8,7 @@ from pathlib import Path, PurePosixPath
 
 from . import companions, player_site
 from .assets import check_output, is_story_text_table_key
-from .music_site import MARKER, immutable, outputs
+from .music_site import MARKER, immutable, outputs, site_music_bundle
 from .pipeline import SOURCES
 from .publication import ROOT, IntegrityError, digest, encode, object_key, root_collections, root_pointer
 from .release import COLLECTIONS, validate_assets
@@ -240,10 +240,11 @@ def routes(publications, *, released_stories=None):
                     add(prefix + locale + suffix, ref)
                     if converter == "image":
                         add(language + suffix, ref)
-                    if converter in ("audio", "video", "cri") or key.startswith(("Live/MusicScore/", "Image/Jacket/")):
+                    if converter in ("audio", "video", "cri") or key.startswith("Image/Jacket/"):
                         shared.setdefault((region, suffix), {})[locale] = ref
 
-    # The UI can request a score or a clip in another UI language, within the same catalog region.
+    # The UI can request a clip or jacket in another UI language, within the same catalog region.
+    # MusicScore routes are canonical (zh-Hans / jp/ja direct paths) and never fan out across locales.
     for (region, suffix), choices in shared.items():
         if region == "jp":
             continue
@@ -336,7 +337,10 @@ def asset_release_manifest(scores):
     return {"regions": regions, "pending": {}}
 
 
-def publish(store, output, *, player=None, link_manifest=False, omit_index_hashes=False, released_stories=None):
+def publish(store, output, *, player=None, link_manifest=False, omit_index_hashes=False, released_stories=None,
+            music_site_mode="dual"):
+    if music_site_mode not in ("dual", "legacy"):
+        raise ValueError(f"Unknown music_site_mode: {music_site_mode}")
     if not store.is_dir() or store.resolve().is_relative_to(output.resolve()) or output.resolve().is_relative_to(store.resolve()):
         raise ValueError("Expected an existing store and an independent output directory")
     if player is not None and (player.resolve().is_relative_to(output.resolve()) or output.resolve().is_relative_to(player.resolve())):
@@ -372,10 +376,18 @@ def publish(store, output, *, player=None, link_manifest=False, omit_index_hashe
     for language, (region, _) in SOURCES.items():
         if language not in scores.languages:
             continue
-        _, files = outputs(scores, jackets, language, root, verify_blobs=verify_blobs)
         music[language] = f"music/{language}"
         servers.setdefault(region, music[language])
-        data.update({f"{music[language]}/{name}": value for name, value in files.items()})
+        if music_site_mode == "dual":
+            bundle = site_music_bundle(scores, jackets, language, root, verify_blobs=verify_blobs)
+            for name, ref in bundle["links"].items():
+                if name in paths and paths[name] != ref:
+                    raise IntegrityError(f"Conflicting release path: {name}")
+                paths[name] = ref
+            data.update(bundle["data"])
+        else:
+            _, files = outputs(scores, jackets, language, root, verify_blobs=verify_blobs)
+            data.update({f"{music[language]}/{name}": value for name, value in files.items()})
     data.update(browser_documents(pubs.values(), released_stories=released_stories))
     data["versions/current_version.json"] = encode(asset_release_manifest(scores))
     hashes = {name: ref["sha256"] for name, ref in paths.items()}
@@ -456,11 +468,14 @@ def main():
                         help="Omit the bulky per-path files hash table from versions/<hash>/index.json")
     parser.add_argument("--released-stories", type=Path,
                         help="Whitelist of released story script assets (moenotes.released-stories/1)")
+    parser.add_argument("--music-site-mode", choices=("dual", "legacy"), default="dual",
+                        help="dual: CAS-linked music contracts + 9-file replay links (default); legacy: old outputs() data copy")
     args = parser.parse_args()
     try:
         released = load_released_stories(args.released_stories) if args.released_stories is not None else None
         print(json.dumps(publish(args.store, args.output, player=args.player, link_manifest=args.link_manifest,
-                                 omit_index_hashes=args.omit_site_index_hashes, released_stories=released),
+                                 omit_index_hashes=args.omit_site_index_hashes, released_stories=released,
+                                 music_site_mode=args.music_site_mode),
                          sort_keys=True))
     except Exception as error:
         print(f"Site export aborted ({type(error).__name__}): {error}", file=sys.stderr)

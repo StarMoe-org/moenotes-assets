@@ -10,9 +10,9 @@ TYPES = {".json": "application/json", ".wasm": "application/wasm", ".js": "text/
 ENGINES = (("engine", "replay", "engine"), ("recommendEngine", "recommend", "recommend"))
 
 
-def reference(files, count):
+def reference(files, chart_count):
     sha = digest(files["manifest.json"])
-    return dict(format=replaydata.FORMAT, manifestUrl=f"replay/{sha}/manifest.json", sha256=sha, charts=count)
+    return dict(format=replaydata.FORMAT, manifestUrl=f"replay/{sha}/manifest.json", sha256=sha, charts=chart_count)
 
 
 def validate_files(files, pointer, songs):
@@ -48,15 +48,27 @@ def validate_files(files, pointer, songs):
             and labels["region"] == provenance["region"] and labels["masterVersion"] == provenance["master"]["version"])
     for table in replaydata.LABEL_TABLES:
         require(labels["tables"][table]["sha256"] == provenance["master"]["tables"][table]["sha256"])
-    require(len(manifest["charts"]) == len(expected) and [r["scoreId"] for r in deck["charts"]] == sorted(expected))
-    for ref, record in zip(manifest["charts"], deck["charts"], strict=True):
-        sid = record["scoreId"]
-        ms, asset = expected[sid]
-        chart = json.loads(resource(ref, f"charts/{sid}.json"))
-        require(ref["scoreId"] == chart["scoreId"] == sid and chart["format"] == replaydata.CHART_FORMAT
-                and ref["musicLengthMs"] == chart["musicLengthMs"] == ms and chart["chart"] == record
-                and record["asset"] == asset and ref["assetSha256"] == asset["sha256"]
-                and ref["noteCount"] == len(record["notes"]["id"]))
+    if manifest.get("charts") == [] and type(manifest.get("chartCount")) is int:
+        # 9-file site bundle: external charts/<sid>.json are omitted; verify deck-data embedded charts.
+        deck_charts = deck["charts"]
+        require(manifest["chartCount"] == len(expected) and len(deck_charts) == len(expected)
+                and [r["scoreId"] for r in deck_charts] == sorted(expected))
+        for record in deck_charts:
+            sid = record["scoreId"]
+            asset = expected[sid][1]
+            record_asset = record.get("asset") or {}
+            require(isinstance(record_asset, dict) and record_asset.get("sha256") == asset["sha256"]
+                    and len(record["notes"]["id"]) > 0)
+    else:
+        require(len(manifest["charts"]) == len(expected) and [r["scoreId"] for r in deck["charts"]] == sorted(expected))
+        for ref, record in zip(manifest["charts"], deck["charts"], strict=True):
+            sid = record["scoreId"]
+            ms, asset = expected[sid]
+            chart = json.loads(resource(ref, f"charts/{sid}.json"))
+            require(ref["scoreId"] == chart["scoreId"] == sid and chart["format"] == replaydata.CHART_FORMAT
+                    and ref["musicLengthMs"] == chart["musicLengthMs"] == ms and chart["chart"] == record
+                    and record["asset"] == asset and ref["assetSha256"] == asset["sha256"]
+                    and ref["noteCount"] == len(record["notes"]["id"]))
     for field, module, prefix in ENGINES:
         engine = manifest.get(field)
         if engine is None:
@@ -73,22 +85,30 @@ def validate_files(files, pointer, songs):
 
 
 class Replay:
-    def __init__(self, deck, engine=None, recommend=None):
+    def __init__(self, deck, engine=None, recommend=None, *, include_chart_files: bool = False):
         self.engine, self.recommend = engine, recommend
+        self.include_chart_files = bool(include_chart_files)
         files = {}
         for source, (_, module, prefix) in zip((engine, recommend), ENGINES, strict=True):
             if source is not None:
                 replaydata._package(files, source, deck.info(), module, prefix)
-        self.recipe = dict(stage="nnnotes.replaydata.bundle/2", engines={k: digest(v) for k, v in files.items()})
+        self.recipe = dict(stage="nnnotes.replaydata.bundle/2", engines={k: digest(v) for k, v in files.items()},
+                           includeChartFiles=self.include_chart_files)
 
-    def build(self, pub, data, snapshot, records):
+    def build(self, pub, data, snapshot, records, *, include_chart_files=None):
+        include_charts = self.include_chart_files if include_chart_files is None else bool(include_chart_files)
         doc = json.loads(data, parse_float=deckdata._Num)
         labels = replaydata.labels(snapshot.tables, snapshot.shas, doc["provenance"])
         full = dict(doc, master=deckdata.master_subset(snapshot.tables), charts=records)
         files, manifest = replaydata.bundle(full, self.engine, self.recommend, label_source=labels)
         if any(digest(files[name]) != sha for name, sha in self.recipe["engines"].items()):
             raise IntegrityError("Engine package changed during build")
-        doc["replay"] = reference(files, len(manifest["charts"]))
+        if not include_charts:
+            files = {name: raw for name, raw in files.items() if not name.startswith("charts/")}
+            manifest["charts"] = []
+            manifest["chartCount"] = len(records)
+            files["manifest.json"] = deckdata.encode(manifest)
+        doc["replay"] = reference(files, len(records))
         validate_files(files, doc["replay"], doc["songs"])
         refs = {name: pub.blob(raw, TYPES[Path(name).suffix]) for name, raw in files.items()}
         return deckdata.encode(doc), refs

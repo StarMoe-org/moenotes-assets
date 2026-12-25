@@ -70,7 +70,10 @@ class RouteTests(unittest.TestCase):
                          f"{prefix}/{SCORE}/0001_00.json", f"{prefix}/Cri/Sound/song/song.m4a",
                          f"{prefix}/Cri/Video/song/song.mp4"]:
                 self.assertEqual(paths[name]["sha256"], digest(lang.encode()))
-        self.assertEqual(paths[f"en/zh-Hans/{SCORE}/0001_00.json"], paths[f"en/en/{SCORE}/0001_00.json"])
+        # Scores use canonical direct paths only (no cross-locale shared fan-out); Cri media keeps fan-out.
+        score_paths = {p for p in paths if p.endswith(f"{SCORE}/0001_00.json")}
+        self.assertEqual(score_paths, {f"{p}/{SCORE}/0001_00.json" for p in ("zh-Hans", "zh-Hant", "en/en", "kr/ko", "jp/ja")})
+        self.assertNotIn(f"en/zh-Hans/{SCORE}/0001_00.json", paths)
         self.assertEqual(paths["kr/en/Cri/Sound/song/song.m4a"], paths["kr/ko/Cri/Sound/song/song.m4a"])
         self.assertEqual(paths["kr/en/Cri/Video/song/song.mp4"], paths["kr/ko/Cri/Video/song/song.mp4"])
         self.assertNotIn(f"en/zh-Hans/{script}/demo-Text.json", paths)

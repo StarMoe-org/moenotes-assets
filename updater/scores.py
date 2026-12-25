@@ -10,6 +10,16 @@ from .bgm import CueSheets, validate_bgm
 from .diagnostics import debug_fail_fast_limit, emit
 from .master import MasterError
 from .music import bindings, check_document, decode_facts
+from .music_compact import (
+    COMPACT_RECIPE,
+    build_music_facts,
+    build_music_master,
+    build_music_metrics,
+    compute_range_judged,
+    validate_music_facts,
+    validate_music_master,
+    validate_music_metrics,
+)
 from .pipeline import SOURCES, Pipeline, check_file, check_inputs, publish_results
 from .publication import IntegrityError, Snapshot, checked_hash, digest, encode, object_key
 from .replay import validate_files
@@ -120,6 +130,19 @@ class ScorePublication(Snapshot):
                     raise IntegrityError("Music document inputs differ")
                 if verify:
                     self.verify(doc)
+            if "compact" in scope:
+                compact = scope["compact"]
+                if not isinstance(compact, dict) or compact.get("recipe") != COMPACT_RECIPE:
+                    raise IntegrityError("Invalid compact music recipe")
+                for field, validator in (("metrics", validate_music_metrics), ("facts", validate_music_facts),
+                                         ("master", validate_music_master)):
+                    ref = compact.get(field)
+                    if (not isinstance(ref, dict) or ref.get("media_type") != JSON
+                            or type(ref.get("bytes")) is not int or ref["bytes"] <= 0):
+                        raise IntegrityError("Invalid compact blob reference")
+                    checked_hash(ref.get("sha256"))
+                    if verify:
+                        validator(self.load(ref))
             if "previous_document" in scope and (verify or changed):
                 self.verify(scope["previous_document"])
 
@@ -137,6 +160,7 @@ class ScoreUpdater(Pipeline):
             self.metrics.update(acb_hits=0, bgm_reads=0)
         self.measurements = {}
         self.records = {}
+        self.compacts = {}
         self.assets = {}
         self.facts = {}
         self.documents = {}
@@ -349,10 +373,32 @@ class ScoreUpdater(Pipeline):
         record = dict(task, identity=identity, file=self.pub.blob(data, JSON))
         if self.encoder.replay:
             record["replay_files"] = files
+        if self.encoder.deck and lengths is not None:
+            record["compact"] = self.compact_refs(data, scope, facts)
         self.documents[identity] = self.pub.checkpoint("document", identity, record)
         emit("stage.done", pipeline="scores", region=scope["source"]["region"],
              locale=scope["source"]["locale"], stage="document")
         return record
+
+    def compact_refs(self, data, scope, facts):
+        """Build the three compact store blobs from the verified full document and cached chart records."""
+        sha = digest(data)
+        cached = self.compacts.get(sha)
+        if cached is not None:
+            return cached
+        doc = json.loads(data)
+        records = self.runtime(scope, facts)
+        deck_ranges = {c["scoreId"]: ((c.get("deck") or {}).get("ranges") or [])
+                       for song in doc["songs"] for c in song["charts"]}
+        range_judged = compute_range_judged(records, deck_ranges)
+        compact = {
+            "recipe": COMPACT_RECIPE,
+            "metrics": self.pub.blob(build_music_metrics(doc, range_judged), JSON),
+            "facts": self.pub.blob(build_music_facts(doc, range_judged), JSON),
+            "master": self.pub.blob(build_music_master(doc), JSON),
+        }
+        self.compacts[sha] = compact
+        return compact
 
     def derive(self, language, previous, origin, entries, failures, *, source=None, offline=False):
         scope = dict(source=origin, entries=entries, facts={}, failures=failures, recipe=self.encoder.document_recipe)
@@ -426,6 +472,8 @@ class ScoreUpdater(Pipeline):
                     emit("stage.start", pipeline="scores", language=language, region=origin["region"],
                          locale=origin["locale"], stage="document")
                     scope["document"] = self.document(scope, snapshot)
+                    if "compact" in scope["document"]:
+                        scope["compact"] = scope["document"]["compact"]
                     emit("stage.done", pipeline="scores", language=language, region=origin["region"],
                          locale=origin["locale"], stage="document")
                 except CONVERSION_ERRORS as error:

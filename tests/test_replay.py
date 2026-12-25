@@ -3,6 +3,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from nnnotes import deckdata, musicdata, replaydata
@@ -60,6 +61,66 @@ class ReplayTests(unittest.TestCase):
         with self.assertRaises(IntegrityError):
             validate_files(self.files, self.pointer, self.songs)
 
+    def test_nine_file_build_and_legacy_opt_in(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        commit = "a" * 40
+        engine_dirs = []
+        for module, prefix in (("replay", "engine"), ("recommend", "recommend")):
+            pkg = root / module
+            (pkg / "web").mkdir(parents=True)
+            js = f"// {module}\n".encode()
+            wasm = b"\x00asm\x01\x00\x00\x00test"
+            (pkg / "web" / f"ournotes_{module}_wasm.js").write_bytes(js)
+            (pkg / "web" / f"ournotes_{module}_wasm_bg.wasm").write_bytes(wasm)
+            (pkg / "build-info.json").write_bytes(encode(dict(
+                kind="wasm", module=module, commit=commit,
+                files={f"web/ournotes_{module}_wasm.js": digest(js),
+                       f"web/ournotes_{module}_wasm_bg.wasm": digest(wasm)})))
+            engine_dirs.append(pkg)
+        deck_model = {"commit": commit, "name": "ournotes-deck"}
+        hashes = {name: digest(name.encode()) for name in replaydata.LABEL_TABLES}
+        provenance = dict(region="tw", master=dict(version="m", tables={k: dict(sha256=v) for k, v in hashes.items()}),
+                          deck=deck_model, exporter=dict(version="0.2.7"), client=dict(versionName="1"))
+        songs = [dict(id=1, bgm=dict(length=dict(lengthMs=1234)),
+                      charts=[dict(scoreId=1, difficulty="easy", asset=dict(key="k", sha256=digest(b"score")))])]
+        doc = dict(format=musicdata.FORMAT, songs=songs, deck=dict(model=deck_model), provenance=provenance,
+                   bands=[], characters=[], tags=[])
+        tables = {name: [] for name, _ in deckdata.TABLES}
+        for name in replaydata.LABEL_TABLES:
+            tables[name] = []
+        raw_doc = deckdata.encode(doc)
+        snapshot = SimpleNamespace(tables=tables, shas=hashes)
+        records = [dict(songs[0]["charts"][0], asset=dict(key="k", sha256=digest(b"score")),
+                        notes=dict(id=[1, 2], op=[1, 20], timeMs=[100, 200]))]
+        pub = SimpleNamespace(blob=lambda data, mime: {"data": data, "mime": mime})
+
+        replay = Replay(SimpleNamespace(info=lambda: deck_model), *engine_dirs)
+        built_raw, refs = replay.build(pub, raw_doc, snapshot, records)
+        self.assertEqual(len(refs), 9)
+        self.assertFalse(any(name.startswith("charts/") for name in refs))
+        built_doc = json.loads(built_raw)
+        self.assertEqual(built_doc["replay"]["charts"], 1)
+        files = {name: ref["data"] for name, ref in refs.items()}
+        provenance_checked = validate_files(files, built_doc["replay"], songs)
+        self.assertEqual(provenance_checked["replay"]["musicLengthsMs"], {"1": 1234})
+        manifest = json.loads(files["manifest.json"])
+        self.assertEqual((manifest["charts"], manifest["chartCount"]), ([], 1))
+
+        # Tampering with embedded chart count or scoreId set fails validation.
+        bad_deck = json.loads(files["deck-data.json"])
+        bad_deck["charts"][0]["scoreId"] = 999
+        bad_files = dict(files, **{"deck-data.json": deckdata.encode(bad_deck)})
+        bad_manifest = dict(manifest, deckData=dict(manifest["deckData"], sha256=digest(bad_files["deck-data.json"]),
+                                                    bytes=len(bad_files["deck-data.json"])))
+        bad_files["manifest.json"] = encode(bad_manifest)
+        with self.assertRaises(IntegrityError):
+            validate_files(bad_files, reference(bad_files, 1), songs)
+
+        legacy_doc, legacy_refs = replay.build(pub, raw_doc, snapshot, records, include_chart_files=True)
+        self.assertEqual(len(legacy_refs), 10)
+        self.assertIn("charts/1.json", legacy_refs)
+        self.assertNotEqual(json.loads(legacy_doc)["replay"]["sha256"], built_doc["replay"]["sha256"])
+
 
 @unittest.skipUnless(os.environ.get("MOENOTES_REPLAY_ROOT"), "Set MOENOTES_REPLAY_ROOT to the TW inputs and WASM packages")
 class ReplaySnapshotTests(unittest.TestCase):
@@ -67,7 +128,8 @@ class ReplaySnapshotTests(unittest.TestCase):
         root = Path(os.environ["MOENOTES_REPLAY_ROOT"])
         packages = root / "replay-engines"
         deck = musicdata.Deck(aptitude=False)
-        replay = Replay(deck, *(packages / f"ournotes-{kind}-wasm-v0.0.12.tar.gz" for kind in ("replay", "recommend")))
+        replay = Replay(deck, *(packages / f"ournotes-{kind}-wasm-v0.0.12.tar.gz" for kind in ("replay", "recommend")),
+                        include_chart_files=True)
         encoder = MusicEncoder(deck, bgm=True, replay=replay)
         base = LocalStore(root / "bgm-trial")
         store = LocalStore(Path(self.enterContext(tempfile.TemporaryDirectory())))
