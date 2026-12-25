@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from updater import companions, production_player
+from updater.pipeline import SOURCES
 from updater.storage import LocalStore
 
 
@@ -158,6 +159,51 @@ class ProductionPlayerClosureTests(unittest.TestCase):
             self.assertEqual(result["charts"], 1)
             self.assertEqual(result["models"], 1)
             self.assertEqual(result["apk_data"], 4)
+
+
+class BasePlayerFingerprintTests(unittest.TestCase):
+    def test_base_fingerprint_excludes_story_tables_and_assembly_but_tracks_base_inputs(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            master = root / "master"
+            apk_data = root / "apk"
+            master.mkdir()
+            apk_data.mkdir()
+            (master / "MasterLiveMusic.json").write_bytes(b'{"music":1}')
+            (master / "MasterText.json").write_bytes(b'{"text":1}')
+            (master / "MasterAdv.json").write_bytes(b'{"adv":1}')
+            (master / "current_version.json").write_bytes(b'{"v":1}')
+            (master / "MasterManifest.json").write_bytes(b'{"m":1}')
+            (apk_data / "apk.json").write_bytes(b'{"apk":"sha"}')
+            catalog = [(region, locale, "r1", f"snap-{language}")
+                       for language, (region, locale) in SOURCES.items()]
+            commit = "a" * 40
+
+            base = production_player.base_player_inputs_fingerprint(catalog, master, apk_data, player_commit=commit)
+            full = production_player.player_inputs_fingerprint(catalog, master, apk_data, skip_stories=True,
+                                                               assembly_sha256="b" * 64)
+            self.assertEqual(production_player.BASE_PLAYER_RECIPE_VERSION, "moenotes.base-player/1")
+
+            (master / "MasterAdv.json").write_bytes(b'{"adv":2}')
+            (master / "MasterAdvChat.json").write_bytes(b'{"chat":1}')
+            (master / "current_version.json").write_bytes(b'{"v":2}')
+            (master / "MasterManifest.json").write_bytes(b'{"m":2}')
+            self.assertEqual(production_player.base_player_inputs_fingerprint(catalog, master, apk_data,
+                                                                              player_commit=commit), base)
+            self.assertNotEqual(production_player.player_inputs_fingerprint(
+                catalog, master, apk_data, skip_stories=True, assembly_sha256="b" * 64), full)
+            self.assertNotEqual(production_player.player_inputs_fingerprint(
+                catalog, master, apk_data, skip_stories=True, assembly_sha256="c" * 64), full)
+
+            (master / "MasterLiveMusic.json").write_bytes(b'{"music":2}')
+            self.assertNotEqual(production_player.base_player_inputs_fingerprint(
+                catalog, master, apk_data, player_commit=commit), base)
+            (master / "MasterLiveMusic.json").write_bytes(b'{"music":1}')
+            self.assertNotEqual(production_player.base_player_inputs_fingerprint(
+                catalog, master, apk_data, player_commit="d" * 40), base)
+            (apk_data / "apk.json").write_bytes(b'{"apk":"other"}')
+            self.assertNotEqual(production_player.base_player_inputs_fingerprint(
+                catalog, master, apk_data, player_commit=commit), base)
 
 
 if __name__ == "__main__":

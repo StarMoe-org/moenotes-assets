@@ -114,7 +114,8 @@ def set_catalog(store: LocalStore, snaps=None):
 def set_root(store: LocalStore, collections) -> str:
     data = encode({"format": "moenotes.root/1", "collections": collections})
     revision = digest(data)
-    store.write(version_key(revision, "root"), data)
+    if store.read(version_key(revision, "root")) is None:
+        store.write(version_key(revision, "root"), data)
     existing = store.read(ROOT)
     store.write(ROOT, encode({"revision": revision, "generation": 1}), existing[1] if existing else None)
     return revision
@@ -124,6 +125,12 @@ class FakePlayerSource:
     def __init__(self, template: Path):
         self.template = template
         self.calls = 0
+        self.story_calls = []
+
+    def build_stories(self, *, story_ids=None, story_skip_ids=None, story_batch_limit=None):
+        self.story_calls.append(dict(story_ids=story_ids, story_skip_ids=story_skip_ids,
+                                     story_batch_limit=story_batch_limit))
+        return dict(path=None, story_count=0, story_models=0, story_ids=[], story_deferred=[])
 
     def build_player(self, *, skip_stories=False):
         self.calls += 1
@@ -185,9 +192,10 @@ class ProductionPlayerReuseTests(unittest.TestCase):
         return base, store, template, apk_data, master, player_source, source
 
     def build(self, source, store, apk_data, player_source, master, **options):
-        with patch("subprocess.run", return_value=SimpleNamespace(stdout=COMMIT)):
+        commit = options.pop("player_commit", COMMIT)
+        with patch("subprocess.run", return_value=SimpleNamespace(stdout=commit)):
             return production_player.build(
-                source, store, apk_data, player_source, COMMIT, skip_stories=True,
+                source, store, apk_data, player_source, commit, skip_stories=True,
                 assembly_sha256=options.pop("assembly_sha256", ASSEMBLY),
                 master_root=master, **options)
 
@@ -267,6 +275,72 @@ class ProductionPlayerReuseTests(unittest.TestCase):
                 second = self.build(source, store, apk_data, player_source, master, **options)
                 self.assertFalse(second["player_reused"])
                 self.assertEqual(source.calls, 2)
+
+    def test_story_mode_reuses_base_player_decoupled_from_story_tables_and_assembly(self):
+        base, store, template, apk_data, master, player_source, source = self.setup_environment()
+        first = self.build(source, store, apk_data, player_source, master)
+        self.assertFalse(first["player_reused"])
+        self.assertEqual(source.calls, 1)
+        state = json.loads((base / "store" / production_player.FINGERPRINT_STATE_KEY).read_bytes())
+        self.assertIn("base_inputs_sha256", state)
+        base_hash = state["base_inputs_sha256"]
+        set_root(store, {"jackets": "0" * 64, "scores": "1" * 64,
+                         "player": first["revision"], "companions": first["companions_revision"]})
+
+        def pin(result):
+            set_root(store, {"jackets": "0" * 64, "scores": "1" * 64,
+                             "player": result["revision"], "companions": result["companions_revision"]})
+
+        # Legacy state without base_inputs_sha256 falls back to full inputs_sha256 when inputs are unchanged.
+        state_path = base / "store" / production_player.FINGERPRINT_STATE_KEY
+        legacy = dict(state)
+        legacy.pop("base_inputs_sha256")
+        write_mutable(store, production_player.FINGERPRINT_STATE_KEY, encode(legacy))
+        legacy_reuse = self.build(source, store, apk_data, player_source, master, story_batch_limit=5)
+        self.assertTrue(legacy_reuse["player_reused"])
+        self.assertEqual(source.calls, 1)
+        write_mutable(store, production_player.FINGERPRINT_STATE_KEY, encode(state))
+
+        # Story-only master changes and assembly (C# Story code) changes do not invalidate base charts/models.
+        write(master / "hk-tw-mo", "MasterAdv.json", b'{"rows":[{"id":1}]}')
+        write(master / "hk-tw-mo", "MasterAdvChat.json", b'{"rows":[{"id":2}]}')
+        write(master / "hk-tw-mo", "MasterManifest.json", b'{"files":[],"storyRevision":2}')
+        second = self.build(source, store, apk_data, player_source, master,
+                            assembly_sha256="c" * 64, story_batch_limit=5)
+        self.assertTrue(second["player_reused"])
+        self.assertEqual(second["revision"], first["revision"])
+        self.assertEqual(source.calls, 1)
+        self.assertEqual(len(source.story_calls), 2)
+
+        pin(second)
+        third = self.build(source, store, apk_data, player_source, master,
+                           assembly_sha256="e" * 64, story_ids=[1001])
+        self.assertTrue(third["player_reused"])
+        self.assertEqual(source.calls, 1)
+        self.assertEqual(len(source.story_calls), 3)
+        pin(third)
+
+        # Non-story master changes invalidate base_inputs_sha256 and trigger source.build_player again.
+        write(master / "hk-tw-mo", "MasterLiveMusic.json", b'{"rows":[{"_id":7}]}')
+        rebuilt_master = self.build(source, store, apk_data, player_source, master, story_batch_limit=5)
+        self.assertFalse(rebuilt_master["player_reused"])
+        self.assertEqual(source.calls, 2)
+        new_state = json.loads(state_path.read_bytes())
+        self.assertNotEqual(base_hash, new_state["base_inputs_sha256"])
+        pin(rebuilt_master)
+
+        # APK data change triggers base rebuild.
+        (apk_data / "apk.json").write_bytes((apk_data / "apk.json").read_bytes() + b"\n")
+        rebuilt_apk = self.build(source, store, apk_data, player_source, master, story_batch_limit=5)
+        self.assertFalse(rebuilt_apk["player_reused"])
+        self.assertEqual(source.calls, 3)
+        pin(rebuilt_apk)
+
+        # Player checkout commit change triggers base rebuild.
+        rebuilt_commit = self.build(source, store, apk_data, player_source, master,
+                                    story_batch_limit=5, player_commit="f" * 40)
+        self.assertFalse(rebuilt_commit["player_reused"])
+        self.assertEqual(source.calls, 4)
 
     def test_metadata_reuse_full_release_site_and_publish_delta_chain(self):
         base, store, template, apk_data, master, player_source, source = self.setup_environment()

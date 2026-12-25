@@ -114,6 +114,12 @@ class SiteTests(unittest.TestCase):
         self.assertEqual(row["files"][0]["path"], f"zh-Hant/{key}/demo-Text.json")
         self.assertEqual(row["files"][0]["sha256"], ref["sha256"])
         self.assertIn("browser/index.json", json.loads((root / "index.json").read_bytes())["files"])
+        self.assertIn("versions/current_version.json", json.loads((root / "index.json").read_bytes())["files"])
+        current = json.loads((root / "versions/current_version.json").read_bytes())
+        self.assertEqual(set(current["regions"]), {source["region"] for source in index["sources"]})
+        self.assertEqual(current["pending"], {})
+        self.assertEqual(current["regions"]["tw"]["locales"]["zh-Hant"]["snapshot"], self.jackets["source"]["snapshot"])
+        self.assertEqual(current["regions"]["tw"]["master_version"], "m1")
 
     @staticmethod
     def asserted_source(sources, language):
@@ -127,6 +133,26 @@ class SiteTests(unittest.TestCase):
         self.stage(pub, dict(source=self.jackets["source"], entries={key: entry},
                              groups=[dict(converter="text", prefix="Adv/", keys=[key])]))
         return release.publish(self.store)
+
+    def test_current_version_manifest_covers_every_published_region(self):
+        languages = {}
+        for language, (region, locale) in site.SOURCES.items():
+            origin = dict(self.jackets["source"], region=region, locale=locale, snapshot=f"snap-{language}")
+            languages[language] = {"source": origin}
+        manifest = site.asset_release_manifest(SimpleNamespace(languages=languages))
+        self.assertEqual(set(manifest["regions"]), {"tw", "en", "kr", "jp"})
+        self.assertEqual(manifest["pending"], {})
+        self.assertEqual(manifest["regions"]["tw"]["locales"], {
+            "zh-Hans": {"snapshot": "snap-zh-cn"}, "zh-Hant": {"snapshot": "snap-zh-tw"}})
+        self.assertEqual(manifest["regions"]["jp"]["locales"], {"ja": {"snapshot": "snap-ja-jp"}})
+
+        release.publish(self.store)
+        marker = self.export()
+        site_root = self.output / marker["siteRoot"]
+        current = json.loads((site_root / "versions/current_version.json").read_bytes())
+        self.assertEqual(set(current["regions"]), set(json.loads((site_root / "index.json").read_bytes())["servers"]))
+        index = json.loads((site_root / "index.json").read_bytes())
+        self.assertEqual(index["files"]["versions/current_version.json"], digest((site_root / "versions/current_version.json").read_bytes()))
 
     def test_pinned_urls_index_zero_writes_and_rollback(self):
         with self.assertRaises(IntegrityError):

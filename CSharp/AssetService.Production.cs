@@ -225,14 +225,18 @@ public sealed partial class AssetService
                 return new PlayerModel(owner.Source, owner.Id, owner.Key, apk,
                     [.. group.Select(item => item.Source.Region).Distinct(StringComparer.Ordinal)]);
             }).ToArray();
+        var cacheRoot = Path.Combine(Config.DataDir, "model-site-cache", "intl");
         await Parallel.ForEachAsync(selected, new ParallelOptions { MaxDegreeOfParallelism = Config.Workers, CancellationToken = token }, async (item, ct) =>
         {
             try
             {
                 var source = item.Source;
                 var inputs = ModelSite.Inputs(item.Apk.Sha256, source.Catalog.Target(item.Key), ModelBundles(source.Catalog, item.Key));
-                await BuildModel(source.Snapshot, source.Catalog, item.Id, item.Key, inputs, item.Apk.Directory,
-                    names.TryGetValue(source.Region, out var regional) ? regional.GetValueOrDefault(item.Key) : null, ct);
+                var itemNames = names.TryGetValue(source.Region, out var regional) ? regional.GetValueOrDefault(item.Key) : null;
+                await ModelSite.EnsureBuiltAsync(ChartSiteRoot, cacheRoot, item.Id, inputs, force: false,
+                    buildToken => BuildModel(source.Snapshot, source.Catalog, item.Id, item.Key, inputs, item.Apk.Directory,
+                        itemNames, buildToken, ChartSiteRoot), ct);
+                ModelSite.RefreshNames(ChartSiteRoot, item.Id, itemNames);
                 RecordModelOrigin(ChartSiteRoot, item);
             }
             catch (Exception error) when (!ct.IsCancellationRequested) { throw PlayerFailure(item.Source, $"model/{item.Id}", error); }

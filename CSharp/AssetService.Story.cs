@@ -81,13 +81,31 @@ public sealed partial class AssetService
         return rows;
     }
 
+    // C# does not yet emit ui/simple/ui.json or host/host.json for Overlay episodes; until it does (or an explicit
+    // opt-in override is set), incremental/full selection defers them so partial manifests never reach the site.
+    internal static bool OverlayStoriesSupported
+    {
+        get
+        {
+            var flag = Environment.GetEnvironmentVariable("MOENOTES_STORY_OVERLAY_ENABLED")?.Trim();
+            return flag is not null && (flag.Equals("1", StringComparison.Ordinal) ||
+                flag.Equals("true", StringComparison.OrdinalIgnoreCase) || flag.Equals("yes", StringComparison.OrdinalIgnoreCase));
+        }
+    }
+
+    private static bool IsOverlayStoryMaster(JsonObject master) =>
+        master["_playbackMode"] is { } mode && ChartSite.Integer(mode) == 1;
+
     /// <summary>Plans every MasterAdv episode against its own pinned region/locale catalog.</summary>
     internal static PlayerStoryPlan[] ProductionStories(IReadOnlyList<ChartSource> sources)
     {
         var rows = StorySourceRows(sources);
         var plans = new List<PlayerStoryPlan>();
         foreach (var (id, list) in rows)
+        {
+            if (!OverlayStoriesSupported && list.Any(row => IsOverlayStoryMaster(row.Master))) continue;
             foreach (var row in list) plans.Add(CreateStoryPlan(row, id));
+        }
         return OrderStoryPlans(plans);
     }
 
@@ -117,6 +135,11 @@ public sealed partial class AssetService
         foreach (var id in rows.Keys.Order())
         {
             if (skip.Contains(id)) continue;
+            if (!OverlayStoriesSupported && rows[id].Any(row => IsOverlayStoryMaster(row.Master)))
+            {
+                deferred.Add(id);
+                continue;
+            }
             if (rows[id].All(row => row.Source.Catalog.Keys.ContainsKey(row.Key))) ready.Add(id);
             else deferred.Add(id);
         }
@@ -554,7 +577,8 @@ public sealed partial class AssetService
         string apkData, JsonObject? names, CancellationToken token, string siteRoot);
 
     internal async Task<PlayerModel[]> BuildProductionJpStoryModels(IReadOnlyList<PlayerStoryDocument> documents,
-        PlayerApk japan, CancellationToken token, StoryModelBuild? buildModel = null, string? siteRootOverride = null)
+        PlayerApk japan, CancellationToken token, StoryModelBuild? buildModel = null, string? siteRootOverride = null,
+        string? cacheRootOverride = null)
     {
         var plans = documents.Where(document => document.Plan.Source.Region == "jp")
             .SelectMany(document => document.Episode.Resources.Where(resource => resource.Kind == "live2d")
@@ -568,6 +592,7 @@ public sealed partial class AssetService
         var built = 0;
         StoryModelBuild runBuild = buildModel ?? ((snapshot, catalog, id, key, inputs, apkData, names, ct, root) =>
             BuildModel(snapshot, catalog, id, key, inputs, apkData, names, ct, root));
+        var cacheRoot = cacheRootOverride ?? Path.Combine(Config.DataDir, "model-site-cache", "jp");
         await Parallel.ForEachAsync(Enumerable.Range(0, plans.Length),
             new ParallelOptions { MaxDegreeOfParallelism = Config.Workers, CancellationToken = token }, async (index, ct) =>
             {
@@ -577,8 +602,11 @@ public sealed partial class AssetService
                 {
                     var inputs = ModelSite.Inputs(japan.Sha256, plan.Source.Catalog.Target(plan.Resource.Address),
                         ModelBundles(plan.Source.Catalog, plan.Resource.Address));
-                    await runBuild(plan.Source.Snapshot, plan.Source.Catalog, id, plan.Resource.Address, inputs, japan.Directory,
-                        ModelSite.Names(plan.Source.Master, plan.Source.Snapshot.Locale).GetValueOrDefault(plan.Resource.Address), ct, siteRoot);
+                    var itemNames = ModelSite.Names(plan.Source.Master, plan.Source.Snapshot.Locale).GetValueOrDefault(plan.Resource.Address);
+                    await ModelSite.EnsureBuiltAsync(siteRoot, cacheRoot, id, inputs, force: false,
+                        buildToken => runBuild(plan.Source.Snapshot, plan.Source.Catalog, id, plan.Resource.Address, inputs, japan.Directory,
+                            itemNames, buildToken, siteRoot), ct);
+                    ModelSite.RefreshNames(siteRoot, id, itemNames);
                     output[index] = new(plan.Source, id, plan.Resource.Address, japan, ["jp"]);
                     var done = Interlocked.Increment(ref built);
                     if (done % 20 == 0) Console.Error.WriteLine($"[player] jp-models {done}/{plans.Length}");

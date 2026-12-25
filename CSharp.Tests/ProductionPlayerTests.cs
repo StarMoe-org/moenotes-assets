@@ -293,6 +293,60 @@ public sealed partial class ProductionPlayerTests
     }
 
     [Fact]
+    public void OverlayStoriesAreDeferredByDefaultAndOnlyBuiltOnExplicitOptIn()
+    {
+        var source = StorySource("tw", "zh-Hant", 1);
+        source.Master["MasterAdv"][0]!["_playbackMode"] = 0;
+        source.Master["MasterAdv"].Add(new JsonObject
+        {
+            ["_id"] = 2L,
+            ["_advEpisodeAsset"] = "episode2",
+            ["_titleTextID"] = "title",
+            ["_playbackMode"] = 1L,
+        });
+        uint next = 500;
+        foreach (var suffix in new[] { "", "-Text", "-Sound", "-SoundCueSheet", "-Video" })
+        {
+            var key = $"Adv/Episode/episode2/episode2{suffix}";
+            var locationId = next++;
+            source.Catalog.Keys.Add(key, [locationId]);
+            source.Catalog.Locations.Add(locationId, new Location(locationId, key, "Assets/episode2" + suffix,
+                "UnityEngine.ResourceManagement.ResourceProviders.BundledAssetProvider",
+                suffix == "" ? "UnityEngine.MonoBehaviour" : "UnityEngine.TextAsset", [100], null));
+        }
+
+        var previous = Environment.GetEnvironmentVariable("MOENOTES_STORY_OVERLAY_ENABLED");
+        try
+        {
+            Environment.SetEnvironmentVariable("MOENOTES_STORY_OVERLAY_ENABLED", null);
+            var batch = SelectProductionStories([source], null, null, null);
+            Assert.Equal(new long[] { 1 }, batch.SelectedIds);
+            Assert.Equal(new long[] { 2 }, batch.DeferredIds);
+            Assert.All(batch.Plans, plan => Assert.Equal(1, plan.AdvId));
+            Assert.All(ProductionStories([source]), plan => Assert.Equal(1, plan.AdvId));
+
+            using var dir = new TempDirectory();
+            var documents = batch.Plans.Select(StoryDocument).ToArray();
+            WriteProductionStories(dir.Path, documents, []);
+            Assert.True(File.Exists(Path.Combine(dir.Path, "stories", "1.json")));
+            Assert.False(File.Exists(Path.Combine(dir.Path, "stories", "2.json")));
+            var index = JsonNode.Parse(File.ReadAllBytes(Path.Combine(dir.Path, "stories.json")))!;
+            Assert.Single(index["stories"]!.AsArray());
+
+            // An exact storyIds selection is an explicit request and bypasses the deferred filter.
+            var explicitBatch = SelectProductionStories([source], [2], null, null);
+            Assert.Equal(new long[] { 2 }, explicitBatch.SelectedIds);
+            Assert.Single(explicitBatch.Plans);
+
+            Environment.SetEnvironmentVariable("MOENOTES_STORY_OVERLAY_ENABLED", "1");
+            var enabled = SelectProductionStories([source], null, null, null);
+            Assert.Equal(new long[] { 1, 2 }, enabled.SelectedIds);
+            Assert.Empty(enabled.DeferredIds);
+        }
+        finally { Environment.SetEnvironmentVariable("MOENOTES_STORY_OVERLAY_ENABLED", previous); }
+    }
+
+    [Fact]
     public void ProductionStoriesWriteContentAddressedEpisodesAndDeterministicIndex()
     {
         using var dir = new TempDirectory();

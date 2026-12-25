@@ -243,6 +243,67 @@ public sealed class ModelSiteTests
         Assert.Null(JsonNode.Parse(File.ReadAllText(Path.Combine(root, "models", "m.json")))!["model"]!["label"]);
     }
 
+    [Fact]
+    public async Task StoryModelBuildReusesSiteAndPersistentCacheAndRebuildsOnInputChanges()
+    {
+        using var dir = new TempDirectory();
+        var siteRoot = Path.Combine(dir.Path, "site");
+        var cacheRoot = Path.Combine(dir.Path, "model-site-cache");
+        var key = "Character/Live2D/003_adv/m/model/m";
+        var workerCalls = 0;
+
+        async Task RunWorker(string inputs, CancellationToken token)
+        {
+            workerCalls++;
+            var work = Path.Combine(dir.Path, "work-" + workerCalls);
+            Directory.CreateDirectory(Path.Combine(work, "textures"));
+            var prefab = PyJson.Minified(new PyObject { ["key"] = "k", ["nodes"] = new List<object?> { new string('n', 600 * 1024) }, ["canvas"] = new PyObject() });
+            File.WriteAllBytes(Path.Combine(work, "m.prefab.json"), prefab);
+            File.WriteAllBytes(Path.Combine(work, "model.json"), Encoding.UTF8.GetBytes("{\"format\":1,\"rev\":" + workerCalls + "}"));
+            File.WriteAllBytes(Path.Combine(work, "textures", "t.png"), [1, 2, 3]);
+            File.WriteAllBytes(Path.Combine(work, Live2DModel.SummaryFile), PyJson.Minified(new PyObject
+            {
+                ["canvas"] = new PyObject { ["width"] = 6000.0 },
+                ["textures"] = new List<object?> { "textures/t.png" },
+                ["nodes"] = 3L,
+            }));
+            ModelSite.Ingest(siteRoot, "m", key, work, ["model.json", "m.prefab.json", "textures/t.png"], null, inputs);
+            await Task.CompletedTask;
+        }
+        var inputs1 = ModelSite.Inputs(new string('a', 64), new Location(1, key, "m.prefab", "", "", [], null), []);
+        var inputs2 = ModelSite.Inputs(new string('b', 64), new Location(1, key, "m.prefab", "", "", [], null), []);
+
+        Assert.True(await ModelSite.EnsureBuiltAsync(siteRoot, cacheRoot, "m", inputs1, false, ct => RunWorker(inputs1, ct)));
+        Assert.Equal(1, workerCalls);
+        var firstManifest = File.ReadAllBytes(Path.Combine(siteRoot, "models", "m.json"));
+        Assert.False(await ModelSite.EnsureBuiltAsync(siteRoot, cacheRoot, "m", inputs1, false, ct => RunWorker(inputs1, ct)));
+        Assert.Equal(1, workerCalls);
+
+        // stories_only wipes ChartSiteRoot: the persistent cache restores manifest and every direct/parts asset without a worker.
+        Directory.Delete(siteRoot, recursive: true);
+        Assert.True(ModelSite.NeedsBuild(siteRoot, "m", false, inputs1));
+        Assert.False(await ModelSite.EnsureBuiltAsync(siteRoot, cacheRoot, "m", inputs1, false, ct => RunWorker(inputs1, ct)));
+        Assert.Equal(1, workerCalls);
+        Assert.Equal(firstManifest, File.ReadAllBytes(Path.Combine(siteRoot, "models", "m.json")));
+        Assert.False(ModelSite.NeedsBuild(siteRoot, "m", false, inputs1));
+        var restored = JsonNode.Parse(firstManifest)!["files"]!.AsObject();
+        foreach (var (name, entry) in restored)
+        {
+            if (entry!["asset"] != null)
+                Assert.True(File.Exists(Path.Combine(siteRoot, ((string)entry["asset"]!).Replace('/', Path.DirectorySeparatorChar))), name);
+            foreach (var part in entry["parts"]?.AsArray() ?? new JsonArray())
+                Assert.True(File.Exists(Path.Combine(siteRoot, ((string)part![1]!).Replace('/', Path.DirectorySeparatorChar))), name);
+        }
+        var (count, _) = ModelSite.WriteIndex(siteRoot);
+        Assert.Equal(1, count);
+
+        // A changed input hash misses both caches and invokes the worker again.
+        Assert.True(await ModelSite.EnsureBuiltAsync(siteRoot, cacheRoot, "m", inputs2, false, ct => RunWorker(inputs2, ct)));
+        Assert.Equal(2, workerCalls);
+        Assert.False(ModelSite.NeedsBuild(siteRoot, "m", false, inputs2));
+        Assert.True(ModelSite.NeedsBuild(siteRoot, "m", false, inputs1));
+    }
+
     /// With MOENOTES_MODEL_ORACLE=<an nnnotes `web --live2d` site> and MOENOTES_MODEL_SITE=<a site built here>: every model of
     /// the oracle stores the same files, and the same assets apart from PNG encodings.
     [Fact]

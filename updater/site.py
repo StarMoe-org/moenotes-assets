@@ -115,6 +115,31 @@ def browser_documents(publications):
     return documents
 
 
+def asset_release_manifest(scores):
+    """Build the `AssetReleaseManifest` document (`versions/current_version.json`) for published regions."""
+    regions = {}
+    for language, (region, locale) in SOURCES.items():
+        scope = scores.languages.get(language)
+        if scope is None:
+            continue
+        source = scope["source"]
+        resource_version, snapshot = source.get("resource_version"), source.get("snapshot")
+        if not isinstance(resource_version, str) or not isinstance(snapshot, str) or not snapshot:
+            raise IntegrityError("Catalog source is missing release version identity")
+        entry = regions.setdefault(region, {
+            "resource_version": resource_version,
+            "locales": {},
+        })
+        master_version = source.get("master_version")
+        if isinstance(master_version, str) and master_version and "master_version" not in entry:
+            entry["master_version"] = master_version
+        metadata_region = source.get("metadata_region")
+        if isinstance(metadata_region, str) and metadata_region and "metadata_region" not in entry:
+            entry["metadata_region"] = metadata_region
+        entry["locales"][locale] = {"snapshot": snapshot}
+    return {"regions": regions, "pending": {}}
+
+
 def publish(store, output, *, player=None, link_manifest=False):
     if not store.is_dir() or store.resolve().is_relative_to(output.resolve()) or output.resolve().is_relative_to(store.resolve()):
         raise ValueError("Expected an existing store and an independent output directory")
@@ -156,6 +181,7 @@ def publish(store, output, *, player=None, link_manifest=False):
         servers.setdefault(region, music[language])
         data.update({f"{music[language]}/{name}": value for name, value in files.items()})
     data.update(browser_documents(pubs.values()))
+    data["versions/current_version.json"] = encode(asset_release_manifest(scores))
     hashes = {name: ref["sha256"] for name, ref in paths.items()}
     hashes.update({name: digest(value) for name, value in data.items()})
     player_files = {}

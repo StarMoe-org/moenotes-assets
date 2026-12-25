@@ -16,8 +16,16 @@ from .storage import Conflict, LocalStore
 
 FINGERPRINT_FORMAT = "moenotes.player-fingerprint/1"
 FINGERPRINT_INPUTS_FORMAT = "moenotes.player-inputs/1"
+BASE_PLAYER_RECIPE_VERSION = "moenotes.base-player/1"
+BASE_FINGERPRINT_INPUTS_FORMAT = "moenotes.base-player-inputs/1"
 FINGERPRINT_STATE_KEY = "state/player-build-fingerprint.json"
 MASTER_REGIONS = ("hk-tw-mo", "en", "kr", "jp")
+# Story-only MasterAdv / Overlay / spot-episode tables do not affect non-story charts, models or APK data.
+STORY_MASTER_TABLES = frozenset({
+    "MasterAdv", "MasterAdvChat", "MasterCharacterFriendship", "MasterHomeSpot",
+    "MasterStoryChapter", "MasterStoryEpisode", "MasterStoryFriendshipEpisode",
+    "MasterStoryHomeSpotTapTalkEpisode", "MasterStoryLiveResultEpisode",
+})
 
 
 class PlayerBuildError(RuntimeError):
@@ -373,6 +381,18 @@ def _master_inputs(master_root):
     return _hashed_tree(root, relatives)
 
 
+def _base_master_inputs(master_root):
+    """Non-story master table hashes, excluding story-only tables and aggregate manifest/version index files."""
+    root = _real_directory(master_root, "Player master directory")
+    kept = []
+    for relative in _walk_regular_files(root, suffix=".json", skip_git=True):
+        name = relative.rsplit("/", 1)[-1]
+        if name in ("MasterManifest.json", "current_version.json") or name[:-5] in STORY_MASTER_TABLES:
+            continue
+        kept.append(relative)
+    return _hashed_tree(root, kept)
+
+
 def _apk_inputs(apk_data):
     root = _real_directory(apk_data, "Verified APK-derived input directory")
     relatives = _walk_regular_files(root, suffix=None, skip_git=False)
@@ -455,6 +475,21 @@ def player_inputs_fingerprint(catalog_snapshots, master_root, apk_data, *, skip_
     return digest(encode(document))
 
 
+def base_player_inputs_fingerprint(catalog_snapshots, master_root, apk_data, *, player_commit):
+    """Fingerprint of inputs that can change non-story charts/models/apk_data (independent of Story code and tables)."""
+    if not isinstance(player_commit, str) or not player_commit.strip():
+        raise PlayerBuildError("Base player fingerprint requires a player commit")
+    document = {
+        "format": BASE_FINGERPRINT_INPUTS_FORMAT,
+        "recipe": BASE_PLAYER_RECIPE_VERSION,
+        "catalog": _normalize_catalog_snapshots(catalog_snapshots),
+        "master": _base_master_inputs(master_root),
+        "apk": _apk_inputs(apk_data),
+        "player_commit": player_commit.strip(),
+    }
+    return digest(encode(document))
+
+
 def _read_fingerprint_state(store):
     item = store.read(FINGERPRINT_STATE_KEY)
     if not item:
@@ -464,6 +499,8 @@ def _read_fingerprint_state(store):
         if not isinstance(document, dict) or document.get("format") != FINGERPRINT_FORMAT:
             return None
         checked_hash(document.get("inputs_sha256"))
+        if "base_inputs_sha256" in document:
+            checked_hash(document.get("base_inputs_sha256"))
         checked_hash(document.get("player_revision"))
         player_site.validate_counts(document.get("counts"))
         if not isinstance(document.get("skip_stories"), bool):
@@ -485,13 +522,25 @@ def _write_fingerprint_state(store, document):
     raise PlayerBuildError("Player fingerprint state changed concurrently")
 
 
-def _reusable_player(backend, prior_root, *, inputs_sha256, force_rebuild, skip_stories):
+def _reusable_player(backend, prior_root, *, inputs_sha256, force_rebuild, skip_stories,
+                     base_inputs_sha256=None, story_mode=False):
     prior_player = prior_root.get("player")
-    if force_rebuild or not skip_stories or not prior_player or inputs_sha256 is None:
+    if force_rebuild or not prior_player or (not skip_stories and not story_mode):
+        return None
+    if inputs_sha256 is None and base_inputs_sha256 is None:
         return None
     state = _read_fingerprint_state(backend)
-    if (state is None or state["inputs_sha256"] != inputs_sha256
-            or state["player_revision"] != prior_player or state["skip_stories"] is not True):
+    if state is None or state["player_revision"] != prior_player:
+        return None
+    if story_mode and base_inputs_sha256 is not None:
+        if "base_inputs_sha256" in state:
+            if state["base_inputs_sha256"] != base_inputs_sha256:
+                return None
+        elif state["inputs_sha256"] != inputs_sha256:
+            # Legacy fingerprint state without base_inputs_sha256: accept one exact full-fingerprint match.
+            return None
+    elif (inputs_sha256 is None or state["inputs_sha256"] != inputs_sha256
+            or state["skip_stories"] is not True):
         return None
     try:
         _, counts = player_site.restore(backend, prior_player, verify_blobs=False)
@@ -532,15 +581,20 @@ def build(source, store, apk_data, player_source, player_commit, *, skip_stories
         if candidate.is_file() and not candidate.is_symlink():
             assembly_sha256 = _file_sha256(candidate)
     inputs_sha256 = None
+    base_inputs_sha256 = None
     if master_root:
         try:
             snapshots = catalog_snapshots if catalog_snapshots is not None else catalog_snapshots_from_store(backend)
             inputs_sha256 = player_inputs_fingerprint(
                 snapshots, master_root, apk_data, skip_stories=player_skip_stories, assembly_sha256=assembly_sha256)
+            base_inputs_sha256 = base_player_inputs_fingerprint(
+                snapshots, master_root, apk_data, player_commit=player_commit)
         except (PlayerBuildError, IntegrityError, OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
             inputs_sha256 = None
+            base_inputs_sha256 = None
     reused = _reusable_player(backend, prior_root, inputs_sha256=inputs_sha256,
-                              force_rebuild=force_rebuild, skip_stories=player_skip_stories)
+                              force_rebuild=force_rebuild, skip_stories=player_skip_stories,
+                              base_inputs_sha256=base_inputs_sha256 if story_mode else None, story_mode=story_mode)
     if reused is not None:
         prior_player, counts = reused
         print(f"[player] inputs unchanged; reusing verified player revision {prior_player}", file=sys.stderr, flush=True)
@@ -590,9 +644,12 @@ def build(source, store, apk_data, player_source, player_commit, *, skip_stories
     if restored != files or saved_counts != counts:
         raise PlayerBuildError("Staged player revision does not match its build")
     if inputs_sha256 is not None:
-        _write_fingerprint_state(backend, dict(
+        state_document = dict(
             format=FINGERPRINT_FORMAT, inputs_sha256=inputs_sha256, player_revision=player_revision,
-            counts=counts, skip_stories=player_skip_stories))
+            counts=counts, skip_stories=player_skip_stories)
+        if base_inputs_sha256 is not None:
+            state_document["base_inputs_sha256"] = base_inputs_sha256
+        _write_fingerprint_state(backend, state_document)
     if story_mode:
         companions_revision, story_report = _build_incremental_stories(
             source, backend, apk_data, player_source, player_commit, prior_root.get("companions"),

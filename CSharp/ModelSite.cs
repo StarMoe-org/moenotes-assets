@@ -199,6 +199,129 @@ public static partial class ModelSite
         return (models.Count, used);
     }
 
+    /// <summary>
+    /// Builds a model only when neither the destination site nor the persistent cache already has a complete manifest
+    /// with matching `inputs`. Returns true only when `buildAsync` ran. Assets are committed before manifests, and both
+    /// manifests and cache writes use atomic rename so concurrent workers never expose half-written files.
+    /// </summary>
+    public static async Task<bool> EnsureBuiltAsync(string siteRoot, string cacheRoot, string id, string inputs,
+        bool force, Func<CancellationToken, Task> buildAsync, CancellationToken token = default)
+    {
+        ArgumentNullException.ThrowIfNull(buildAsync);
+        if (!ModelId().IsMatch(id)) throw new InvalidDataException($"Invalid model id {id}");
+        if (!force)
+        {
+            if (!NeedsBuild(siteRoot, id, false, inputs))
+            {
+                SaveToCache(cacheRoot, siteRoot, id, inputs);
+                return false;
+            }
+            if (TryRestoreFromCache(cacheRoot, siteRoot, id, inputs)) return false;
+        }
+        await buildAsync(token);
+        SaveToCache(cacheRoot, siteRoot, id, inputs);
+        return true;
+    }
+
+    /// <summary>Copies a verified model from `cacheRoot` into `siteRoot` (manifest last) without running a worker.</summary>
+    public static bool TryRestoreFromCache(string cacheRoot, string siteRoot, string id, string inputs)
+    {
+        if (!NeedsBuild(siteRoot, id, false, inputs)) return true;
+        var assets = CompleteModelAssets(cacheRoot, id, inputs);
+        if (assets == null) return false;
+        var manifestBytes = File.ReadAllBytes(ManifestPath(cacheRoot, id));
+        CopyAssets(cacheRoot, siteRoot, assets);
+        WriteAtomic(ManifestPath(siteRoot, id), manifestBytes);
+        return !NeedsBuild(siteRoot, id, false, inputs);
+    }
+
+    /// <summary>Merges one complete model into `cacheRoot` (content-addressed assets first, manifest atomically last).</summary>
+    public static bool SaveToCache(string cacheRoot, string siteRoot, string id, string inputs)
+    {
+        if (string.Equals(Path.GetFullPath(cacheRoot), Path.GetFullPath(siteRoot), StringComparison.OrdinalIgnoreCase))
+            return true;
+        var assets = CompleteModelAssets(siteRoot, id, inputs);
+        if (assets == null) return false;
+        var manifestBytes = File.ReadAllBytes(ManifestPath(siteRoot, id));
+        CopyAssets(siteRoot, cacheRoot, assets);
+        WriteAtomic(ManifestPath(cacheRoot, id), manifestBytes);
+        return true;
+    }
+
+    static List<string>? CompleteModelAssets(string root, string id, string inputs)
+    {
+        try
+        {
+            var path = ManifestPath(root, id);
+            if (!ModelId().IsMatch(id) || !File.Exists(path)) return null;
+            if (JsonNode.Parse(File.ReadAllBytes(path)) is not JsonObject manifest
+                || (string?)manifest["id"] != id || (string?)manifest["inputs"] != inputs
+                || manifest["files"] is not JsonObject files || files.Count == 0) return null;
+            var assets = new SortedSet<string>(StringComparer.Ordinal);
+            foreach (var (name, node) in files)
+            {
+                if (name.Length == 0 || node is not JsonObject entry) return null;
+                var hasAsset = false;
+                if (entry["asset"] is JsonValue assetNode && assetNode.TryGetValue<string>(out var asset))
+                {
+                    if (!AddVerifiedAsset(assets, root, asset, entry["size"])) return null;
+                    hasAsset = true;
+                }
+                if (entry["parts"] is JsonArray parts)
+                {
+                    if (parts.Count == 0 && !hasAsset) return null;
+                    foreach (var partNode in parts)
+                    {
+                        if (partNode is not JsonArray part || part.Count < 3) return null;
+                        var partAssetNode = part[1] as JsonValue;
+                        if (partAssetNode == null || !partAssetNode.TryGetValue<string>(out var partAsset)
+                            || !AddVerifiedAsset(assets, root, partAsset, part[2])) return null;
+                    }
+                }
+                else if (!hasAsset) return null;
+            }
+            return [.. assets];
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException
+                                     or InvalidDataException or InvalidOperationException or FormatException)
+        {
+            return null;
+        }
+    }
+
+    static bool AddVerifiedAsset(SortedSet<string> assets, string root, string asset, JsonNode? sizeNode)
+    {
+        if (!asset.StartsWith("assets/", StringComparison.Ordinal) || asset.Contains('\\')) return false;
+        if (asset.Split('/').Any(segment => segment.Length == 0 || segment is "." or "..")) return false;
+        var expectedSize = ChartSite.Integer(sizeNode);
+        if (expectedSize < 0) return false;
+        var full = Path.Combine(root, asset.Replace('/', Path.DirectorySeparatorChar));
+        if (!File.Exists(full) || (File.GetAttributes(full) & FileAttributes.ReparsePoint) != 0
+            || new FileInfo(full).Length != expectedSize) return false;
+        assets.Add(asset);
+        return true;
+    }
+
+    static void CopyAssets(string sourceRoot, string destinationRoot, IEnumerable<string> assets)
+    {
+        foreach (var relative in assets)
+        {
+            var source = Path.Combine(sourceRoot, relative.Replace('/', Path.DirectorySeparatorChar));
+            var target = Path.Combine(destinationRoot, relative.Replace('/', Path.DirectorySeparatorChar));
+            var length = new FileInfo(source).Length;
+            if (File.Exists(target) && new FileInfo(target).Length == length) continue;
+            var directory = Path.GetDirectoryName(target)!;
+            Directory.CreateDirectory(directory);
+            var temporary = Path.Combine(directory, $".{Guid.NewGuid():N}.part");
+            try
+            {
+                File.Copy(source, temporary, overwrite: false);
+                File.Move(temporary, target, true);
+            }
+            finally { if (File.Exists(temporary)) File.Delete(temporary); }
+        }
+    }
+
     /// <summary>Model ids with a manifest in the site.</summary>
     public static string[] Ids(string root) => Directory.Exists(Path.Combine(root, ModelsDir))
         ? [.. Directory.GetFiles(Path.Combine(root, ModelsDir), "*.json").Select(Path.GetFileNameWithoutExtension).Order(StringComparer.Ordinal)!]
