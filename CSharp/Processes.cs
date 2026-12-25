@@ -8,6 +8,9 @@ public static class Processes
     {
         var info = new ProcessStartInfo(executable) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true, RedirectStandardInput = true };
         info.Environment.Remove("MOENOTES_JP_VERSION_BROKER_TOKEN");
+        // Batch converter subprocesses do short-lived heavy allocations then exit: workstation GC avoids
+        // per-core server GC heap/LOH segment retention inflating WorkingSet64 past worker_memory_bytes.
+        if (limits != null) info.Environment["DOTNET_gcServer"] = "0";
         foreach (var argument in arguments) info.ArgumentList.Add(argument);
         using var process = Process.Start(info) ?? throw new IOException("Could not start process");
         using var guard = limits == null ? null : new WorkerGuard(limits, process);
@@ -45,8 +48,6 @@ public static class Processes
         var workerConfig = job.Config with { JpVersionBrokerUrl = "", JpVersionBrokerToken = "" };
         var workerJob = job with { Config = workerConfig, ParentPid = Environment.ProcessId };
         await File.WriteAllTextAsync(request, Json.Write(workerJob), token);
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
-        timeout.CancelAfter(TimeSpan.FromSeconds(job.Config.WorkerTimeoutSecs));
         var executable = Environment.ProcessPath!;
         var arguments = new List<string>();
         // When hosted by tests, always run the service assembly rather than testhost.
@@ -56,11 +57,59 @@ public static class Processes
             executable = "dotnet"; arguments.Add(assembly);
         }
         arguments.AddRange(["worker", request]);
-        await Run(executable, arguments, timeout.Token, limits: job);
-        var result = Json.Read<WorkerResult>(await File.ReadAllTextAsync(request + ".result.json", token));
-        if (result.Error != null) throw result.Unsupported ? new UnsupportedInputException(result.Error) : new InvalidDataException(result.Error);
-        Config.Require(result.Files.Length > 0, "Worker produced no files");
-        return result.Files;
+        return await WithWorkerGuardRetry(stage, job.Output, async ct =>
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromSeconds(job.Config.WorkerTimeoutSecs));
+            await Run(executable, arguments, timeout.Token, limits: job);
+            var result = Json.Read<WorkerResult>(await File.ReadAllTextAsync(request + ".result.json", ct));
+            if (result.Error != null) throw result.Unsupported ? new UnsupportedInputException(result.Error) : new InvalidDataException(result.Error);
+            Config.Require(result.Files.Length > 0, "Worker produced no files");
+            return result.Files;
+        }, token);
+    }
+
+    internal static bool IsWorkerGuardLimit(Exception error) =>
+        error is InvalidDataException { Message: { } message } &&
+        message.StartsWith("Worker memory/disk limit", StringComparison.Ordinal);
+
+    // Resource-guard kills are transient under parallel load (momentary RSS spikes on a 16 GiB runner); retry only
+    // those in a clean partial-output stage. Integrity, format, path and validation failures never retry.
+    internal static async Task<T> WithWorkerGuardRetry<T>(string stage, string output,
+        Func<CancellationToken, Task<T>> run, CancellationToken token, TimeSpan? retryDelay = null)
+    {
+        const int maxAttempts = 3;
+        for (var attempt = 1; ; attempt++)
+        {
+            token.ThrowIfCancellationRequested();
+            try { return await run(token); }
+            catch (Exception error) when (attempt < maxAttempts && !token.IsCancellationRequested && IsWorkerGuardLimit(error))
+            {
+                await Task.Delay(retryDelay ?? TimeSpan.FromSeconds(2L * attempt), token);
+                CleanupPartialWorkerOutput(stage, output);
+                Console.Error.WriteLine($"[worker] retrying after resource guard limit (attempt {attempt + 1}/{maxAttempts}): {error.Message}");
+            }
+        }
+    }
+
+    private static void CleanupPartialWorkerOutput(string stage, string output)
+    {
+        var stageRoot = Path.GetFullPath(stage);
+        var outputRoot = Path.GetFullPath(output);
+        var workerStage = Path.GetDirectoryName(outputRoot);
+        static void Quiet(Action action)
+        {
+            try { action(); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+        }
+        if (workerStage != null && string.Equals(workerStage, stageRoot, StringComparison.OrdinalIgnoreCase) &&
+            outputRoot.StartsWith(stageRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+        {
+            if (Directory.Exists(outputRoot)) Quiet(() => Directory.Delete(outputRoot, true));
+            foreach (var pattern in new[] { "unpacked-*.bundle", "wave-*.wav" })
+                foreach (var file in Directory.GetFiles(stageRoot, pattern, SearchOption.TopDirectoryOnly))
+                    Quiet(() => File.Delete(file));
+        }
+        Quiet(() => { var result = Path.Combine(stageRoot, "job.json.result.json"); if (File.Exists(result)) File.Delete(result); });
     }
 
     public static async Task<BundleContentItem[]> ScanBundle(WorkerJob job, string stage, CancellationToken token)

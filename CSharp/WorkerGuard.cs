@@ -33,9 +33,16 @@ public sealed class WorkerGuard : IDisposable
                         try { using var parent = Process.GetProcessById(job.ParentPid); parentExited = parent.HasExited; }
                         catch (ArgumentException) { parentExited = true; }
                     }
-                    if (parentExited || (worker != null && (self.WorkingSet64 > job.Config.WorkerMemoryBytes || outputs > job.Config.OutputBytes || bytes > job.Config.OutputBytes + 2 * job.Config.ExpandedBytes)))
+                    long rss = 0;
+                    if (worker != null) rss = self.WorkingSet64;
+                    var overMemory = worker != null && rss > job.Config.WorkerMemoryBytes;
+                    var overOutputs = worker != null && outputs > job.Config.OutputBytes;
+                    var stageLimit = job.Config.OutputBytes + 2 * job.Config.ExpandedBytes;
+                    var overStage = worker != null && bytes > stageLimit;
+                    if (parentExited || overMemory || overOutputs || overStage)
                     {
-                        Failure = "Worker memory/disk limit exceeded or parent exited";
+                        var cause = parentExited ? "parent_exited" : overMemory ? "memory" : overOutputs ? "output_bytes" : "stage_bytes";
+                        Failure = $"Worker memory/disk limit exceeded or parent exited [cause={cause} rss={rss} memory_limit={job.Config.WorkerMemoryBytes} outputs={outputs} output_limit={job.Config.OutputBytes} stage_bytes={bytes} stage_limit={stageLimit} key={job.Target.Key}]";
                         Console.Error.WriteLine(Failure);
                         self.Kill(worker != null); return; // Only the parent may terminate the entire worker tree.
                     }
