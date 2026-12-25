@@ -278,8 +278,10 @@ class StepFiveRsyncAndNginxTests(unittest.TestCase):
         self.assertFalse(any(line.strip().startswith("gzip_static") for line in conf.splitlines() if not line.strip().startswith("#")))
         self.assertNotIn("application/gzip", conf)
         blocks = conf.split("location ")[1:]
-        self.assertEqual(len(blocks), 2)
-        for block in blocks:
+        self.assertEqual(len(blocks), 7)
+        public_blocks = [block for block in blocks if "/internal/" not in block.split("\n", 1)[0]]
+        self.assertEqual(len(public_blocks), 5)
+        for block in public_blocks:
             self.assertIn("add_header", block)
             self.assertIn('add_header Access-Control-Allow-Origin "*" always;', block)
             self.assertIn('add_header Access-Control-Expose-Headers "Content-Length, Content-Range, Accept-Ranges, ETag" always;', block)
@@ -288,6 +290,142 @@ class StepFiveRsyncAndNginxTests(unittest.TestCase):
 
         workflow = (root / ".github" / "workflows" / "release-assets.yml").read_text(encoding="utf-8")
         self.assertIn("updater.site --store \"$STORE\" --output \"$DELTA\" --link-manifest --omit-site-index-hashes", workflow)
+
+
+class PoolInfrastructureTests(unittest.TestCase):
+    POOL_ROOT = "/mnt/storage/moenotes-assets/pool"
+    NGINX_ROOT = Path(__file__).resolve().parent.parent
+
+    def _gate(self, command: str) -> tuple[int, list]:
+        import os
+        from deploy import ssh_gate
+        calls = []
+        with patch.dict(os.environ, {"SSH_ORIGINAL_COMMAND": command}), \
+                patch.object(ssh_gate, "_exec_rrsync", side_effect=lambda mode, root, rewritten_command=None: calls.append((mode, root, rewritten_command)) or 0):
+            code = ssh_gate.main()
+        return code, calls
+
+    def test_ssh_gate_pool_push_is_write_only_and_confined_to_pool_root(self):
+        original = "pool-push --server -vlogDtprze.iLsfxCIvu . /story-pool/assets/"
+        code, calls = self._gate(original)
+        self.assertEqual(code, 0)
+        self.assertEqual(calls, [(["-wo", "-no-del"], self.POOL_ROOT, "rsync" + original[len("pool-push"):])])
+        self.assertEqual(self.POOL_ROOT, __import__("deploy.ssh_gate", fromlist=["POOL_ROOT"]).POOL_ROOT)
+
+    def test_ssh_gate_pool_pull_is_read_only_and_confined_to_pool_root(self):
+        original = "pool-pull --server --sender -logDtprze.iLsfxCIvu . /music/"
+        code, calls = self._gate(original)
+        self.assertEqual(code, 0)
+        self.assertEqual(calls, [(["-ro"], self.POOL_ROOT, "rsync" + original[len("pool-pull"):])])
+
+    def test_ssh_gate_pool_rejects_sender_on_push_and_path_escape_or_malformed_commands(self):
+        for command in (
+            "pool-push --server --sender -logDtpr . /",
+            "pool-push --server -logDtpr --sender . /",
+            "pool-push ../escape",
+            "pool-push --sender -logDtpr . /",
+            "pool-pull ../escape",
+            "pool-pull --server ../escape",
+            "pool-pull --server --sender",
+            "pool-push --server",
+            "pool-push",
+        ):
+            with self.subTest(command=command):
+                code, calls = self._gate(command)
+                self.assertEqual(code, 126)
+                self.assertEqual(calls, [])
+
+    def test_exec_rrsync_rewrites_pool_command_and_execs_rrsync_confined_to_pool_root(self):
+        import os
+        from deploy import ssh_gate
+        original = "pool-push --server -a . /story-pool/models/"
+        exec_calls = []
+
+        def fake_execv(path, argv):
+            exec_calls.append((path, argv, os.environ["SSH_ORIGINAL_COMMAND"]))
+            raise SystemExit(0)
+
+        with patch.dict(os.environ, {"SSH_ORIGINAL_COMMAND": original}, clear=False), \
+                patch.object(ssh_gate.os.path, "isfile", return_value=True), \
+                patch.object(ssh_gate.shutil, "which", return_value="/usr/bin/rsync"), \
+                patch.object(ssh_gate.os, "execv", side_effect=fake_execv):
+            with self.assertRaises(SystemExit):
+                ssh_gate.main()
+        self.assertEqual(exec_calls, [(ssh_gate.RSYNC_PATH, [ssh_gate.RSYNC_PATH, "-wo", "-no-del", self.POOL_ROOT], "rsync --server -a . /story-pool/models/")])
+
+    def test_nginx_pool_locations_enforce_internal_deny_cors_gzip_and_cache_contract(self):
+        conf = (self.NGINX_ROOT / "deploy" / "moenotes-assets.nginx.conf").read_text(encoding="utf-8")
+        by_location = {}
+        for block in conf.split("location ")[1:]:
+            selector = block.split("\n", 1)[0].rsplit("{", 1)[0].strip()
+            by_location[selector] = block
+
+        internal = [
+            "^~ /moenotes-assets/pool/internal/",
+            "^~ /moenotes-assets/pool/story-pool/internal/",
+        ]
+        for selector in internal:
+            block = by_location[selector]
+            self.assertIn("deny all;", block)
+            self.assertIn("return 404;", block)
+            self.assertIn("autoindex off;", block)
+            self.assertNotIn("alias ", block)
+
+        assets = by_location["^~ /moenotes-assets/pool/story-pool/assets/"]
+        self.assertIn("alias /mnt/storage/moenotes-assets/pool/story-pool/assets/;", assets)
+        self.assertIn("gzip off;", assets)
+        self.assertNotIn("gzip on;", assets)
+        self.assertIn('add_header Cache-Control "public, max-age=31536000, immutable" always;', assets)
+
+        models = by_location["^~ /moenotes-assets/pool/story-pool/models/"]
+        self.assertIn("alias /mnt/storage/moenotes-assets/pool/story-pool/models/;", models)
+        self.assertIn("gzip on;", models)
+        self.assertIn("gzip_types application/json;", models)
+        self.assertIn('add_header Cache-Control "no-cache" always;', models)
+        self.assertNotIn("max-age=31536000", models)
+
+        music = by_location["^~ /moenotes-assets/pool/music/"]
+        self.assertIn("alias /mnt/storage/moenotes-assets/pool/music/;", music)
+        self.assertIn("gzip on;", music)
+        self.assertIn("gzip_types application/json application/javascript text/javascript application/wasm text/plain;", music)
+        self.assertIn('add_header Cache-Control "no-cache" always;', music)
+
+        public_selectors = [
+            "= /moenotes-assets/current.json",
+            "^~ /moenotes-assets/versions/",
+            "^~ /moenotes-assets/pool/story-pool/assets/",
+            "^~ /moenotes-assets/pool/story-pool/models/",
+            "^~ /moenotes-assets/pool/music/",
+        ]
+        for selector in public_selectors:
+            with self.subTest(location=selector):
+                block = by_location[selector]
+                self.assertIn("autoindex off;", block)
+                self.assertIn("limit_except GET HEAD { deny all; }", block)
+                self.assertIn('add_header Access-Control-Allow-Origin "*" always;', block)
+                self.assertIn('add_header Access-Control-Expose-Headers "Content-Length, Content-Range, Accept-Ranges, ETag" always;', block)
+                self.assertIn('add_header X-Content-Type-Options "nosniff" always;', block)
+                self.assertIn("add_header Cache-Control ", block)
+                self.assertNotIn("Content-Encoding", block)
+                directives = [line.strip() for line in block.splitlines() if not line.strip().startswith("#")]
+                self.assertFalse(any(line.startswith("gzip_static") for line in directives))
+
+    def test_install_server_creates_public_and_restricted_pool_directories(self):
+        script = (self.NGINX_ROOT / "deploy" / "install-server.sh").read_text(encoding="utf-8")
+        lines = [line.strip() for line in script.splitlines() if line.strip().startswith("install -d ")]
+        public_dirs = ["$root/pool", "$root/pool/story-pool", "$root/pool/story-pool/assets", "$root/pool/story-pool/models", "$root/pool/music"]
+        internal_dirs = ["$root/pool/internal", "$root/pool/story-pool/internal"]
+        writable = [line for line in lines if '-m 2775' in line and '"$root/pool"' in line]
+        self.assertEqual(len(writable), 1)
+        self.assertIn('-o root -g "$group" -m 2775', writable[0])
+        for directory in public_dirs:
+            self.assertIn(f'"{directory}"', writable[0])
+        restricted = [line for line in lines if '-m 2770' in line and '"$root/pool/internal"' in line]
+        self.assertEqual(len(restricted), 1)
+        self.assertIn('-o root -g "$group" -m 2770', restricted[0])
+        for directory in internal_dirs:
+            self.assertIn(f'"{directory}"', restricted[0])
+            self.assertNotIn(f'"{directory}"', writable[0])
 
 if __name__ == "__main__":
     unittest.main()

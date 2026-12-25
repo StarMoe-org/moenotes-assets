@@ -10,6 +10,7 @@ import sys
 
 UPLOAD_ROOT = "/mnt/storage/moenotes-assets/incoming"
 STORE_CACHE_ROOT = "/mnt/storage/moenotes-assets/store-cache"
+POOL_ROOT = "/mnt/storage/moenotes-assets/pool"
 RSYNC_PATH = "/usr/local/libexec/moenotes-assets/rrsync"
 PUBLISHER = "/usr/local/sbin/moenotes-assets-publish"
 SUDO = "/usr/bin/sudo"
@@ -34,6 +35,10 @@ def main() -> int:
         return _exec_rrsync(["-ro"], STORE_CACHE_ROOT, "rsync" + original[len("store-pull"):])
     if original.startswith("store-push --server ") and " --sender " not in original:
         return _exec_rrsync(["-wo", "-no-del"], STORE_CACHE_ROOT, "rsync" + original[len("store-push"):])
+    if original.startswith("pool-pull --server --sender "):
+        return _exec_rrsync(["-ro"], POOL_ROOT, "rsync" + original[len("pool-pull"):])
+    if original.startswith("pool-push --server ") and " --sender " not in original:
+        return _exec_rrsync(["-wo", "-no-del"], POOL_ROOT, "rsync" + original[len("pool-push"):])
     match = _REVISION.fullmatch(original)
     if match:
         os.execv(SUDO, [SUDO, "-n", PUBLISHER, "publish", match.group(1),
