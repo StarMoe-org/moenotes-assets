@@ -94,7 +94,7 @@ def _specialist(key, resource_type):
                  if key.startswith(prefix) and resource_type in types), None)
 
 
-def check_inventory(inventory, asset_count, *, expected=None, require_audit=False):
+def check_inventory(inventory, asset_count, *, expected=None, require_audit=False, enforce_story_table_exemption=True):
     """Check legacy totals or a complete, disjoint partition of the canonical catalog keys."""
     if not isinstance(inventory, dict):
         raise IntegrityError("Catalog inventory summary mismatch")
@@ -135,7 +135,8 @@ def check_inventory(inventory, asset_count, *, expected=None, require_audit=Fals
                 if category == "unsafe_key" and not re.fullmatch("redacted-[0-9a-f]{64}", key):
                     raise IntegrityError("Unredacted unsafe catalog key")
                 if category == _STORY_DEFERRED and (not _story_media_key(key)
-                                                   or is_story_text_table(key, types[key])):
+                                                   or (enforce_story_table_exemption
+                                                       and is_story_text_table(key, types[key]))):
                     raise IntegrityError("Unexpected key in deferred story inventory")
     if expected is not None and remaining != expected.keys():
         raise IntegrityError("Catalog inventory does not match asset keys")
@@ -193,7 +194,12 @@ class AssetPublication(Snapshot):
                 raise IntegrityError("Incomplete selection")
             audited = False
             if require_audit or "inventory" in scope:
-                check_inventory(scope.get("inventory"), len(expected), expected=expected, require_audit=require_audit)
+                # Per-language runs stage a merged publication. Keep already-published untouched scopes
+                # under the previous deferral policy valid structurally; every changed/replanned scope
+                # (and check_plan above) must satisfy the current story-table exemption rules.
+                carried_over = language in self.languages and self.languages[language] == scope
+                check_inventory(scope.get("inventory"), len(expected), expected=expected, require_audit=require_audit,
+                                enforce_story_table_exemption=not carried_over)
                 audited = "types" in scope["inventory"]
             if audited:
                 _check_origin(origin, *SOURCES[language])

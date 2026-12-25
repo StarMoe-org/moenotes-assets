@@ -1,3 +1,4 @@
+import copy
 import io
 import os
 import tempfile
@@ -290,6 +291,35 @@ class AssetTests(unittest.TestCase):
         with self.assertRaisesRegex(IntegrityError, "Story key in non-story catalog plan"):
             CatalogAssetUpdater.check_story_policy(inventory, {source.story_mono: "text"}, True)
         CatalogAssetUpdater.check_story_policy(inventory, {tables[0]: "text"}, True)
+
+    def test_partial_language_run_allows_only_unchanged_legacy_deferral_inventory(self):
+        source = CatalogMedia()
+        source.content[source.story] = b"{}"
+        CatalogAssetUpdater(self.store, verify=True, skip_stories=True).run(source, ["zh-cn"])
+        pub = AssetPublication(self.store)
+        legacy = copy.deepcopy(pub.languages["zh-cn"])
+
+        # Simulate a pre-M3 published scope that deferred a TextAsset story table.
+        legacy["entries"].pop(source.story)
+        group = next(g for g in legacy["groups"] if g["converter"] == "text")
+        group["keys"].remove(source.story)
+        inventory = legacy["inventory"]
+        inventory["assets"] -= 1
+        inventory["converters"]["text"] -= 1
+        inventory["skipped"]["story_deferred"] += 1
+        inventory["skipped_keys"]["story_deferred"] = sorted(inventory["skipped_keys"]["story_deferred"] + [source.story])
+
+        expected = {row["key"]: row["converter"] for row in legacy["entries"].values()}
+        with self.assertRaisesRegex(IntegrityError, "Unexpected key in deferred story inventory"):
+            check_inventory(inventory, len(expected), expected=expected, require_audit=True)
+
+        pub.languages = {"zh-cn": legacy}
+        pub.validate({"zh-cn": legacy}, verify=False, changed=True, require_audit=True)
+
+        replanned = copy.deepcopy(legacy)
+        replanned["source"]["snapshot"] = "catalog-next"
+        with self.assertRaisesRegex(IntegrityError, "Unexpected key in deferred story inventory"):
+            pub.validate({"zh-cn": replanned}, verify=False, changed=True, require_audit=True)
 
     def test_strict_selection(self):
         for rows in ([], ROWS * 2, [("other", "X/", "X/a")], [("text", "X/", "X/../b")], [("text", "X/", "Y/b")]):
