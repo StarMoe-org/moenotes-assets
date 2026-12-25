@@ -7,6 +7,18 @@ public sealed class WorkerGuard : IDisposable
     private readonly CancellationTokenSource stopped = new();
     private readonly Task monitor;
     public string? Failure { get; private set; }
+
+    // Sampled parent monitoring can miss a short-lived worker that finishes before the next sample.
+    // Verify peak RSS inside the worker as well, without self-killing or losing a structured error result.
+    internal static string? PeakMemoryFailure(WorkerJob job)
+    {
+        using var self = Process.GetCurrentProcess();
+        var peak = self.PeakWorkingSet64;
+        return peak > job.Config.WorkerMemoryBytes
+            ? $"Worker memory/disk limit exceeded or parent exited [cause=peak_memory rss={peak} memory_limit={job.Config.WorkerMemoryBytes} key={job.Target.Key}]"
+            : null;
+    }
+
     public WorkerGuard(WorkerJob job, Process? worker = null)
     {
         monitor = Task.Run(async () =>

@@ -16,6 +16,21 @@ public sealed class ProcessesTests
     }
 
     [Fact]
+    public void PeakMemoryFailureChecksProcessPeakAgainstWorkerLimit()
+    {
+        var target = new Location(1, "test", "Assets/test", "provider", "type", [], null);
+        var job = new WorkerJob(new Config { CdnRoot = "https://example.com", WorkerMemoryBytes = 1 },
+            target, [], Path.Combine(Path.GetTempPath(), "peak-memory-guard-test"));
+        var failure = WorkerGuard.PeakMemoryFailure(job);
+        Assert.NotNull(failure);
+        Assert.StartsWith("Worker memory/disk limit", failure);
+        Assert.Contains("cause=peak_memory", failure);
+
+        var generous = job with { Config = job.Config with { WorkerMemoryBytes = long.MaxValue } };
+        Assert.Null(WorkerGuard.PeakMemoryFailure(generous));
+    }
+
+    [Fact]
     public async Task GuardLimitRetryCleansPartialOutputsBetweenAttemptsAndSucceeds()
     {
         using var temp = new TempDirectory();

@@ -56,7 +56,7 @@ try
     if (args.Length == 2 && args[0] == "worker")
     {
         WorkerResult result;
-        try { var job = Json.Read<WorkerJob>(await File.ReadAllTextAsync(args[1])); job.Config.Validate(); using var guard = new WorkerGuard(job); result = new(await Worker.Run(job), null); }
+        try { var job = Json.Read<WorkerJob>(await File.ReadAllTextAsync(args[1])); job.Config.Validate(); using var guard = new WorkerGuard(job); var files = await Worker.Run(job); result = WorkerGuard.PeakMemoryFailure(job) is { } limitError ? new([], limitError) : new(files, null); }
         catch (UnsupportedInputException e) { result = new([], e.Message, true); }
         catch (Exception e) { result = new([], e.Message); }
         await File.WriteAllTextAsync(args[1] + ".result.json", Json.Write(result)); return 0;
@@ -64,7 +64,7 @@ try
     if (args.Length == 2 && args[0] == "scan-worker")
     {
         BundleScanResult result;
-        try { var job = Json.Read<WorkerJob>(await File.ReadAllTextAsync(args[1])); job.Config.Validate(); using var guard = new WorkerGuard(job); result = new(BundleScanner.Scan(job), null); }
+        try { var job = Json.Read<WorkerJob>(await File.ReadAllTextAsync(args[1])); job.Config.Validate(); using var guard = new WorkerGuard(job); var entries = BundleScanner.Scan(job); result = WorkerGuard.PeakMemoryFailure(job) is { } limitError ? new([], limitError) : new(entries, null); }
         catch (Exception e) { result = new([], e.Message); }
         await File.WriteAllTextAsync(args[1] + ".result.json", Json.Write(result)); return 0;
     }
