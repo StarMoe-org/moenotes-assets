@@ -1,0 +1,453 @@
+"""M7 tests: SHA-256 seed migration, independent incremental story pool producer and rsync push command."""
+from __future__ import annotations
+
+import gzip
+import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from pathlib import Path
+import tempfile
+import threading
+import unittest
+
+from deploy.seed_story_pool import build_pool_push_rsync_cmd, seed_story_pool
+from updater.story_pool import (
+    POOL_READY_FORMAT,
+    build_pool_push_rsync_commands,
+)
+from updater.story_pool_producer import default_story_builder, produce_story_pool
+
+SITE_PREFIX = "/moenotes"
+
+
+def _blob(payload: bytes, ext: str = "json", compress: bool = False):
+    sha = hashlib.sha256(payload).hexdigest()
+    if compress:
+        wire = gzip.compress(payload, mtime=0)
+        path = f"assets/{sha}.{ext}.gz"
+    else:
+        wire = payload
+        path = f"assets/{sha}.{ext}"
+    desc = {"asset": path, "size": len(payload)}
+    if compress:
+        desc["stored"] = len(wire)
+    return path, desc, wire
+
+
+class _MockOriginHandler(BaseHTTPRequestHandler):
+    def log_message(self, format, *args):  # noqa: A002 - BaseHTTPRequestHandler signature
+        pass
+
+    def do_GET(self):
+        with self.server.lock:
+            self.server.requests.append(self.path)
+        body = self.server.routes.get(self.path)
+        if body is None:
+            self.send_response(404)
+            self.end_headers()
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+class _MockOrigin:
+    def __init__(self):
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), _MockOriginHandler)
+        self.server.routes = {}
+        self.server.requests = []
+        self.server.lock = threading.Lock()
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=5)
+
+    @property
+    def root(self) -> str:
+        return f"http://127.0.0.1:{self.server.server_port}{SITE_PREFIX}"
+
+    def put(self, rel_path: str, value) -> None:
+        data = value if isinstance(value, bytes) else json.dumps(value).encode("utf-8")
+        self.server.routes[f"{SITE_PREFIX}/{rel_path}"] = data
+
+    def put_asset(self, path: str, wire: bytes) -> None:
+        self.server.routes[f"{SITE_PREFIX}/{path}"] = wire
+
+    def asset_requests(self) -> list[str]:
+        with self.server.lock:
+            return [p for p in self.server.requests if "/assets/" in p]
+
+
+def _build_fixture(origin: _MockOrigin) -> dict:
+    # Shared runtime blobs (also shared by Overlay + model to verify cross-story dedup).
+    stage_path, stage_desc, stage_wire = _blob(b'{"stage":"adv_bkg_01"}', "json", compress=True)
+    origin.put_asset(stage_path, stage_wire)
+    voice_path, voice_desc, voice_wire = _blob(b"FAKE-M4A-VOICE-BYTES" * 10, "m4a", compress=False)
+    origin.put_asset(voice_path, voice_wire)
+
+    # Model manifest with a shared model shader blob and a split parts model file.
+    model_tex_path, model_tex_desc, model_tex_wire = _blob(b"PNG-MODEL-TEXTURE", "png", compress=False)
+    origin.put_asset(model_tex_path, model_tex_wire)
+    origin.put("models/adv_live2d_test.json", {
+        "format": 3,
+        "id": "adv_live2d_test",
+        "files": {"moc3": model_tex_desc},
+    })
+
+    # 4-tuple gzip parts (and 2/3-tuple variants) on a split JSON logical file.
+    p0_path, p0_desc, p0_wire = _blob(b'{"a":1}', "json", compress=True)
+    p1_path, p1_desc, p1_wire = _blob(b'{"b":2}', "json", compress=True)
+    origin.put_asset(p0_path, p0_wire)
+    origin.put_asset(p1_path, p1_wire)
+    parts_entry = {
+        "size": 14,
+        "parts": [
+            ["a", p0_desc["asset"], p0_desc["size"], p0_desc["stored"]],
+            ["b", p1_desc["asset"], p1_desc["size"]],
+        ],
+    }
+
+    # Dead/bloat blobs that are never served; if the seeder tried to fetch them it would 404 and fail the story!
+    dead_sha = hashlib.sha256(b"DEAD-BLOAT").hexdigest()
+    bloat_files = {
+        "sources/foo.json": {"asset": f"assets/{dead_sha}.json.gz", "size": 10, "stored": 20},
+        "story/10001.json": {"asset": f"assets/{dead_sha}.json", "size": 10},
+        "resources/text.json": {"asset": f"assets/{dead_sha}.json", "size": 10},
+    }
+
+    # 1. Valid ADV story 10001
+    adv_manifest = {
+        "format": "ournotes.story-manifest/2",
+        "root": "../",
+        "advId": 10001,
+        "story": {"advId": 10001, "asset": "adv_script_test_10001", "playbackMode": 0},
+        "playbackMode": 0,
+        "models": {"adv_live2d_test": "models/adv_live2d_test.json"},
+        "files": {
+            "story.json": stage_desc,
+            "audio/voice.m4a": voice_desc,
+            "ui/ui.json": parts_entry,
+            **bloat_files,
+        },
+        "languages": {"ja": {"files": {"ui/fonts.json": stage_desc}}, "zh-Hant": {"files": {"ui/fonts.json": stage_desc}}},
+        "bloatDebugDump": "x" * 5000,
+    }
+    origin.put("stories/10001.json", adv_manifest)
+
+    # 2. Valid Overlay story 10200 (playbackMode=1, hostKind="afterlive")
+    host_path, host_desc, host_wire = _blob(b'{"kind":"afterlive"}', "json", compress=True)
+    simple_ui_path, simple_ui_desc, simple_ui_wire = _blob(b'{"simple":"ui"}', "json", compress=True)
+    fonts_path, fonts_desc, fonts_wire = _blob(b'{"fonts":1}', "json", compress=True)
+    lang_path, lang_desc, lang_wire = _blob(b'{"language":"ja"}', "json", compress=True)
+    for p, w in [(host_path, host_wire), (simple_ui_path, simple_ui_wire), (fonts_path, fonts_wire), (lang_path, lang_wire)]:
+        origin.put_asset(p, w)
+    overlay_manifest = {
+        "format": "ournotes.story-manifest/2",
+        "root": "../",
+        "advId": 10200,
+        "story": {"advId": 10200, "asset": "adv_script_overlay_10200", "playbackMode": 1},
+        "models": {},
+        "files": {"story.json": stage_desc, "host/host.json": host_desc, "ui/languages.json": lang_desc},
+        "languages": {
+            lang: {"files": {"ui/simple/ui.json": simple_ui_desc, "ui/simple/fonts.json": fonts_desc}}
+            for lang in ("ja", "en")
+        },
+        "host": {"kind": "afterlive", "doc": "host/host.json", "ui": "ui/simple/ui.json"},
+    }
+    origin.put("stories/10200.json", overlay_manifest)
+
+    # 3. Bad SHA-256 story 20001 (same wire length, wrong digest)
+    good_raw = b"12345678"
+    bad_raw = b"abcdefgh"
+    bad_sha_path = f"assets/{hashlib.sha256(good_raw).hexdigest()}.bin"
+    origin.put_asset(bad_sha_path, bad_raw)
+    origin.put("stories/20001.json", {
+        "format": "ournotes.story-manifest/2", "advId": 20001,
+        "files": {"story.json": {"asset": bad_sha_path, "size": 8}}, "languages": {},
+    })
+
+    # 4. Truncated body story 20002
+    trunc_raw = b"A" * 4096
+    trunc_path = f"assets/{hashlib.sha256(trunc_raw).hexdigest()}.png"
+    origin.put_asset(trunc_path, trunc_raw[:512])
+    origin.put("stories/20002.json", {
+        "format": "ournotes.story-manifest/2", "advId": 20002,
+        "files": {"bg.png": {"asset": trunc_path, "size": len(trunc_raw)}}, "languages": {},
+    })
+
+    # 5. `stored` length mismatch on gzip blob story 20003 (gzip + inner SHA valid, wire `stored` wrong)
+    gz_path, gz_desc, gz_wire = _blob(b'{"stored":"check"}', "json", compress=True)
+    origin.put_asset(gz_path, gz_wire)
+    origin.put("stories/20003.json", {
+        "format": "ournotes.story-manifest/2", "advId": 20003,
+        "files": {"ui/x.json": {**gz_desc, "stored": len(gz_wire) + 37}}, "languages": {},
+    })
+
+    # 6. Overlay missing ui/simple/ui.json
+    origin.put("stories/20201.json", {
+        "format": "ournotes.story-manifest/2", "advId": 20201,
+        "files": {"host/host.json": host_desc, "ui/languages.json": lang_desc},
+        "languages": {"ja": {"files": {"ui/simple/fonts.json": fonts_desc}}},
+        "host": {"kind": "home", "doc": "host/host.json", "ui": "ui/simple/ui.json"},
+    })
+
+    # 7. Overlay missing host/host.json
+    origin.put("stories/20202.json", {
+        "format": "ournotes.story-manifest/2", "advId": 20202,
+        "files": {"ui/languages.json": lang_desc},
+        "languages": {"ja": {"files": {"ui/simple/ui.json": simple_ui_desc, "ui/simple/fonts.json": fonts_desc}}},
+        "host": {"kind": "home", "doc": "host/host.json", "ui": "ui/simple/ui.json"},
+    })
+
+    # 8. Overlay missing host metadata object despite files present
+    origin.put("stories/20203.json", {
+        "format": "ournotes.story-manifest/2", "advId": 20203,
+        "files": {"host/host.json": host_desc, "ui/languages.json": lang_desc,
+                  "ui/simple/ui.json": simple_ui_desc, "ui/simple/fonts.json": fonts_desc},
+        "languages": {},
+    })
+
+    entries = [
+        {"id": "10001", "advId": 10001, "manifest": "stories/10001.json", "asset": "adv_script_test_10001",
+         "playbackMode": 0, "languages": ["ja", "zh-Hant"], "title": "Valid ADV"},
+        {"id": "10200", "advId": 10200, "manifest": "stories/10200.json", "asset": "adv_script_overlay_10200",
+         "playbackMode": 1, "languages": ["ja", "en"], "title": "Valid Afterlive Overlay"},
+        *[{"advId": aid, "manifest": f"stories/{aid}.json", "playbackMode": 1 if aid >= 20200 else 0, "languages": ["ja"]}
+          for aid in (20001, 20002, 20003, 20201, 20202, 20203)],
+    ]
+    origin.put("stories.json", {"format": "ournotes.stories/1", "stories": entries})
+    return {
+        "expected_ready": [10001, 10200],
+        "corrupt_ids": [20001, 20002, 20003, 20201, 20202, 20203],
+        "dead_asset_prefix": f"assets/{dead_sha}",
+        "blob_paths": [stage_path, voice_path, model_tex_path, p0_path, p1_path, host_path, simple_ui_path, fonts_path, lang_path],
+        "bad_sha_path": bad_sha_path,
+        "parts_entry": parts_entry,
+    }
+
+
+class StoryPoolSeedTests(unittest.TestCase):
+    def setUp(self):
+        self._temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._temp.cleanup)
+        self.pool_dir = Path(self._temp.name) / "pool"
+
+    def test_seed_layout_closure_bloat_overlay_and_corrupt_rejection(self):
+        with _MockOrigin() as origin:
+            fixture = _build_fixture(origin)
+            summary = seed_story_pool(origin.root, self.pool_dir, "tw", workers=4)
+
+            self.assertEqual(summary["region"], "tw")
+            self.assertEqual(summary["attempted"], 8)
+            self.assertEqual(summary["ready"], 2)
+            self.assertEqual(summary["failed"], 6)
+            self.assertGreater(summary["blobsWritten"], 0)
+            self.assertEqual({f["advId"] for f in summary["failures"]}, set(fixture["corrupt_ids"]))
+
+            story_pool = self.pool_dir / "story-pool"
+            ready = json.loads((story_pool / "internal" / "pool-ready-tw.json").read_text(encoding="utf-8"))
+            self.assertEqual(ready["format"], POOL_READY_FORMAT)
+            self.assertEqual(ready["region"], "tw")
+            self.assertEqual(ready["count"], 2)
+            self.assertEqual([row["advId"] for row in ready["stories"]], [10001, 10200])
+            overlay_row = next(row for row in ready["stories"] if row["advId"] == 10200)
+            self.assertEqual(overlay_row["playbackMode"], 1)
+            self.assertEqual(overlay_row["asset"], "adv_script_overlay_10200")
+
+            # Internal thin manifests exist ONLY under internal/, never in public dirs.
+            self.assertFalse((story_pool / "stories").exists())
+            for rel in ("pool-ready-tw.json", "manifests/tw/10001.json", "manifests/tw/10200.json"):
+                self.assertTrue((story_pool / "internal" / rel).is_file(), rel)
+            for corrupt_id in fixture["corrupt_ids"]:
+                self.assertFalse((story_pool / "internal" / "manifests" / "tw" / f"{corrupt_id}.json").exists())
+
+            # Model manifest copied atomically under models/.
+            self.assertTrue((story_pool / "models" / "adv_live2d_test.json").is_file())
+
+            # Thin manifest shape, parts preserved, dead/bloat stripped, kind="afterlive" preserved.
+            adv_thin = json.loads((story_pool / "internal" / "manifests" / "tw" / "10001.json").read_text(encoding="utf-8"))
+            self.assertEqual(adv_thin["format"], "ournotes.story-manifest/2")
+            self.assertEqual(adv_thin["root"], "../")
+            self.assertEqual(adv_thin["advId"], 10001)
+            self.assertEqual(adv_thin["asset"], "adv_script_test_10001")
+            self.assertEqual(adv_thin["playbackMode"], 0)
+            self.assertNotIn("bloatDebugDump", adv_thin)
+            for bloat_key in ("sources/foo.json", "story/10001.json", "resources/text.json"):
+                self.assertNotIn(bloat_key, adv_thin["files"])
+            self.assertEqual(adv_thin["files"]["ui/ui.json"]["parts"][0][0:2], fixture["parts_entry"]["parts"][0][0:2])
+            self.assertEqual(len(adv_thin["files"]["ui/ui.json"]["parts"][0]), 4)
+
+            overlay_thin = json.loads((story_pool / "internal" / "manifests" / "tw" / "10200.json").read_text(encoding="utf-8"))
+            self.assertEqual(overlay_thin["playbackMode"], 1)
+            self.assertEqual(overlay_thin["host"], {"kind": "afterlive", "doc": "host/host.json", "ui": "ui/simple/ui.json"})
+
+            # Pool assets only contain verified referenced blobs (no corrupt / bloat / partial temp files).
+            pool_asset_names = {f"assets/{p.name}" for p in (story_pool / "assets").iterdir()}
+            self.assertFalse(any(p.name.startswith(".") and p.suffix == ".tmp" for p in (story_pool / "assets").iterdir()))
+            self.assertEqual(pool_asset_names, set(fixture["blob_paths"]))
+            self.assertNotIn(fixture["bad_sha_path"], pool_asset_names)
+            self.assertFalse(any(p.startswith(fixture["dead_asset_prefix"]) for p in pool_asset_names))
+
+            # Second run idempotent: 0 asset blob re-downloads, all skipped.
+            origin.server.requests.clear()
+            summary2 = seed_story_pool(origin.root, self.pool_dir, "tw", workers=1)
+            valid_urls = {f"{SITE_PREFIX}/{bp}" for bp in fixture["blob_paths"]}
+            redownloaded_valid = [url for url in origin.asset_requests() if url in valid_urls]
+            self.assertEqual(redownloaded_valid, [])
+            self.assertEqual(summary2["blobsWritten"], 0)
+            self.assertGreater(summary2["blobsSkipped"], 0)
+            self.assertEqual(summary2["ready"], 2)
+            self.assertEqual(summary2["failed"], 6)
+
+            # Corrupting a local pool blob gets self-healed with re-verified bytes on next run.
+            victim = story_pool / fixture["blob_paths"][0]
+            victim.write_bytes(b"corrupted-local-copy")
+            summary3 = seed_story_pool(origin.root, self.pool_dir, "tw", workers=1)
+            self.assertEqual(summary3["ready"], 2)
+            self.assertGreaterEqual(summary3["blobsWritten"], 1)
+
+
+class StoryPoolProducerTests(unittest.TestCase):
+    def setUp(self):
+        self._temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._temp.cleanup)
+        self.pool_dir = Path(self._temp.name) / "pool"
+
+    def test_incremental_skip_rebuild_and_failure_preserves_ready(self):
+        with _MockOrigin() as origin:
+            _build_fixture(origin)
+            state_calls: list[int] = []
+
+            def counting_builder(spec, work_dir):
+                state_calls.append(spec["advId"])
+                return origin.root
+
+            specs = [
+                {"advId": 10001, "region": "tw", "clientVersion": "1.0", "resourceSnapshot": "snap-a",
+                 "playbackMode": 0, "sourceRoot": origin.root},
+                {"advId": 10200, "region": "tw", "clientVersion": "1.0", "resourceSnapshot": "snap-a",
+                 "playbackMode": 1, "sourceRoot": origin.root},
+            ]
+
+            s1 = produce_story_pool(specs, self.pool_dir, "tw", builder=counting_builder)
+            self.assertEqual((s1["rebuilt"], s1["skipped"], s1["failed"]), (2, 0, 0))
+            self.assertEqual(sorted(state_calls), [10001, 10200])
+            state_path = self.pool_dir / "story-pool" / "internal" / "producer-state.json"
+            self.assertTrue(state_path.is_file())
+            state1 = json.loads(state_path.read_text(encoding="utf-8"))
+
+            # Unchanged fingerprints: builder never invoked.
+            state_calls.clear()
+            s2 = produce_story_pool(specs, self.pool_dir, "tw", builder=counting_builder)
+            self.assertEqual((s2["rebuilt"], s2["skipped"], s2["failed"]), (0, 2, 0))
+            self.assertEqual(state_calls, [])
+            self.assertTrue(produce_story_pool(specs, self.pool_dir, "tw")["skipped"] == 2)  # default builder path
+
+            # Snapshot change on one story rebuilds only that one.
+            changed = [dict(specs[0], resourceSnapshot="snap-b"), specs[1]]
+            s3 = produce_story_pool(changed, self.pool_dir, "tw", builder=counting_builder)
+            self.assertEqual((s3["rebuilt"], s3["skipped"], s3["failed"]), (1, 1, 0))
+            self.assertEqual(state_calls, [10001])
+
+            # Builder failure on a previously ready story preserves its prior ready entry, manifest and fingerprint.
+            ready_before = (self.pool_dir / "story-pool" / "internal" / "pool-ready-tw.json").read_bytes()
+            manifest_before = (self.pool_dir / "story-pool" / "internal" / "manifests" / "tw" / "10001.json").read_bytes()
+            state_before = json.loads(state_path.read_text(encoding="utf-8"))
+
+            def failing_builder(spec, work_dir):
+                raise RuntimeError("simulated nnnotes build failure")
+
+            broken = [dict(specs[0], resourceSnapshot="snap-c"), specs[1]]
+            s4 = produce_story_pool(broken, self.pool_dir, "tw", builder=failing_builder)
+            self.assertEqual(s4["failed"], 1)
+            self.assertEqual(s4["skipped"], 1)
+            self.assertEqual((self.pool_dir / "story-pool" / "internal" / "pool-ready-tw.json").read_bytes(), ready_before)
+            self.assertEqual((self.pool_dir / "story-pool" / "internal" / "manifests" / "tw" / "10001.json").read_bytes(), manifest_before)
+            self.assertEqual(json.loads(state_path.read_text(encoding="utf-8")), state_before)
+
+            # Bad verification via producer (corrupt source) also keeps prior ready row.
+            origin.put_asset(_blob(b'{"stage":"adv_bkg_01"}', "json", compress=True)[0], b"corrupt-new-wire")
+            failing_verify = [dict(specs[0], resourceSnapshot="snap-d"), specs[1]]
+            # Note: blob already in pool with matching SHA is validly skipped; force brand new blob sha for verify failure.
+            raw_new = b"brand-new-stage-content"
+            new_asset = f"assets/{hashlib.sha256(raw_new).hexdigest()}.json"
+            origin.put("stories/10001.json", {
+                "format": "ournotes.story-manifest/2", "advId": 10001,
+                "files": {"story.json": {"asset": new_asset, "size": len(raw_new) + 10}}, "languages": {},
+            })
+            s5 = produce_story_pool(failing_verify, self.pool_dir, "tw", builder=counting_builder)
+            self.assertEqual(s5["failed"], 1)
+            ready_now = json.loads((self.pool_dir / "story-pool" / "internal" / "pool-ready-tw.json").read_text(encoding="utf-8"))
+            self.assertEqual([row["advId"] for row in ready_now["stories"]], [10001, 10200])
+            self.assertEqual((self.pool_dir / "story-pool" / "internal" / "manifests" / "tw" / "10001.json").read_bytes(), manifest_before)
+
+            # Pre-built local site directory ingestion through default builder adapter.
+            local_site = Path(self._temp.name) / "prebuilt-site"
+            local_site.mkdir(parents=True, exist_ok=True)
+            # Materialize a small local site (10003) on disk to verify local path ingestion.
+            raw_local = b'{"local":true}'
+            local_asset_path, local_desc, _ = _blob(raw_local, "json", compress=True)
+            (local_site / "assets").mkdir(parents=True, exist_ok=True)
+            (local_site / local_asset_path).write_bytes(gzip.compress(raw_local, mtime=0))
+            (local_site / "stories").mkdir(parents=True, exist_ok=True)
+            (local_site / "stories" / "10003.json").write_text(json.dumps({
+                "format": "ournotes.story-manifest/2", "advId": 10003,
+                "files": {"story.json": local_desc}, "languages": {"ja": {"files": {}}},
+            }), encoding="utf-8")
+            s6 = produce_story_pool(
+                [{"advId": 10003, "region": "tw", "clientVersion": "1.0", "resourceSnapshot": "s1",
+                  "playbackMode": 0, "siteDir": str(local_site)}],
+                self.pool_dir, "tw", builder=default_story_builder,
+            )
+            self.assertEqual(s6["failed"], 0)
+            self.assertEqual(s6["rebuilt"], 1)
+
+
+class PoolPushRsyncCmdTests(unittest.TestCase):
+    def test_pool_push_cmd_flags_and_targets(self):
+        cmd = build_pool_push_rsync_cmd(
+            Path("/srv/pool"), "story-pool/assets/", host="109.110.170.39",
+            user="moenotes-assets-deploy", identity="/secrets/deploy.key", known_hosts="/secrets/known_hosts",
+        )
+        self.assertEqual(cmd[0], "rsync")
+        self.assertIn("--ignore-existing", cmd)
+        self.assertIn("--rsync-path=pool-push", cmd)
+        self.assertNotIn("--delete", cmd)
+        self.assertFalse(any(arg.startswith("--delete") for arg in cmd))
+        self.assertNotIn("--exclude", " ".join(cmd))
+        ssh_str = cmd[cmd.index("-e") + 1]
+        self.assertIn("BatchMode=yes", ssh_str)
+        self.assertIn("IdentitiesOnly=yes", ssh_str)
+        self.assertIn("StrictHostKeyChecking=yes", ssh_str)
+        self.assertIn("UserKnownHostsFile=/secrets/known_hosts", ssh_str)
+        self.assertIn("GlobalKnownHostsFile=/dev/null", ssh_str)
+        self.assertIn("/secrets/deploy.key", ssh_str)
+        self.assertIn("moenotes-assets-deploy@109.110.170.39:./story-pool/assets/", cmd[-1])
+        self.assertIn("story-pool/assets", cmd[-2])
+
+        all_cmds = build_pool_push_rsync_commands(
+            Path("/srv/pool"), host="109.110.170.39", identity="key", known_hosts="kh",
+        )
+        self.assertEqual(len(all_cmds), 3)
+        self.assertIn("--ignore-existing", all_cmds[0])
+        self.assertNotIn("--ignore-existing", all_cmds[1])
+        self.assertNotIn("--ignore-existing", all_cmds[2])
+        for one in all_cmds:
+            self.assertIn("--rsync-path=pool-push", one)
+            self.assertFalse(any(arg.startswith("--delete") for arg in one))
+            self.assertTrue(one[-1].endswith(":./story-pool/" + one[-1].split(":./story-pool/")[1]))
+
+        with self.assertRaises(Exception):
+            build_pool_push_rsync_cmd(Path("/srv/pool"), "../escape", host="109.110.170.39")
+
+
+if __name__ == "__main__":
+    unittest.main()
