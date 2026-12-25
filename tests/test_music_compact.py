@@ -424,6 +424,58 @@ class CompactPublicationAndSiteTests(unittest.TestCase):
         self.assertTrue((legacy_dir / "music/zh-tw/music-data.json.br").is_file())
         self.assertTrue((legacy_dir / "music/zh-tw/archive/m1").is_dir())
 
+    def test_compact_only_site_mode_omits_legacy_music_data_links(self):
+        compact = self.attach_compact()
+        pub = ScorePublication(self.store)
+        scope = pub.languages[LANGUAGE]
+
+        # Cache key distinguishes the switch, and the default keeps legacy music-data links.
+        dual_bundle = music_site.site_music_bundle(pub, Publication(self.store), LANGUAGE, "c" * 64)
+        compact_bundle = music_site.site_music_bundle(pub, Publication(self.store), LANGUAGE, "c" * 64,
+                                                     include_legacy_music_data=False)
+        self.assertIn(f"music/{LANGUAGE}/music-data.json", dual_bundle["links"])
+        self.assertNotIn(f"music/{LANGUAGE}/music-data.json", compact_bundle["links"])
+        self.assertEqual(compact_bundle["links"], {k: v for k, v in dual_bundle["links"].items()
+                                                 if not k.endswith("/music-data.json")})
+
+        from updater import release
+        release.publish(self.store)
+        link_out = self.output.parent / "compact-links"
+        link_marker = site.publish(self.root, link_out, link_manifest=True, music_site_mode="compact-only")
+        links = json.loads((link_out / site.LINKS_FILE).read_bytes())["links"]
+        prefix = f"{link_marker['siteRoot']}/"
+        music_links = {k[len(prefix):] for k in links if k.startswith(f"{prefix}music/")}
+        self.assertFalse(any(k.endswith("music-data.json") for k in music_links), music_links)
+        self.assertFalse(any(k.endswith((".br", ".gz")) for k in music_links), music_links)
+        self.assertIn(f"music/shared/music-facts-{compact['facts']['sha256']}.json", music_links)
+        self.assertIn(f"music/shared/music-metrics-{compact['metrics']['sha256']}.json", music_links)
+        self.assertIn(f"music/shared/music-master-{compact['master']['sha256']}.json", music_links)
+        replay_links = {k for k in music_links if k.startswith(f"music/{LANGUAGE}/replay/")}
+        expected_replay = {k for k in dual_bundle["links"] if k.startswith(f"music/{LANGUAGE}/replay/")}
+        # Fixture has 3 metadata refs; full recipes also link the 6 replay engine files (9 total).
+        self.assertEqual(replay_links, expected_replay)
+        self.assertTrue(replay_links)
+        self.assertFalse(any(k.endswith("build.json") for k in music_links))
+        physical_music = sorted(p.relative_to(link_out / link_marker["siteRoot"]).as_posix()
+                                for p in (link_out / link_marker["siteRoot"] / "music").rglob("*") if p.is_file())
+        self.assertEqual(physical_music, [f"music/{LANGUAGE}/build.json"])
+
+        # Full-copy compact-only site also contains no music-data or .br/.gz files.
+        full_out = self.output.parent / "compact-full"
+        full_marker = site.publish(self.root, full_out, music_site_mode="compact-only")
+        version_dir = full_out / full_marker["siteRoot"]
+        full_music = [p.relative_to(version_dir).as_posix() for p in (version_dir / "music").rglob("*") if p.is_file()]
+        self.assertIn(f"music/{LANGUAGE}/build.json", full_music)
+        self.assertFalse(any(k.endswith(("music-data.json", ".br", ".gz")) for k in full_music), full_music)
+        self.assertTrue(any(k.startswith(f"music/{LANGUAGE}/replay/") for k in full_music))
+
+        # Internal ScorePublication checkpoint document and validators remain intact.
+        checkpoint = json.loads(pub.load(scope["document"]["file"]))
+        self.assertTrue(checkpoint["songs"])
+        pub.validate({LANGUAGE: scope}, verify=True, changed=False)
+        build_doc = json.loads((version_dir / "music" / LANGUAGE / "build.json").read_bytes())
+        self.assertEqual(build_doc["sha256"], scope["document"]["file"]["sha256"])
+
 
 if __name__ == "__main__":
     unittest.main()

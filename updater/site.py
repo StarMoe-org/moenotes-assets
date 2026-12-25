@@ -339,7 +339,7 @@ def asset_release_manifest(scores):
 
 def publish(store, output, *, player=None, link_manifest=False, omit_index_hashes=False, released_stories=None,
             music_site_mode="dual"):
-    if music_site_mode not in ("dual", "legacy"):
+    if music_site_mode not in ("dual", "compact-only", "legacy"):
         raise ValueError(f"Unknown music_site_mode: {music_site_mode}")
     if not store.is_dir() or store.resolve().is_relative_to(output.resolve()) or output.resolve().is_relative_to(store.resolve()):
         raise ValueError("Expected an existing store and an independent output directory")
@@ -378,8 +378,9 @@ def publish(store, output, *, player=None, link_manifest=False, omit_index_hashe
             continue
         music[language] = f"music/{language}"
         servers.setdefault(region, music[language])
-        if music_site_mode == "dual":
-            bundle = site_music_bundle(scores, jackets, language, root, verify_blobs=verify_blobs)
+        if music_site_mode in ("dual", "compact-only"):
+            bundle = site_music_bundle(scores, jackets, language, root, verify_blobs=verify_blobs,
+                                       include_legacy_music_data=(music_site_mode != "compact-only"))
             for name, ref in bundle["links"].items():
                 if name in paths and paths[name] != ref:
                     raise IntegrityError(f"Conflicting release path: {name}")
@@ -468,9 +469,14 @@ def main():
                         help="Omit the bulky per-path files hash table from versions/<hash>/index.json")
     parser.add_argument("--released-stories", type=Path,
                         help="Whitelist of released story script assets (moenotes.released-stories/1)")
-    parser.add_argument("--music-site-mode", choices=("dual", "legacy"), default="dual",
-                        help="dual: CAS-linked music contracts + 9-file replay links (default); legacy: old outputs() data copy")
+    parser.add_argument("--music-site-mode", choices=("dual", "compact-only", "legacy"), default="dual",
+                        help="dual: CAS-linked music contracts + legacy music-data + 9-file replay links (default); "
+                             "compact-only: omit legacy music-data site links; legacy: old outputs() data copy")
+    parser.add_argument("--omit-legacy-music-data", action="store_true",
+                        help="Alias for --music-site-mode compact-only")
     args = parser.parse_args()
+    if args.omit_legacy_music_data:
+        args.music_site_mode = "compact-only"
     try:
         released = load_released_stories(args.released_stories) if args.released_stories is not None else None
         print(json.dumps(publish(args.store, args.output, player=args.player, link_manifest=args.link_manifest,

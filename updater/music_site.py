@@ -198,7 +198,8 @@ def _runtime_refs(record):
             if not name.startswith("charts/") and not name.endswith((".gz", ".br"))}
 
 
-def site_music_bundle(scores, jackets, language, root_revision, *, verify_blobs=False):
+def site_music_bundle(scores, jackets, language, root_revision, *, verify_blobs=False,
+                      include_legacy_music_data=True):
     """CAS-linked music bundle for ``updater.site`` (no physical copies of replay/music-data/jackets).
 
     Returns ``{"links": {relative_path: store_blob_ref}, "data": {music/<lang>/build.json: bytes}, "marker": ...}``.
@@ -206,7 +207,8 @@ def site_music_bundle(scores, jackets, language, root_revision, *, verify_blobs=
     hard links via ``links.json`` (or copy them through in full-copy mode).  ``build.json`` stays tiny and
     carries relative pointers to the shared compact contracts when the score scope published them.
     """
-    cache_key = (scores.revision, jackets.revision, language, root_revision, bool(verify_blobs))
+    cache_key = (scores.revision, jackets.revision, language, root_revision, bool(verify_blobs),
+                 bool(include_legacy_music_data))
     cached = _BUNDLE_CACHE.get(cache_key)
     if cached is not None:
         return dict(links=dict(cached["links"]), data=dict(cached["data"]), marker=json.loads(json.dumps(cached["marker"])))
@@ -226,7 +228,8 @@ def site_music_bundle(scores, jackets, language, root_revision, *, verify_blobs=
     links = {}
     for name, ref in _runtime_refs(record).items():
         links[f"music/{language}/{prefix}{name}"] = ref
-    links[f"music/{language}/{FILE}"] = record["file"]
+    if include_legacy_music_data:
+        links[f"music/{language}/{FILE}"] = record["file"]
 
     pointers = {}
     compact = scope.get("compact")
