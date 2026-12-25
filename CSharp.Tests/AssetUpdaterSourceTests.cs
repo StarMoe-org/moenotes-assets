@@ -292,6 +292,14 @@ public class AssetUpdaterSourceTests
     }
 
     [Fact]
+    public void SkipStoryCatalogPlanVersionInvalidatesLegacyDeferredInventories()
+    {
+        Assert.Equal("assets-catalog-plan/2", AssetService.CatalogPlanVersion(skipStories: false));
+        Assert.StartsWith("assets-catalog-plan/2-no-story/", AssetService.CatalogPlanVersion(skipStories: true));
+        Assert.NotEqual("assets-catalog-plan/2-no-story/2", AssetService.CatalogPlanVersion(skipStories: true));
+    }
+
+    [Fact]
     public async Task OfflineStoryTextTablesAreExemptOnlyForTextAssets()
     {
         const string text = "UnityEngine.TextAsset", mono = "UnityEngine.MonoBehaviour";

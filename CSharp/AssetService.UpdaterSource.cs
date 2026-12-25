@@ -182,7 +182,7 @@ public sealed partial class AssetService
                         {
                             "assets" when converter == "cri" => Crypto.Identity("assets-plan/1", conversion!, request.Prefix!, Json.Write(selected), Worker.MovieProfile),
                             "assets" => Crypto.Identity("assets-plan/1", conversion!, request.Prefix!, Json.Write(selected)),
-                            "catalog" => Crypto.Identity(request.SkipStories ? "assets-catalog-plan/2-no-story/2" : "assets-catalog-plan/2",
+                            "catalog" => Crypto.Identity(CatalogPlanVersion(request.SkipStories),
                                 Worker.MovieProfile, AssetConversion(scope, "cri")),
                             "bgm" => Crypto.Identity("bgm-plan/1", AcbProfile, Json.Write(selected)),
                             "scores" => "score-plan/1",
@@ -560,6 +560,11 @@ public sealed partial class AssetService
         RegexOptions.CultureInvariant);
 
     internal static bool StoryTextTableKey(string key) => StoryTextTableRegex.IsMatch(key);
+
+    // Bump the no-story revision whenever deferral rules change so prior inventories with a matching
+    // remote catalog hash cannot be reused via `unchanged` and fail the new audit rules.
+    internal static string CatalogPlanVersion(bool skipStories) =>
+        skipStories ? "assets-catalog-plan/2-no-story/3" : "assets-catalog-plan/2";
 
     internal (CatalogInventory Inventory, CatalogAssetGroup[] Groups) DescribeCatalogAssets(Snapshot snapshot, Catalog catalog, bool skipStories = false)
     {
