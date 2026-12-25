@@ -1,12 +1,13 @@
 """Export one immutable asset and music site from the active publication root."""
 import argparse
 import json
+import re
 import sys
 from collections import defaultdict
 from pathlib import Path, PurePosixPath
 
 from . import companions, player_site
-from .assets import check_output
+from .assets import check_output, is_story_text_table_key
 from .music_site import MARKER, immutable, outputs
 from .pipeline import SOURCES
 from .publication import ROOT, IntegrityError, digest, encode, object_key, root_collections, root_pointer
@@ -15,6 +16,9 @@ from .storage import Conflict, LocalStore, _validate_key
 
 
 FORMAT = "moenotes.site/1"
+RELEASED_STORIES_FORMAT = "moenotes.released-stories/1"
+RELEASED_STORY_REGIONS = ("tw", "jp", "en", "kr")
+_RELEASED_ASSET_RE = re.compile(r"[A-Za-z0-9_]+")
 LINKS_FILE = "links.json"
 LINKS_FORMAT = "moenotes.site-links/1"
 LOCALES = [locale for region, locale in SOURCES.values()]
@@ -165,10 +169,49 @@ def _browser_v2_documents(language, region, locale, snapshot, entries, prefix):
     return catalog_v2, documents
 
 
-def routes(publications):
+def _validate_released_stories(doc):
+    if not isinstance(doc, dict) or doc.get("format") != RELEASED_STORIES_FORMAT:
+        raise IntegrityError("Invalid released stories whitelist format")
+    by_region = doc.get("byRegion")
+    if not isinstance(by_region, dict) or not set(RELEASED_STORY_REGIONS).issubset(by_region):
+        raise IntegrityError("Released stories whitelist is missing required regions")
+    for entry in by_region.values():
+        if not isinstance(entry, dict) or not isinstance(entry.get("assets"), list):
+            raise IntegrityError("Invalid released stories region entry")
+        if any(not isinstance(asset, str) or not _RELEASED_ASSET_RE.fullmatch(asset) for asset in entry["assets"]):
+            raise IntegrityError("Invalid released story asset name")
+    return doc
+
+
+def load_released_stories(path):
+    try:
+        doc = json.loads(Path(path).read_bytes().decode("utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError) as error:
+        raise IntegrityError("Cannot read released stories whitelist") from error
+    return _validate_released_stories(doc)
+
+
+def _story_table_filter(released_stories):
+    if released_stories is None:
+        return None
+    _validate_released_stories(released_stories)
+    return {region: set(entry["assets"]) for region, entry in released_stories["byRegion"].items()}
+
+
+def _story_table_allowed(key, region, allowed_by_region):
+    if not is_story_text_table_key(key):
+        return True
+    if allowed_by_region is None or region not in allowed_by_region:
+        return False
+    asset = key.rsplit("/", 1)[-1].rsplit("-", 1)[0]
+    return asset in allowed_by_region[region]
+
+
+def routes(publications, *, released_stories=None):
     files = {}
     spellings = {}
     shared = {}
+    allowed_tables = _story_table_filter(released_stories)
 
     def add(path, ref):
         _validate_key(path)
@@ -184,6 +227,8 @@ def routes(publications):
             region, locale = SOURCES[language]
             prefix = "" if region == "tw" else region + "/"
             for key, entry in scope["entries"].items():
+                if not _story_table_allowed(key, region, allowed_tables):
+                    continue
                 if pub.collection == "assets":
                     asset, converter = entry, entry["converter"]
                 else:
@@ -212,8 +257,9 @@ def routes(publications):
     return files
 
 
-def browser_documents(publications):
+def browser_documents(publications, *, released_stories=None):
     """Build immutable source and catalog indexes for the static browser client."""
+    allowed_tables = _story_table_filter(released_stories)
     by_collection = {publication.collection: publication for publication in publications}
     languages = sorted(by_collection["scores"].languages)
     sources, documents = [], {}
@@ -240,6 +286,8 @@ def browser_documents(publications):
                     resource_type = "image" if collection == "jackets" else "text"
                 if not isinstance(key, str) or not isinstance(resource_type, str) or not isinstance(asset.get("files"), dict):
                     raise IntegrityError("Invalid browser catalog asset record")
+                if not _story_table_allowed(key, region, allowed_tables):
+                    continue
                 inputs = asset.get("inputs", [])
                 if not isinstance(inputs, list):
                     raise IntegrityError("Invalid browser catalog dependencies")
@@ -288,7 +336,7 @@ def asset_release_manifest(scores):
     return {"regions": regions, "pending": {}}
 
 
-def publish(store, output, *, player=None, link_manifest=False, omit_index_hashes=False):
+def publish(store, output, *, player=None, link_manifest=False, omit_index_hashes=False, released_stories=None):
     if not store.is_dir() or store.resolve().is_relative_to(output.resolve()) or output.resolve().is_relative_to(store.resolve()):
         raise ValueError("Expected an existing store and an independent output directory")
     if player is not None and (player.resolve().is_relative_to(output.resolve()) or output.resolve().is_relative_to(player.resolve())):
@@ -317,7 +365,7 @@ def publish(store, output, *, player=None, link_manifest=False, omit_index_hashe
     if not scores.languages or scores.languages.keys() != jackets.languages.keys():
         raise IntegrityError("Expected matching music languages")
     validate_assets(scores, pubs.get("assets"), verify_blobs=verify_blobs)
-    paths = routes(pubs.values())
+    paths = routes(pubs.values(), released_stories=released_stories)
     music = {}
     servers = {}
     data = {}
@@ -328,7 +376,7 @@ def publish(store, output, *, player=None, link_manifest=False, omit_index_hashe
         music[language] = f"music/{language}"
         servers.setdefault(region, music[language])
         data.update({f"{music[language]}/{name}": value for name, value in files.items()})
-    data.update(browser_documents(pubs.values()))
+    data.update(browser_documents(pubs.values(), released_stories=released_stories))
     data["versions/current_version.json"] = encode(asset_release_manifest(scores))
     hashes = {name: ref["sha256"] for name, ref in paths.items()}
     hashes.update({name: digest(value) for name, value in data.items()})
@@ -406,10 +454,13 @@ def main():
                         help="Emit links.json referencing store/ blobs instead of copying large blobs into output")
     parser.add_argument("--omit-site-index-hashes", action="store_true",
                         help="Omit the bulky per-path files hash table from versions/<hash>/index.json")
+    parser.add_argument("--released-stories", type=Path,
+                        help="Whitelist of released story script assets (moenotes.released-stories/1)")
     args = parser.parse_args()
     try:
+        released = load_released_stories(args.released_stories) if args.released_stories is not None else None
         print(json.dumps(publish(args.store, args.output, player=args.player, link_manifest=args.link_manifest,
-                                 omit_index_hashes=args.omit_site_index_hashes),
+                                 omit_index_hashes=args.omit_site_index_hashes, released_stories=released),
                          sort_keys=True))
     except Exception as error:
         print(f"Site export aborted ({type(error).__name__}): {error}", file=sys.stderr)

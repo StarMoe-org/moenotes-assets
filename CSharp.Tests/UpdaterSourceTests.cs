@@ -290,6 +290,26 @@ public class UpdaterSourceTests(ITestOutputHelper log)
         Assert.Equal(block, File.ReadAllBytes(Path.Combine(withTexture.Output, astc.Name)));
     }
 
+    [Fact]
+    public async Task StoryTextTablesEnterTextQueueWhileOtherStoryKeysStayDeferred()
+    {
+        const string text = "UnityEngine.TextAsset";
+        var tables = new[] { "Episode", "Text", "Sound", "SoundCueSheet", "Video" }
+            .Select(suffix => $"Adv/Episode/adv_script_x_01/adv_script_x_01-{suffix}").ToArray();
+        string[] otherStory = ["Adv/Episode/adv_script_x_01/adv_script_x_01", "Adv/Stage/stage_1/stage_1", "Cri/Sound/adv_se_1"];
+        var sources = tables.Select((key, i) => (key, $"table{i}.bundle", text))
+            .Concat(otherStory.Select((key, i) => (key, $"other{i}.bundle", text))).ToArray();
+        var catalog = Catalog.Parse(Fixture.CatalogAssets(1, 1,
+            sources.Select(s => (s.Item1, s.Item2, s.Item3)).ToArray()));
+        using var dir = new TempDirectory();
+        await using var service = new AssetService(new Config { DataDir = dir.Path, CdnRoot = "https://cdn.invalid" });
+        var snapshot = new Snapshot("fixture", "catalog", "tw", "zh-Hans", "v1", "https://cdn.invalid", "hash", 1);
+        var (inventory, groups) = service.DescribeCatalogAssets(snapshot, catalog, skipStories: true);
+        Assert.Equal(otherStory.Order(StringComparer.Ordinal), inventory.SkippedKeys["story_deferred"]);
+        Assert.Equal(tables.Order(StringComparer.Ordinal),
+            groups.Single(g => g.Converter == "text").Items.Select(i => i.Key).Order(StringComparer.Ordinal));
+    }
+
     [PythonFact]
     public Task SharedTextureSurvivesAnEmptyRunner() => ReplayJacket(TextureTests.CheckerTexture(), false);
 

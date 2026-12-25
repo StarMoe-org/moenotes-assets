@@ -275,7 +275,7 @@ public class AssetUpdaterSourceTests
     {
         const string audio = "CriWare.Assets.CriAtomAcbAsset", movie = "CriWare.Assets.CriManaUsmAsset";
         const string text = "UnityEngine.TextAsset", image = "UnityEngine.Texture2D";
-        string[] deferred = ["Adv/Episode/demo/demo-Text", "Cri/Sound/adv_voice_demo", "Cri/Sound/Adv_Script_anotherstory",
+        string[] deferred = ["Adv/Episode/demo/demo", "Cri/Sound/adv_voice_demo", "Cri/Sound/Adv_Script_anotherstory",
             "Cri/Video/adv/clip/movie", "UI/Prefab/Parts/Adv/Talk/image", "EmbCommon/Adv/image", "EmbUI/Prefab/Parts/Adv/Talk/image",
             "cri_assets_cri/sound/adv_voice_demo_digest", "cri_assets_cri/video/adv/clip_digest"];
         string[] retained = ["Cri/Sound/Bgm", "Cri/Sound/Se", "Cri/Video/live/movie", "Character/Live2D/character/texture",
@@ -289,6 +289,51 @@ public class AssetUpdaterSourceTests
         Assert.Equal(deferred.Order(StringComparer.Ordinal), inventory.SkippedKeys["story_deferred"]);
         Assert.Equal(retained.Order(StringComparer.Ordinal), groups.SelectMany(g => g.Items).Select(item => item.Key).Order(StringComparer.Ordinal));
         Assert.Equal(deferred.Length + retained.Length, inventory.CatalogKeys);
+    }
+
+    [Fact]
+    public async Task OfflineStoryTextTablesAreExemptOnlyForTextAssets()
+    {
+        const string text = "UnityEngine.TextAsset", mono = "UnityEngine.MonoBehaviour";
+        string[] tables = new[] { "Episode", "Text", "Sound", "SoundCueSheet", "Video" }
+            .Select(suffix => $"Adv/Episode/adv_script_demo_001/adv_script_demo_001-{suffix}").ToArray();
+        string[] deferred = [
+            "Adv/Episode/adv_script_demo_001/adv_script_demo_001",
+            "Adv/Episode/other_tex/other_tex-Text",
+            "Adv/Episode/other_image/other_image-Episode",
+            "Adv/Stage/adv_stage_001/adv_stage_001-Text",
+            "Adv/Episode/adv_script_demo_001/adv_script_demo_001-EpisodeExtra",
+            "Adv/Episode/adv_script_demo_001/sub/adv_script_demo_001-Text",
+            "Cri/Sound/adv_voice_demo"
+        ];
+        string[] deferredTypes = [text, "UnityEngine.Texture2D", "UnityEngine.Texture2D", text, text, text, "CriWare.Assets.CriAtomAcbAsset"];
+        string[] monoKeys = ["Adv/Episode/mono_only/mono_only", "Adv/Episode/mono_name/mono_name-Text"];
+        var assets = tables.Select(key => (key, $"{key[4..].Replace('/', '_')}.bundle", text))
+            .Concat(deferred.Select((key, i) => (key, $"deferred{i}.bundle", deferredTypes[i])))
+            .Concat(monoKeys.Select((key, i) => (key, $"mono{i}.bundle", mono))).ToArray();
+        var catalog = Catalog.Parse(Fixture.CatalogAssets(1, 1, assets));
+        using var dir = new TempDirectory();
+        await using var service = new AssetService(new Config { DataDir = dir.Path, CdnRoot = Sample.CdnRoot });
+
+        var (inventory, groups) = service.DescribeCatalogAssets(Sample, catalog, skipStories: true);
+        Assert.Equal(tables.Length + deferred.Length + monoKeys.Length, inventory.CatalogKeys);
+        Assert.Equal(deferred.Order(StringComparer.Ordinal), inventory.SkippedKeys["story_deferred"]);
+        Assert.Equal(monoKeys.Order(StringComparer.Ordinal), inventory.SkippedKeys["unsupported_type"].Order(StringComparer.Ordinal));
+        Assert.Equal(tables.Order(StringComparer.Ordinal),
+            groups.Where(g => g.Converter == "text").SelectMany(g => g.Items).Select(i => i.Key).Order(StringComparer.Ordinal));
+        Assert.DoesNotContain(groups, g => g.Converter != "text");
+        Assert.All(tables, key => Assert.Equal(text, inventory.Types[key]));
+
+        // Without skipStories every entry is planned and nothing is story_deferred.
+        var (fullInventory, fullGroups) = service.DescribeCatalogAssets(Sample, catalog, skipStories: false);
+        Assert.False(fullInventory.SkippedKeys.ContainsKey("story_deferred"));
+        Assert.Equal(tables.Length + deferred.Length + monoKeys.Length, fullGroups.SelectMany(g => g.Items).Count() + fullInventory.DelegatedKeys.Values.Sum(l => l.Count) + fullInventory.SkippedKeys.Values.Sum(l => l.Count));
+        Assert.True(fullInventory.SkippedKeys["unsupported_type"].Count >= monoKeys.Length);
+
+        Assert.True(AssetService.StoryTextTableKey(tables[0]));
+        Assert.False(AssetService.StoryTextTableKey("Adv/Episode/a/a-Text\n"));
+        Assert.False(AssetService.StoryTextTableKey("Adv/Episode/a-b/a-b-Text"));
+        Assert.False(AssetService.StoryTextTableKey("Adv/Episode/a/a"));
     }
 
     [Fact]

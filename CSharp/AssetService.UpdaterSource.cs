@@ -555,6 +555,12 @@ public sealed partial class AssetService
         || key.StartsWith("cri_assets_cri/sound/adv_", StringComparison.OrdinalIgnoreCase)
         || key.StartsWith("cri_assets_cri/video/adv/", StringComparison.OrdinalIgnoreCase);
 
+    private static readonly Regex StoryTextTableRegex = new(
+        @"\AAdv/Episode/[A-Za-z0-9_]+/[A-Za-z0-9_]+-(Episode|Text|Sound|SoundCueSheet|Video)\z",
+        RegexOptions.CultureInvariant);
+
+    internal static bool StoryTextTableKey(string key) => StoryTextTableRegex.IsMatch(key);
+
     internal (CatalogInventory Inventory, CatalogAssetGroup[] Groups) DescribeCatalogAssets(Snapshot snapshot, Catalog catalog, bool skipStories = false)
     {
         var keys = ExportSelection.UniqueKeys(catalog, catalog.Keys.Keys);
@@ -586,7 +592,9 @@ public sealed partial class AssetService
                 reason = "unsafe_key";
             }
             types.Add(auditKey, type);
-            if (reason is null && skipStories && StoryCatalogKey(key)) reason = "story_deferred";
+            if (reason is null && skipStories && StoryCatalogKey(key)
+                && !(type == "UnityEngine.TextAsset" && StoryTextTableKey(key)))
+                reason = "story_deferred";
             if (reason != null)
             {
                 (skipped.TryGetValue(reason, out var list) ? list : skipped[reason] = []).Add(auditKey);

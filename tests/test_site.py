@@ -16,6 +16,31 @@ from updater.scores import ScorePublication
 from updater.storage import Conflict, LocalStore, _validate_key
 
 
+_DEFAULT = object()
+
+
+def released(*assets, **overrides):
+    regions = {}
+    for region in ("tw", "jp", "en", "kr"):
+        names = overrides.get(region, list(assets))
+        regions[region] = {"advIds": [10001], "assets": sorted(set(names))}
+    return {"format": "moenotes.released-stories/1", "generatedAt": "2026-01-01T00:00:00.000Z", "byRegion": regions}
+
+
+def story_table_pubs(keys):
+    scopes = {}
+    for language in site.SOURCES:
+        entries = {}
+        for key in keys:
+            name = key.rsplit("/", 1)[-1] + ".json"
+            ref = dict(sha256=digest(f"{language}:{key}".encode()), bytes=16, media_type="application/json")
+            entries[key] = dict(key=key, converter="text", files={name: ref}, inputs=[])
+        scopes[language] = dict(source=dict(resource_version="1", snapshot=f"snap-{language}"), entries=entries)
+    scores_languages = {lang: dict(source=scope["source"], entries={}) for lang, scope in scopes.items()}
+    return [SimpleNamespace(collection="assets", languages=scopes),
+            SimpleNamespace(collection="scores", languages=scores_languages)]
+
+
 def sample(language, key, name, data, converter="text"):
     media = {"text": "application/json", "image": "image/png", "audio": "audio/mp4",
              "cri": "video/mp4"}[converter]
@@ -33,7 +58,12 @@ class RouteTests(unittest.TestCase):
                                           (JACKET, "cover 1_0.png", "image"), ("Cri/Sound/song", "song.m4a", "audio"),
                                           ("Cri/Video/song", "song.mp4", "cri")]:
                 pubs.append(sample(language, key, name, language.encode(), converter))
-        paths = site.routes(reversed(pubs))
+        # Without a whitelist, Adv/Episode text tables fail closed even though scores/jackets still publish.
+        closed_paths = site.routes(reversed(pubs))
+        self.assertFalse(any("Adv/Episode/" in path for path in closed_paths))
+        self.assertIn(f"zh-Hans/{SCORE}/0001_00.json", closed_paths)
+
+        paths = site.routes(reversed(pubs), released_stories=released("demo"))
         for lang, prefix in [("zh-cn", "zh-Hans"), ("zh-tw", "zh-Hant"), ("ja-jp", "jp/ja"),
                              ("en-us", "en/en"), ("ko-kr", "kr/ko")]:
             for name in [f"{lang}/{JACKET}/cover 1_0.png", f"{prefix}/{script}/demo-Text.json",
@@ -88,8 +118,9 @@ class SiteTests(unittest.TestCase):
     def stage(self, pub, scope):
         pub.activate(pub.stage({LANGUAGE: scope}))
 
-    def export(self):
-        return site.publish(self.root, self.output)
+    def export(self, released_stories=_DEFAULT):
+        whitelist = released("demo") if released_stories is _DEFAULT else released_stories
+        return site.publish(self.root, self.output, released_stories=whitelist)
 
     def test_exports_static_browser_source_and_catalog_indexes(self):
         key = "Adv/Episode/demo/demo-Text"
@@ -731,3 +762,196 @@ class BrowserCatalogV2Tests(unittest.TestCase):
         row_reloc, _ = site._browser_v2_file("clip.m4a", dict(bytes=10, media_type="audio/mp4", sha256="a" * 64),
                                             "tw/zh-Hans/Other/clip.m4a", "zh-Hans/Key/clip.m4a")
         self.assertEqual(row_reloc, ["clip.m4a", 10, None, "tw/zh-Hans/Other/clip.m4a"])
+
+
+class StoryTableReleaseTests(unittest.TestCase):
+    TABLES = ("Episode", "Text", "Sound", "SoundCueSheet", "Video")
+
+    def keys_for(self, asset):
+        return [f"Adv/Episode/{asset}/{asset}-{table}" for table in self.TABLES]
+
+    def test_routes_and_browser_v1_v2_fail_closed_and_filter_by_region(self):
+        tw_only, both, secret = "adv_script_tw_only_01", "adv_script_both_01", "adv_script_unreleased_secret_01"
+        pubs = story_table_pubs(self.keys_for(tw_only) + self.keys_for(both) + self.keys_for(secret))
+
+        closed_routes = site.routes(pubs)
+        self.assertFalse(any("Adv/Episode/" in path for path in closed_routes))
+        closed_docs = site.browser_documents(pubs)
+        for name, blob in closed_docs.items():
+            if name.startswith("browser/"):
+                for token in (tw_only, both, secret):
+                    self.assertNotIn(token.encode(), blob, name)
+
+        wl = released(tw=[tw_only, both], jp=[both], en=[], kr=[])
+        paths = site.routes(pubs, released_stories=wl)
+        for asset in (tw_only, both):
+            for table in self.TABLES:
+                for locale in ("zh-Hans", "zh-Hant"):
+                    expected = f"{locale}/Adv/Episode/{asset}/{asset}-{table}/{asset}-{table}.json"
+                    self.assertIn(expected, paths)
+        self.assertIn(f"jp/ja/Adv/Episode/{both}/{both}-Text/{both}-Text.json", paths)
+        self.assertFalse(any(path.startswith(("jp/ja/Adv/Episode/adv_script_tw_only_01",
+                                              "en/en/Adv/Episode", "kr/ko/Adv/Episode", "tw/",
+                                              "en/zh-Hans/Adv/Episode")) for path in paths))
+        self.assertFalse(any(secret in path for path in paths))
+
+        docs = site.browser_documents(pubs, released_stories=wl)
+        index = json.loads(docs["browser/index.json"])
+        for source in index["sources"]:
+            region = source["region"]
+            lang_docs = [source["path"], source["catalogV2"]["tree"], source["catalogV2"]["keys"],
+                         *source["catalogV2"]["shards"].values(), *source["catalogV2"]["shas"].values()]
+            joined = b"".join(docs[p] for p in lang_docs)
+            self.assertNotIn(secret.encode(), joined, region)
+            v1_keys = {item["key"] for item in json.loads(docs[source["path"]])["entries"]}
+            v2_keys = {row[0] for row in json.loads(docs[source["catalogV2"]["keys"]])["entries"]}
+            self.assertEqual(v1_keys, v2_keys)
+            tree = json.loads(docs[source["catalogV2"]["tree"]])
+            dir_names = " ".join(row[0] for row in tree["dirs"])
+            self.assertNotIn(secret, dir_names)
+            if region == "tw":
+                expected = set(self.keys_for(tw_only) + self.keys_for(both))
+                self.assertIn(tw_only, joined.decode())
+            elif region == "jp":
+                expected = set(self.keys_for(both))
+                self.assertNotIn(tw_only, joined.decode("utf-8"))
+            else:
+                expected = set()
+                self.assertNotIn(tw_only, joined.decode("utf-8"))
+                self.assertNotIn(both, joined.decode("utf-8"))
+            self.assertEqual(v1_keys, expected)
+            prefix = "" if region == "tw" else region + "/"
+            for key in v1_keys:
+                self.assertIn(f"{prefix}{source['locale']}/{key}/{key.rsplit('/', 1)[-1]}.json",
+                              [f["path"] for e in json.loads(docs[source["path"]])["entries"] if e["key"] == key
+                               for f in e["files"]])
+
+    def test_no_shared_fanout_across_locales_for_text_tables(self):
+        asset = "adv_script_single_locale"
+        key = f"Adv/Episode/{asset}/{asset}-Text"
+        all_pubs = story_table_pubs([key])
+        zh_cn_scope = all_pubs[0].languages["zh-cn"]
+        one_pub = [SimpleNamespace(collection="assets", languages={"zh-cn": zh_cn_scope})]
+        paths = site.routes(one_pub, released_stories=released(tw=[asset], jp=[], en=[], kr=[]))
+        self.assertEqual(list(paths), [f"zh-Hans/{key}/{asset}-Text.json"])
+
+    def test_story_table_routes_match_frontend_script_table_urls(self):
+        asset = "adv_script_mygo_001_1_01"
+        for table in self.TABLES:
+            key = f"Adv/Episode/{asset}/{asset}-{table}"
+            paths = site.routes(story_table_pubs([key]), released_stories=released(asset))
+            expected = {
+                "zh-cn": f"zh-Hans/{key}/{asset}-{table}.json",
+                "zh-tw": f"zh-Hant/{key}/{asset}-{table}.json",
+                "ja-jp": f"jp/ja/{key}/{asset}-{table}.json",
+                "en-us": f"en/en/{key}/{asset}-{table}.json",
+                "ko-kr": f"kr/ko/{key}/{asset}-{table}.json",
+            }
+            self.assertEqual(set(paths), set(expected.values()))
+            for relative in expected.values():
+                self.assertEqual(paths[relative]["media_type"], "application/json")
+
+    def test_load_released_stories_validation(self):
+        base = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        good = base / "good.json"
+        good.write_text(json.dumps(released("adv_script_ok_1")), encoding="utf-8")
+        loaded = site.load_released_stories(good)
+        self.assertEqual(loaded["byRegion"]["tw"]["assets"], ["adv_script_ok_1"])
+
+        bad_docs = [
+            {},
+            dict(released("a"), format="moenotes.released-stories/0"),
+            {"format": site.RELEASED_STORIES_FORMAT, "byRegion": {"tw": {"assets": []}}},
+        ]
+        wrong_type = released("a")
+        wrong_type["byRegion"]["tw"]["assets"] = "not-a-list"
+        bad_docs.append(wrong_type)
+        for bad_asset in ("", "../escape", "dir/name", "name.json", "has space", "dash-name", 123, None):
+            doc = released("ok")
+            doc["byRegion"]["jp"]["assets"] = [bad_asset]
+            bad_docs.append(doc)
+        for i, doc in enumerate(bad_docs):
+            path = base / f"bad-{i}.json"
+            path.write_text(json.dumps(doc), encoding="utf-8")
+            with self.subTest(doc=doc), self.assertRaises(IntegrityError):
+                site.load_released_stories(path)
+        broken = base / "broken.json"
+        broken.write_text("{not json", encoding="utf-8")
+        with self.assertRaises(IntegrityError):
+            site.load_released_stories(broken)
+        with self.assertRaises(IntegrityError):
+            site.load_released_stories(base / "missing.json")
+        with self.assertRaises(IntegrityError):
+            site.routes([], released_stories={"format": "wrong", "byRegion": {}})
+
+
+class StoryTablePublishTests(unittest.TestCase):
+    def setUp(self):
+        base = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.root, self.output = base / "store", base / "site"
+        self.store = LocalStore(self.root)
+        scores, self.jackets = snapshot(self.store)
+        self.stage(ScorePublication(self.store), scores)
+        self.stage(Publication(self.store), self.jackets)
+        self.pub = AssetPublication(self.store)
+        self.entries = {}
+        for asset in ("adv_script_pub_ok", "adv_script_pub_secret"):
+            key = f"Adv/Episode/{asset}/{asset}-Text"
+            ref = self.pub.blob(b'{"_allData":[]}', "application/json")
+            self.entries[key] = dict(key=key, converter="text", files={f"{asset}-Text.json": ref})
+        self.stage(self.pub, dict(source=self.jackets["source"], entries=self.entries,
+                                 groups=[dict(converter="text", prefix="Adv/", keys=list(self.entries))]))
+        release.publish(self.store)
+
+    def stage(self, pub, scope):
+        pub.activate(pub.stage({"zh-tw": scope}))
+
+    def assert_public_leak_free(self, site_root, allow_ok):
+        ok_rel = "zh-Hant/Adv/Episode/adv_script_pub_ok/adv_script_pub_ok-Text/adv_script_pub_ok-Text.json"
+        secret_rel = "zh-Hant/Adv/Episode/adv_script_pub_secret/adv_script_pub_secret-Text/adv_script_pub_secret-Text.json"
+        self.assertEqual((site_root / ok_rel).is_file(), allow_ok)
+        self.assertFalse((site_root / secret_rel).exists())
+        for path in site_root.rglob("browser/*"):
+            if path.is_file():
+                self.assertNotIn(b"adv_script_pub_secret", path.read_bytes(), str(path))
+                if not allow_ok:
+                    self.assertNotIn(b"adv_script_pub_ok", path.read_bytes(), str(path))
+
+    def test_publish_default_fail_closed_and_whitelisted(self):
+        marker = site.publish(self.root, self.output)
+        self.assert_public_leak_free(self.output / marker["siteRoot"], allow_ok=False)
+
+        wl_path = self.output.parent / "released.json"
+        wl_path.write_text(json.dumps(released(tw=["adv_script_pub_ok"])), encoding="utf-8")
+        loaded = site.load_released_stories(wl_path)
+        out2 = self.output.parent / "whitelisted"
+        marker2 = site.publish(self.root, out2, released_stories=loaded)
+        self.assert_public_leak_free(out2 / marker2["siteRoot"], allow_ok=True)
+        index2 = json.loads((out2 / marker2["siteRoot"] / "index.json").read_bytes())
+        self.assertIn("zh-Hant/Adv/Episode/adv_script_pub_ok/adv_script_pub_ok-Text/adv_script_pub_ok-Text.json",
+                      index2["files"])
+
+    def test_cli_released_stories_flag_end_to_end(self):
+        wl_path = self.output.parent / "cli-released.json"
+        wl_path.write_text(json.dumps(released(tw=["adv_script_pub_ok"])), encoding="utf-8")
+        cli_out = self.output.parent / "cli-out"
+        argv = ["updater.site", "--store", str(self.root), "--output", str(cli_out),
+                "--released-stories", str(wl_path)]
+        with patch("sys.argv", argv):
+            self.assertEqual(site.main(), 0)
+        marker = json.loads((cli_out / "build.json").read_bytes())
+        self.assert_public_leak_free(cli_out / marker["siteRoot"], allow_ok=True)
+
+        # A corrupted whitelist file aborts the CLI fail-closed and preserves the published marker.
+        before = (cli_out / "build.json").read_bytes()
+        wl_path.write_text('{"format":"wrong","byRegion":{}}', encoding="utf-8")
+        with patch("sys.argv", argv):
+            self.assertEqual(site.main(), 2)
+        self.assertEqual((cli_out / "build.json").read_bytes(), before)
+
+        proc = subprocess.run(
+            [sys.executable, "-B", "-m", "updater.site", "--store", str(self.root), "--output", str(cli_out),
+             "--released-stories", str(wl_path)],
+            capture_output=True, cwd=Path(__file__).resolve().parent.parent)
+        self.assertEqual(proc.returncode, 2)
+        self.assertEqual((cli_out / "build.json").read_bytes(), before)

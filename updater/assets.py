@@ -50,10 +50,26 @@ _SKIP_REASONS = {"ambiguous_key", "unsafe_key", "local_dependency", "unsupported
 _STORY_DEFERRED = "story_deferred"
 
 
-def _story_key(key):
+def _story_media_key(key):
     return (key.startswith(("Adv/", "UI/Prefab/Parts/Adv/Talk/", "EmbUI/Prefab/Parts/Adv/Talk/", "EmbCommon/Adv/"))
             or key.lower().startswith(("cri/sound/adv_", "cri/video/adv/", "cri_assets_cri/sound/adv_",
                                        "cri_assets_cri/video/adv/")))
+
+
+def _story_key(key):
+    return _story_media_key(key)
+
+
+_STORY_TEXT_TABLE_RE = re.compile(r"Adv/Episode/[A-Za-z0-9_]+/[A-Za-z0-9_]+-(?:Episode|Text|Sound|SoundCueSheet|Video)")
+
+
+def is_story_text_table_key(key):
+    return isinstance(key, str) and _STORY_TEXT_TABLE_RE.fullmatch(key) is not None
+
+
+def is_story_text_table(key, resource_type=None):
+    return (is_story_text_table_key(key)
+            and (resource_type is None or resource_type == "UnityEngine.TextAsset"))
 
 
 _SPECIALISTS = {
@@ -118,7 +134,8 @@ def check_inventory(inventory, asset_count, *, expected=None, require_audit=Fals
                     raise IntegrityError("Invalid catalog specialist assignment")
                 if category == "unsafe_key" and not re.fullmatch("redacted-[0-9a-f]{64}", key):
                     raise IntegrityError("Unredacted unsafe catalog key")
-                if category == _STORY_DEFERRED and not _story_key(key):
+                if category == _STORY_DEFERRED and (not _story_media_key(key)
+                                                   or is_story_text_table(key, types[key])):
                     raise IntegrityError("Unexpected key in deferred story inventory")
     if expected is not None and remaining != expected.keys():
         raise IntegrityError("Catalog inventory does not match asset keys")
@@ -335,7 +352,9 @@ class CatalogAssetUpdater(AssetUpdater):
 
     @staticmethod
     def check_story_policy(inventory, entries, skip_stories):
-        if skip_stories and any(_story_key(key) for key in entries):
+        types = inventory.get("types", {})
+        if skip_stories and any(_story_media_key(key) and not is_story_text_table(key, types.get(key))
+                               for key in entries):
             raise IntegrityError("Story key in non-story catalog plan")
         if not skip_stories and inventory["skipped"].get(_STORY_DEFERRED):
             raise IntegrityError("Unexpected story deferral in full catalog plan")

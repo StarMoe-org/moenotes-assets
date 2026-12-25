@@ -6,7 +6,8 @@ from contextlib import redirect_stderr
 from pathlib import Path
 from unittest.mock import patch
 
-from updater.assets import AssetPublication, AssetUpdater, CatalogAssetUpdater, check_inventory, check_output, selection
+from updater.assets import (AssetPublication, AssetUpdater, CatalogAssetUpdater, check_inventory, check_output,
+                            is_story_text_table, is_story_text_table_key, selection)
 from updater.pipeline import SOURCES
 from updater.publication import IntegrityError, digest, encode, object_key
 from updater.source import SourceError
@@ -50,6 +51,9 @@ class CatalogMedia:
     key = "Text/catalog"
     score = "Live/MusicScore/sample"
 
+    story = "Adv/Episode/demo/demo-Text"
+    story_mono = "Adv/Episode/demo/demo"
+
     def __init__(self):
         self.content = {self.key: b'{"catalog":true}'}
         self.probe = digest(b"catalog-probe")
@@ -57,8 +61,7 @@ class CatalogMedia:
         self.work = []
         self.errors = {}
         self.batches = []
-
-    story = "Adv/Episode/demo/demo-Text"
+        self.non_exempt_story = {self.story_mono: "UnityEngine.MonoBehaviour"}
 
     def plan_catalog(self, region, locale, known, *, skip_stories=False):
         metadata_region = "hk-tw-mo" if region == "tw" else region
@@ -70,11 +73,14 @@ class CatalogMedia:
             sha = digest(data)
             items.append(dict(key=key, converter="text", profile="text-profile",
                               identity=digest(encode([key, sha])), dependencies=[sha]))
-        deferred = {"story_deferred": [self.story]} if skip_stories else {}
+        deferred = {"story_deferred": sorted(self.non_exempt_story)} if skip_stories else {}
         skipped = {reason: len(keys) for reason, keys in deferred.items()}
         total = len(items) + 1 + sum(skipped.values())
         types = dict.fromkeys([*self.content, self.score, *(key for keys in deferred.values() for key in keys)],
                               "UnityEngine.TextAsset")
+        for key, resource_type in self.non_exempt_story.items():
+            if key in types:
+                types[key] = resource_type
         inventory = dict(catalog_keys=total + self.mismatch, assets=len(items), converters={"text": len(items)},
                          delegated={"jackets": 0, "scores": 1}, skipped=skipped,
                          delegated_keys={"jackets": [], "scores": [self.score]}, skipped_keys=deferred, types=types)
@@ -224,7 +230,7 @@ class AssetTests(unittest.TestCase):
         self.assertEqual(set(publication.languages), {"zh-cn"})
         scope = publication.languages["zh-cn"]
         self.assertEqual(set(scope["entries"]), source.content.keys() - {unsupported})
-        self.assertEqual(scope["inventory"]["skipped_keys"]["story_deferred"], [source.story])
+        self.assertEqual(scope["inventory"]["skipped_keys"]["story_deferred"], [source.story_mono])
         self.assertEqual(run()["catalog_batches"], 0)
 
     def test_rejects_ordinary_audio_marked_as_deferred_story(self):
@@ -232,10 +238,58 @@ class AssetTests(unittest.TestCase):
         plan = source.plan_catalog("tw", "zh-Hans", None, skip_stories=True)
         inventory = plan["inventory"]
         inventory["skipped_keys"]["story_deferred"] = ["Cri/Sound/Bgm"]
-        inventory["types"].pop(source.story)
+        inventory["types"].pop(source.story_mono)
         inventory["types"]["Cri/Sound/Bgm"] = "CriWare.Assets.CriAtomAcbAsset"
         with self.assertRaisesRegex(IntegrityError, "Unexpected key in deferred story inventory"):
             CatalogAssetUpdater.check_plan(plan, skip_stories=True)
+
+    def test_story_text_table_key_rules(self):
+        base = "Adv/Episode/adv_script_demo_01/adv_script_demo_01"
+        for suffix in ("Episode", "Text", "Sound", "SoundCueSheet", "Video"):
+            key = f"{base}-{suffix}"
+            self.assertTrue(is_story_text_table_key(key))
+            self.assertTrue(is_story_text_table(key, "UnityEngine.TextAsset"))
+            self.assertTrue(is_story_text_table(key))
+            self.assertFalse(is_story_text_table(key, "UnityEngine.MonoBehaviour"))
+        for bad in (base, f"{base}-TextExtra", "Adv/Stage/stage/stage-Text", "Adv/Episode/a/b/c-Text",
+                    "Adv/Episode/a-b/a-b-Text", base + "-text", base + "-Text\n", 123, None):
+            self.assertFalse(is_story_text_table_key(bad), bad)
+
+    def test_story_text_tables_skip_deferral_and_convert_as_text(self):
+        source = CatalogMedia()
+        asset = "adv_script_demo_01"
+        tables = [f"Adv/Episode/{asset}/{asset}-{suffix}"
+                  for suffix in ("Episode", "Text", "Sound", "SoundCueSheet", "Video")]
+        for key in tables:
+            source.content[key] = b'{"_allData":[]}'
+        source.non_exempt_story.update({
+            f"Adv/Episode/{asset}_mono/{asset}_mono-Text": "UnityEngine.MonoBehaviour",
+            "Adv/Stage/stage_01/stage_01-Text": "UnityEngine.TextAsset",
+            "Adv/Episode/other/other": "UnityEngine.MonoBehaviour",
+        })
+        report = CatalogAssetUpdater(self.store, verify=True, skip_stories=True).run(source, ["zh-cn"])
+        scope = AssetPublication(self.store).languages["zh-cn"]
+        for key in tables:
+            self.assertEqual(scope["entries"][key]["converter"], "text")
+            self.assertNotIn(key, scope["inventory"]["skipped_keys"]["story_deferred"])
+            self.assertIn(key, source.work)
+        deferred = scope["inventory"]["skipped_keys"]["story_deferred"]
+        self.assertEqual(deferred, sorted(source.non_exempt_story))
+        self.assertEqual(report["catalog_skip_story_deferred"], len(source.non_exempt_story))
+
+        # A forged plan that defers a TextAsset story table or extracts a MonoBehaviour story key fails audit.
+        plan = source.plan_catalog("tw", "zh-Hans", None, skip_stories=True)
+        inventory = plan["inventory"]
+        mono_deferred = inventory["skipped_keys"]["story_deferred"]
+        n = len(mono_deferred)
+        forged_inventory = dict(inventory, assets=inventory["assets"] - 1, converters={"text": inventory["assets"] - 1},
+                                skipped={"story_deferred": n + 1},
+                                skipped_keys={"story_deferred": mono_deferred + [tables[0]]})
+        with self.assertRaisesRegex(IntegrityError, "Unexpected key in deferred story inventory"):
+            check_inventory(forged_inventory, inventory["assets"] - 1, expected=None, require_audit=True)
+        with self.assertRaisesRegex(IntegrityError, "Story key in non-story catalog plan"):
+            CatalogAssetUpdater.check_story_policy(inventory, {source.story_mono: "text"}, True)
+        CatalogAssetUpdater.check_story_policy(inventory, {tables[0]: "text"}, True)
 
     def test_strict_selection(self):
         for rows in ([], ROWS * 2, [("other", "X/", "X/a")], [("text", "X/", "X/../b")], [("text", "X/", "Y/b")]):
