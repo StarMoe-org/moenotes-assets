@@ -589,6 +589,8 @@ public sealed partial class AssetService
         return output;
     }
 
+    private const long StorySiteAssetBudget = 8L << 30;
+
     internal static PlayerStorySiteResult WriteProductionStories(string root, IReadOnlyList<PlayerStoryDocument> documents,
         IReadOnlyList<PlayerModel> models, IReadOnlyList<PlayerModel>? japaneseStoryModels = null)
     {
@@ -613,7 +615,10 @@ public sealed partial class AssetService
                     ["charts"] = new JsonArray()
                 }));
             }
-            var writer = new AdvStory.SiteWriter(siteRoot);
+            // SiteWriter's default limit bounds one story store; a batch regional site accumulates many unique
+            // episode audio/resource blobs under content-addressed assets/. Per-blob/read bounds stay at limit
+            // while the regional cumulative budget scales for story batches (companions enforces its own caps).
+            var writer = new AdvStory.SiteWriter(siteRoot, totalLimit: StorySiteAssetBudget);
             var regionModels = region == "jp"
                 ? models.Where(model => model.Source.Region == "jp").Concat(japaneseStoryModels ?? [])
                 : models.Where(model => model.Source.Region != "jp");
@@ -761,6 +766,7 @@ public sealed partial class AssetService
             };
             File.WriteAllBytes(Path.Combine(siteRoot, "stories.json"), AdvStory.CanonicalJson(index));
             VerifyProductionStorySite(siteRoot, writer, indexRows, regionStoryModels);
+            Console.Error.WriteLine($"[player] story-site region={region} stories={indexRows.Count} asset_bytes={writer.TotalBytes}");
             allIndexRows += indexRows.Count;
         }
         Require(allIndexRows > 0, "No production story manifests");

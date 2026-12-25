@@ -234,12 +234,15 @@ public static partial class AdvStory
     {
         public string Root { get; }
         readonly long limit;
+        readonly long totalLimit;
         readonly Dictionary<string, long> used = new(StringComparer.Ordinal);
         long total;
-        public SiteWriter(string root, long limit = 512L << 20)
+        public long TotalBytes => total;
+        public SiteWriter(string root, long limit = 512L << 20, long? totalLimit = null)
         {
-            Require(!string.IsNullOrWhiteSpace(root) && limit > 0, "Invalid story store");
-            Root = Path.GetFullPath(root); this.limit = limit;
+            Require(!string.IsNullOrWhiteSpace(root) && limit > 0 && (totalLimit == null || totalLimit >= limit),
+                "Invalid story store");
+            Root = Path.GetFullPath(root); this.limit = limit; this.totalLimit = totalLimit ?? limit;
         }
         public PyObject Put(string path, byte[] data)
         {
@@ -249,7 +252,8 @@ public static partial class AdvStory
             Require(extension.Length <= 16 && extension.All(char.IsAsciiLetterOrDigit), "Invalid story asset extension");
             var hash = Convert.ToHexStringLower(SHA256.HashData(data));
             var relative = $"assets/{hash}.{extension}";
-            if (!used.ContainsKey(relative)) Require(data.LongLength <= limit - total, "Story output budget");
+            if (!used.ContainsKey(relative))
+                Require(data.LongLength <= limit && data.LongLength <= totalLimit - total, "Story output budget");
             var target = Local(relative);
             var matches = false;
             if (File.Exists(target))

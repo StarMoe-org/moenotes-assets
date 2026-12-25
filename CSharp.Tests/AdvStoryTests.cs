@@ -224,6 +224,34 @@ public sealed class AdvStoryTests
     }
 
     [Fact]
+    public void SiteWriterSeparatesPerBlobLimitFromCumulativeTotalBudget()
+    {
+        using var temp = new TempDirectory();
+        Assert.Throws<InvalidDataException>(() => new AdvStory.SiteWriter(temp.Path, limit: 100, totalLimit: 50));
+        var writer = new AdvStory.SiteWriter(temp.Path, limit: 3000, totalLimit: 4096);
+        var a = new byte[2000];
+        var b = Enumerable.Repeat((byte)1, 1800).ToArray();
+        var c = Enumerable.Repeat((byte)2, 300).ToArray();
+        var first = writer.Put("a.bin", a);
+        Assert.Equal(2000L, writer.TotalBytes);
+        _ = writer.Put("alias.bin", a);
+        Assert.Equal(2000L, writer.TotalBytes);
+        _ = writer.Put("b.bin", b);
+        Assert.Equal(3800L, writer.TotalBytes);
+
+        var budgetError = Assert.Throws<InvalidDataException>(() => writer.Put("c.bin", c));
+        Assert.Equal("Story output budget", budgetError.Message);
+        Assert.Equal(3800L, writer.TotalBytes);
+        Assert.False(File.Exists(Path.Combine(temp.Path, "assets",
+            Convert.ToHexStringLower(SHA256.HashData(c)) + ".bin")));
+        Assert.Throws<InvalidDataException>(() => writer.Put("per-blob.bin", new byte[3001]));
+        Assert.Equal(3800L, writer.TotalBytes);
+
+        Assert.Throws<InvalidDataException>(() => writer.Read(new PyObject { ["asset"] = first["asset"], ["size"] = 3001L }));
+        Assert.Equal(a, writer.Read(first));
+    }
+
+    [Fact]
     public void ParseBuildsEpisodeWithDocumentAndManifestIsDeterministic()
     {
         using var temp = new TempDirectory();
