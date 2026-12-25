@@ -113,6 +113,10 @@ class SiteTests(unittest.TestCase):
         self.assertEqual(row["dependencies"], ["bundle/one"])
         self.assertEqual(row["files"][0]["path"], f"zh-Hant/{key}/demo-Text.json")
         self.assertEqual(row["files"][0]["sha256"], ref["sha256"])
+        catalog_v2 = source["catalogV2"]
+        for doc_path in [catalog_v2["tree"], catalog_v2["keys"], *catalog_v2["shards"].values(), *catalog_v2["shas"].values()]:
+            self.assertTrue((root / doc_path).is_file(), doc_path)
+            self.assertIn(doc_path, json.loads((root / "index.json").read_bytes())["files"])
         self.assertIn("browser/index.json", json.loads((root / "index.json").read_bytes())["files"])
         self.assertIn("versions/current_version.json", json.loads((root / "index.json").read_bytes())["files"])
         current = json.loads((root / "versions/current_version.json").read_bytes())
@@ -567,3 +571,163 @@ class SiteTests(unittest.TestCase):
         self.assertEqual(links_doc["format"], site.LINKS_FORMAT)
         self.assertGreater(len(links_doc["links"]), 0)
         self.assertTrue((delta_out / marker["siteRoot"] / "browser" / "index.json").is_file())
+
+
+
+class BrowserCatalogV2Tests(unittest.TestCase):
+    def build_documents(self, per_language=180, heavy=False):
+        import re
+        self.path_re = re.compile(r"^[A-Za-z0-9_.\-/]+$")
+        all_languages = {}
+        for language, (region, locale) in sorted(site.SOURCES.items()):
+            count = per_language * (8 if heavy and language == "zh-cn" else 1)
+            entries = {}
+            for i in range(count):
+                key = f"Category{i % 9}/Group{i % 23}/item_{i:05d}_with_a_long_identifier_suffix"
+                deps = [f"{(i + k) % 41:064x}" for k in range(3)]
+                files = {}
+                for name, media in [
+                    (f"tex_{i}.png", "image/png"), (f"tex_{i}.webp", "image/webp"),
+                    (f"score_{i}.sus", "text/plain; charset=utf-8"), (f"data_{i}.json", "application/json"),
+                    (f"voice_{i}.m4a", "audio/mp4"), (f"movie_{i}.mp4", "video/mp4"),
+                    (f"cue_{i}.acb", "application/x-cri-acb"), (f"raw_{i}.bin", "application/octet-stream"),
+                    (f"custom_{i}.json", "application/x-custom+json"),
+                ]:
+                    payload = f"{language}:{key}:{name}".encode()
+                    files[name] = dict(sha256=digest(payload), bytes=len(payload), media_type=media)
+                entries[key] = dict(key=key, converter="text", files=files, inputs=[dict(id=d) for d in deps])
+            source = dict(resource_version="2026-1", snapshot=f"{language}:snapshot")
+            all_languages[language] = {"source": source, "entries": entries}
+        scores_languages = {lang: {"source": scope["source"], "entries": {}}
+                            for lang, scope in all_languages.items()}
+        pubs = [SimpleNamespace(collection="assets", languages=all_languages),
+                SimpleNamespace(collection="scores", languages=scores_languages)]
+        return site.browser_documents(pubs)
+
+    def check_reconstruction(self, docs, shard_limit):
+        index = json.loads(docs["browser/index.json"])
+        self.assertEqual(index["format"], "moenotes.browser/1")
+        self.assertEqual(len(index["sources"]), 5)
+        for source in index["sources"]:
+            language, region, locale = source["language"], source["region"], source["locale"]
+            self.assertEqual(source["path"], f"browser/{language}.json")
+            self.assertIn(source["path"], docs)
+            v1 = json.loads(docs[source["path"]])
+            self.assertEqual(v1["format"], "moenotes.browser-catalog/1")
+            cv2 = source["catalogV2"]
+            self.assertEqual(cv2["format"], "moenotes.browser-catalog/2")
+            for p in [cv2["tree"], cv2["keys"], *cv2["shards"].values(), *cv2["shas"].values()]:
+                self.assertRegex(p, self.path_re)
+                self.assertNotIn("..", p)
+                self.assertIn(p, docs)
+
+            tree = json.loads(docs[cv2["tree"]])
+            self.assertEqual(tree["format"], "moenotes.browser-tree/2")
+            self.assertEqual((tree["region"], tree["language"], tree["locale"], tree["snapshot"]),
+                             (region, language, locale, source["snapshot"]))
+            keys_doc = json.loads(docs[cv2["keys"]])
+            self.assertEqual(keys_doc["format"], "moenotes.browser-keys/2")
+
+            self.assertEqual(set(cv2["shards"]), set(cv2["shas"]))
+            bucket_ids = sorted(cv2["shards"], key=lambda b: int(b))
+            self.assertEqual(bucket_ids, [f"{i:02d}" for i in range(len(bucket_ids))])
+
+            reconstructed = []
+            dir_direct = {}
+            total_files = declared_bytes = 0
+            all_deps = set()
+            expected_keys = []
+            for b_idx, bid in enumerate(bucket_ids):
+                shard_bytes = docs[cv2["shards"][bid]]
+                self.assertLessEqual(len(shard_bytes), shard_limit)
+                shard = json.loads(shard_bytes)
+                self.assertEqual(shard["format"], "moenotes.browser-shard/2")
+                sha_table = json.loads(docs[cv2["shas"][bid]])
+                self.assertIsInstance(sha_table, list)
+                self.assertEqual(len(sha_table), len(shard["entries"]))
+                for row_idx, (key, type_idx, dep_idxs, file_rows) in enumerate(shard["entries"]):
+                    expected_keys.append([key, b_idx])
+                    self.assertEqual(len(sha_table[row_idx]), len(file_rows))
+                    deps_unique = sorted({shard["dependencies"][i] for i in dep_idxs})
+                    out_files = []
+                    for f_idx, frow in enumerate(file_rows):
+                        self.assertIn(len(frow), (2, 3, 4))
+                        name, size = frow[0], frow[1]
+                        media = frow[2] if len(frow) >= 3 and frow[2] is not None else (
+                            site.BROWSER_V2_MEDIA_TYPES["." + name.rsplit(".", 1)[-1].lower()])
+                        canonical = f"{'' if region == 'tw' else region + '/'}{locale}/{key}/{name}"
+                        full_path = frow[3] if len(frow) == 4 else canonical
+                        self.assertEqual(full_path, canonical)
+                        out_files.append(dict(name=name, path=full_path, bytes=size,
+                                              sha256=sha_table[row_idx][f_idx], media_type=media))
+                    all_deps.update(deps_unique)
+                    total_files += len(out_files)
+                    declared_bytes += sum(f["bytes"] for f in out_files)
+                    for f in out_files:
+                        d = f"{key}/{f['name']}".rsplit("/", 1)[0]
+                        dir_direct[d] = dir_direct.get(d, 0) + 1
+                    reconstructed.append(dict(key=key, type=shard["types"][type_idx],
+                                              dependencies=deps_unique, files=out_files))
+            self.assertEqual(reconstructed, v1["entries"])
+            self.assertEqual(tree["stats"], dict(bundles=len(all_deps), assets=total_files,
+                                                 files=total_files, declared_bytes=declared_bytes))
+            self.assertEqual(keys_doc["entries"], expected_keys)
+            self.assertEqual(set(keys_doc["bundles"].keys()), all_deps)
+            for dep, bucket_indices in keys_doc["bundles"].items():
+                self.assertEqual(bucket_indices, sorted(set(bucket_indices)))
+                self.assertTrue(all(0 <= i < len(bucket_ids) for i in bucket_indices))
+            dirs_map = {row[0]: row for row in tree["dirs"]}
+            self.assertIn("", dirs_map)
+            self.assertEqual(dirs_map[""][2], total_files)
+            for d, count in dir_direct.items():
+                self.assertEqual(dirs_map[d][1], count)
+                self.assertTrue(dirs_map[d][3])
+
+            first_file = reconstructed[0]["files"][0]["path"]
+            expected_prefix = f"{'' if region == 'tw' else region + '/'}{locale}/"
+            self.assertTrue(first_file.startswith(expected_prefix), first_file)
+            self.assertNotIn(f"/{language}/", first_file)
+            if language == "zh-cn":
+                self.assertTrue(first_file.startswith("zh-Hans/"))
+            elif language == "zh-tw":
+                self.assertTrue(first_file.startswith("zh-Hant/"))
+            elif language == "ja-jp":
+                self.assertTrue(first_file.startswith("jp/ja/"))
+            elif language == "en-us":
+                self.assertTrue(first_file.startswith("en/en/"))
+            elif language == "ko-kr":
+                self.assertTrue(first_file.startswith("kr/ko/"))
+        return index
+
+    def test_v2_dual_track_reconstructs_v1_across_all_languages(self):
+        docs = self.build_documents(per_language=2200, heavy=True)
+        index = self.check_reconstruction(docs, 512 * 1024)
+        zh_cn = self.asserted_source(index["sources"], "zh-cn")
+        self.assertGreater(len(zh_cn["catalogV2"]["shards"]), 3)
+
+    @staticmethod
+    def asserted_source(sources, language):
+        return next(source for source in sources if source["language"] == language)
+
+    def test_v2_tiny_bucket_budget_splits_deterministically_and_overrides_stay_lossless(self):
+        docs_a = self.build_documents(per_language=30)
+        with patch.object(site, "BROWSER_V2_SHARD_BYTES", 2048):
+            docs = self.build_documents(per_language=30)
+            self.check_reconstruction(docs, 2048)
+        with patch.object(site, "BROWSER_V2_SHARD_BYTES", 2048):
+            docs_again = self.build_documents(per_language=30)
+        self.assertEqual(json.loads(docs_a["browser/index.json"])["sources"][0]["catalogV2"]["format"],
+                         "moenotes.browser-catalog/2")
+        for bid, path in json.loads(docs["browser/index.json"])["sources"][0]["catalogV2"]["shards"].items():
+            self.assertEqual(docs[path], docs_again[path], f"non-deterministic shard {bid}")
+
+        row_file, sha = site._browser_v2_file("clip.m4a", dict(bytes=10, media_type="audio/custom", sha256="a" * 64),
+                                             "tw/zh-Hans/Other/clip.m4a", "zh-Hans/Key/clip.m4a")
+        self.assertEqual(row_file, ["clip.m4a", 10, "audio/custom", "tw/zh-Hans/Other/clip.m4a"])
+        self.assertEqual(sha, "a" * 64)
+        row_std, _ = site._browser_v2_file("clip.m4a", dict(bytes=10, media_type="audio/mp4", sha256="a" * 64),
+                                          "zh-Hans/Key/clip.m4a", "zh-Hans/Key/clip.m4a")
+        self.assertEqual(row_std, ["clip.m4a", 10])
+        row_reloc, _ = site._browser_v2_file("clip.m4a", dict(bytes=10, media_type="audio/mp4", sha256="a" * 64),
+                                            "tw/zh-Hans/Other/clip.m4a", "zh-Hans/Key/clip.m4a")
+        self.assertEqual(row_reloc, ["clip.m4a", 10, None, "tw/zh-Hans/Other/clip.m4a"])

@@ -2,7 +2,8 @@
 import argparse
 import json
 import sys
-from pathlib import Path
+from collections import defaultdict
+from pathlib import Path, PurePosixPath
 
 from . import companions, player_site
 from .assets import check_output
@@ -17,6 +18,151 @@ FORMAT = "moenotes.site/1"
 LINKS_FILE = "links.json"
 LINKS_FORMAT = "moenotes.site-links/1"
 LOCALES = [locale for region, locale in SOURCES.values()]
+
+# v2 browser catalog: keep every shard's compact JSON at or below this raw byte budget.
+BROWSER_V2_SHARD_BYTES = 512 * 1024
+BROWSER_V2_MEDIA_TYPES = {
+    ".png": "image/png", ".webp": "image/webp", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+    ".json": "application/json", ".m4a": "audio/mp4", ".mp4": "video/mp4", ".webm": "video/webm",
+    ".flac": "audio/flac", ".txt": "text/plain; charset=utf-8", ".sus": "text/plain; charset=utf-8",
+    ".glsl": "text/plain; charset=utf-8", ".acb": "application/x-cri-acb",
+    ".bin": "application/octet-stream", ".wasm": "application/wasm",
+}
+_BROWSER_V2_SHARD_OVERHEAD = len(encode(dict(
+    format="moenotes.browser-shard/2", types=[], dependencies=[], entries=[])))
+
+
+def _browser_bucket_id(index):
+    return f"{index:02d}"
+
+
+def _browser_v2_file(name, ref, full_path, canonical_path):
+    media = ref["media_type"]
+    extra_media = None if BROWSER_V2_MEDIA_TYPES.get(PurePosixPath(name).suffix.lower()) == media else media
+    extra_path = full_path if full_path != canonical_path else None
+    if extra_media is None and extra_path is None:
+        return [name, ref["bytes"]], ref["sha256"]
+    if extra_path is None:
+        return [name, ref["bytes"], extra_media], ref["sha256"]
+    return [name, ref["bytes"], extra_media, extra_path], ref["sha256"]
+
+
+def _new_browser_bucket():
+    return dict(types=[], type_map={}, deps=[], dep_map={}, rows=[], shas=[],
+                size=_BROWSER_V2_SHARD_OVERHEAD)
+
+
+def _plan_browser_entry(bucket, key, resource_type, deps, files):
+    """Pure size/row calculation for placing one entry into a bucket candidate."""
+    types, type_map, dep_table, dep_map = (bucket["types"], bucket["type_map"], bucket["deps"], bucket["dep_map"])
+    type_idx = type_map.get(resource_type, len(types))
+    type_delta = 0 if resource_type in type_map else len(encode(resource_type)) + (1 if types else 0)
+    dep_idxs, new_deps, overlay = [], [], {}
+    for dep in deps:
+        if dep in dep_map:
+            dep_idxs.append(dep_map[dep])
+        elif dep in overlay:
+            dep_idxs.append(overlay[dep])
+        else:
+            overlay[dep] = len(dep_table) + len(new_deps)
+            dep_idxs.append(overlay[dep])
+            new_deps.append(dep)
+    dep_delta = (sum(len(encode(dep)) for dep in new_deps)
+                 + (len(new_deps) if dep_table else max(0, len(new_deps) - 1)))
+    row = [key, type_idx, dep_idxs, files]
+    delta = len(encode(row)) + (1 if bucket["rows"] else 0) + type_delta + dep_delta
+    return dict(type_idx=type_idx, row=row, delta=delta, new_type=resource_type if resource_type not in type_map else None,
+                new_deps=new_deps)
+
+
+def _commit_browser_entry(bucket, plan, shas):
+    if plan["new_type"] is not None:
+        bucket["type_map"][plan["new_type"]] = plan["type_idx"]
+        bucket["types"].append(plan["new_type"])
+    for dep in plan["new_deps"]:
+        bucket["dep_map"][dep] = len(bucket["deps"])
+        bucket["deps"].append(dep)
+    bucket["rows"].append(plan["row"])
+    bucket["shas"].append(shas)
+    bucket["size"] += plan["delta"]
+
+
+def _browser_v2_documents(language, region, locale, snapshot, entries, prefix):
+    """Build tree, keys, bounded shards and lazy sha indexes alongside the v1 catalog."""
+    canonical_prefix = f"{prefix}{locale}/"
+    buckets, entry_buckets, current = [], [], None
+    for entry in entries:
+        files, shas = [], []
+        for item in entry["files"]:
+            row_file, sha = _browser_v2_file(item["name"], item, item["path"],
+                                            f"{canonical_prefix}{entry['key']}/{item['name']}")
+            files.append(row_file)
+            shas.append(sha)
+        plan = _plan_browser_entry(current, entry["key"], entry["type"], entry["dependencies"], files) if current else None
+        if current is None or (current["rows"] and current["size"] + plan["delta"] > BROWSER_V2_SHARD_BYTES):
+            if current is not None:
+                buckets.append(current)
+            current = _new_browser_bucket()
+            plan = _plan_browser_entry(current, entry["key"], entry["type"], entry["dependencies"], files)
+        _commit_browser_entry(current, plan, shas)
+        entry_buckets.append(len(buckets))
+    if current is not None:
+        buckets.append(current)
+
+    bucket_ids = [_browser_bucket_id(i) for i in range(len(buckets))]
+    tree_dirs, dep_buckets = {}, defaultdict(set)
+    total_files, declared_bytes = 0, 0
+    for index, entry in enumerate(entries):
+        b_idx = entry_buckets[index]
+        for dep in entry["dependencies"]:
+            dep_buckets[dep].add(b_idx)
+        for item in entry["files"]:
+            rel_dir = f"{entry['key']}/{item['name']}".rsplit("/", 1)[0]
+            total_files += 1
+            declared_bytes += item["bytes"]
+            if rel_dir not in tree_dirs:
+                tree_dirs[rel_dir] = [0, 0, set()]
+            tree_dirs[rel_dir][0] += 1
+            tree_dirs[rel_dir][2].add(b_idx)
+            cursor = rel_dir
+            while True:
+                if cursor not in tree_dirs:
+                    tree_dirs[cursor] = [0, 0, set()]
+                tree_dirs[cursor][1] += 1
+                if not cursor:
+                    break
+                cursor = cursor.rpartition("/")[0]
+    if "" not in tree_dirs:
+        tree_dirs[""] = [0, 0, set()]
+
+    all_deps = sorted(dep_buckets)
+    stats = dict(bundles=len(all_deps), assets=total_files, files=total_files, declared_bytes=declared_bytes)
+    dirs_rows = [[d, direct, total, [_browser_bucket_id(i) for i in sorted(shards)]]
+                 for d, (direct, total, shards) in sorted(tree_dirs.items())]
+    base = f"browser/{language}"
+    tree_doc = dict(format="moenotes.browser-tree/2", region=region, language=language, locale=locale,
+                    snapshot=snapshot, stats=stats, dirs=dirs_rows)
+    keys_doc = dict(format="moenotes.browser-keys/2",
+                    entries=[[entry["key"], entry_buckets[i]] for i, entry in enumerate(entries)],
+                    bundles={dep: sorted(dep_buckets[dep]) for dep in all_deps})
+
+    documents = {f"{base}/tree.json": encode(tree_doc), f"{base}/keys.json": encode(keys_doc)}
+    shards_paths, shas_paths = {}, {}
+    for i, bucket in enumerate(buckets):
+        bid = bucket_ids[i]
+        shard_path, sha_path = f"{base}/shards/{bid}.json", f"{base}/sha/{bid}.json"
+        shard_doc = dict(format="moenotes.browser-shard/2", types=bucket["types"],
+                         dependencies=bucket["deps"], entries=bucket["rows"])
+        encoded = encode(shard_doc)
+        if len(encoded) != bucket["size"] or (len(encoded) > BROWSER_V2_SHARD_BYTES and len(bucket["rows"]) > 1):
+            raise IntegrityError("Browser shard size mismatch")
+        documents[shard_path] = encoded
+        documents[sha_path] = encode(bucket["shas"])
+        shards_paths[bid] = shard_path
+        shas_paths[bid] = sha_path
+    catalog_v2 = dict(format="moenotes.browser-catalog/2", tree=f"{base}/tree.json", keys=f"{base}/keys.json",
+                      shards=shards_paths, shas=shas_paths)
+    return catalog_v2, documents
 
 
 def routes(publications):
@@ -109,8 +255,10 @@ def browser_documents(publications):
         entries.sort(key=lambda item: item["key"])
         path = f"browser/{language}.json"
         documents[path] = encode(dict(format="moenotes.browser-catalog/1", entries=entries))
+        catalog_v2, v2_documents = _browser_v2_documents(language, region, locale, snapshot, entries, prefix)
+        documents.update(v2_documents)
         sources.append(dict(region=region, locale=locale, language=language, resource_version=resource_version,
-                            snapshot=snapshot, path=path))
+                            snapshot=snapshot, path=path, catalogV2=catalog_v2))
     documents["browser/index.json"] = encode(dict(format="moenotes.browser/1", sources=sources))
     return documents
 
