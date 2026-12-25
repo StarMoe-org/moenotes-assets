@@ -191,15 +191,19 @@ def load_released_stories(path):
     return _validate_released_stories(doc)
 
 
-def _story_table_filter(released_stories):
+def _story_table_filter(released_stories, include_story_tables=False):
+    if include_story_tables and released_stories is not None:
+        raise ValueError("include_story_tables and released_stories are mutually exclusive")
     if released_stories is None:
         return None
     _validate_released_stories(released_stories)
     return {region: set(entry["assets"]) for region, entry in released_stories["byRegion"].items()}
 
 
-def _story_table_allowed(key, region, allowed_by_region):
+def _story_table_allowed(key, region, allowed_by_region, include_story_tables=False):
     if not is_story_text_table_key(key):
+        return True
+    if include_story_tables:
         return True
     if allowed_by_region is None or region not in allowed_by_region:
         return False
@@ -207,11 +211,11 @@ def _story_table_allowed(key, region, allowed_by_region):
     return asset in allowed_by_region[region]
 
 
-def routes(publications, *, released_stories=None):
+def routes(publications, *, released_stories=None, include_story_tables=False):
     files = {}
     spellings = {}
     shared = {}
-    allowed_tables = _story_table_filter(released_stories)
+    allowed_tables = _story_table_filter(released_stories, include_story_tables)
 
     def add(path, ref):
         _validate_key(path)
@@ -227,7 +231,7 @@ def routes(publications, *, released_stories=None):
             region, locale = SOURCES[language]
             prefix = "" if region == "tw" else region + "/"
             for key, entry in scope["entries"].items():
-                if not _story_table_allowed(key, region, allowed_tables):
+                if not _story_table_allowed(key, region, allowed_tables, include_story_tables):
                     continue
                 if pub.collection == "assets":
                     asset, converter = entry, entry["converter"]
@@ -258,9 +262,9 @@ def routes(publications, *, released_stories=None):
     return files
 
 
-def browser_documents(publications, *, released_stories=None):
+def browser_documents(publications, *, released_stories=None, include_story_tables=False):
     """Build immutable source and catalog indexes for the static browser client."""
-    allowed_tables = _story_table_filter(released_stories)
+    allowed_tables = _story_table_filter(released_stories, include_story_tables)
     by_collection = {publication.collection: publication for publication in publications}
     languages = sorted(by_collection["scores"].languages)
     sources, documents = [], {}
@@ -287,7 +291,7 @@ def browser_documents(publications, *, released_stories=None):
                     resource_type = "image" if collection == "jackets" else "text"
                 if not isinstance(key, str) or not isinstance(resource_type, str) or not isinstance(asset.get("files"), dict):
                     raise IntegrityError("Invalid browser catalog asset record")
-                if not _story_table_allowed(key, region, allowed_tables):
+                if not _story_table_allowed(key, region, allowed_tables, include_story_tables):
                     continue
                 inputs = asset.get("inputs", [])
                 if not isinstance(inputs, list):
@@ -338,7 +342,8 @@ def asset_release_manifest(scores):
 
 
 def publish(store, output, *, player=None, link_manifest=False, omit_index_hashes=False, released_stories=None,
-            music_site_mode="dual"):
+            music_site_mode="dual", include_story_tables=False):
+    _story_table_filter(released_stories, include_story_tables)
     if music_site_mode not in ("dual", "compact-only", "legacy"):
         raise ValueError(f"Unknown music_site_mode: {music_site_mode}")
     if not store.is_dir() or store.resolve().is_relative_to(output.resolve()) or output.resolve().is_relative_to(store.resolve()):
@@ -369,7 +374,7 @@ def publish(store, output, *, player=None, link_manifest=False, omit_index_hashe
     if not scores.languages or scores.languages.keys() != jackets.languages.keys():
         raise IntegrityError("Expected matching music languages")
     validate_assets(scores, pubs.get("assets"), verify_blobs=verify_blobs)
-    paths = routes(pubs.values(), released_stories=released_stories)
+    paths = routes(pubs.values(), released_stories=released_stories, include_story_tables=include_story_tables)
     music = {}
     servers = {}
     data = {}
@@ -389,7 +394,8 @@ def publish(store, output, *, player=None, link_manifest=False, omit_index_hashe
         else:
             _, files = outputs(scores, jackets, language, root, verify_blobs=verify_blobs)
             data.update({f"{music[language]}/{name}": value for name, value in files.items()})
-    data.update(browser_documents(pubs.values(), released_stories=released_stories))
+    data.update(browser_documents(pubs.values(), released_stories=released_stories,
+                                  include_story_tables=include_story_tables))
     data["versions/current_version.json"] = encode(asset_release_manifest(scores))
     hashes = {name: ref["sha256"] for name, ref in paths.items()}
     hashes.update({name: digest(value) for name, value in data.items()})
@@ -469,6 +475,8 @@ def main():
                         help="Omit the bulky per-path files hash table from versions/<hash>/index.json")
     parser.add_argument("--released-stories", type=Path,
                         help="Whitelist of released story script assets (moenotes.released-stories/1)")
+    parser.add_argument("--include-story-tables", action="store_true",
+                        help="Publish all Story TextAsset tables unfiltered (mutually exclusive with --released-stories)")
     parser.add_argument("--music-site-mode", choices=("dual", "compact-only", "legacy"), default="dual",
                         help="dual: CAS-linked music contracts + legacy music-data + 9-file replay links (default); "
                              "compact-only: omit legacy music-data site links; legacy: old outputs() data copy")
@@ -481,7 +489,8 @@ def main():
         released = load_released_stories(args.released_stories) if args.released_stories is not None else None
         print(json.dumps(publish(args.store, args.output, player=args.player, link_manifest=args.link_manifest,
                                  omit_index_hashes=args.omit_site_index_hashes, released_stories=released,
-                                 music_site_mode=args.music_site_mode),
+                                 music_site_mode=args.music_site_mode,
+                                 include_story_tables=args.include_story_tables),
                          sort_keys=True))
     except Exception as error:
         print(f"Site export aborted ({type(error).__name__}): {error}", file=sys.stderr)

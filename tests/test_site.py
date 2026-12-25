@@ -829,6 +829,41 @@ class StoryTableReleaseTests(unittest.TestCase):
                               [f["path"] for e in json.loads(docs[source["path"]])["entries"] if e["key"] == key
                                for f in e["files"]])
 
+    def test_include_story_tables_emits_all_five_tables_in_routes_and_browser_v1_v2(self):
+        asset = "adv_script_all_regions_01"
+        keys = self.keys_for(asset)
+        pubs = story_table_pubs(keys)
+
+        closed = site.routes(pubs, include_story_tables=False)
+        self.assertFalse(any("Adv/Episode/" in path for path in closed))
+
+        paths = site.routes(pubs, include_story_tables=True)
+        self.assertEqual(len(paths), 25)
+        for locale_prefix in ("zh-Hans", "zh-Hant", "jp/ja", "en/en", "kr/ko"):
+            for table in self.TABLES:
+                name = f"{asset}-{table}"
+                self.assertIn(f"{locale_prefix}/Adv/Episode/{asset}/{name}/{name}.json", paths)
+
+        docs = site.browser_documents(pubs, include_story_tables=True)
+        index = json.loads(docs["browser/index.json"])
+        self.assertEqual(len(index["sources"]), 5)
+        for source in index["sources"]:
+            v1_keys = {item["key"] for item in json.loads(docs[source["path"]])["entries"]}
+            v2_keys = {row[0] for row in json.loads(docs[source["catalogV2"]["keys"]])["entries"]}
+            self.assertEqual(v1_keys, set(keys), source["language"])
+            self.assertEqual(v2_keys, set(keys), source["language"])
+            shard_keys = set()
+            for shard_path in source["catalogV2"]["shards"].values():
+                shard_keys.update(row[0] for row in json.loads(docs[shard_path])["entries"])
+            self.assertEqual(shard_keys, set(keys))
+
+        for bad_call in (
+            lambda: site.routes(pubs, released_stories=released(asset), include_story_tables=True),
+            lambda: site.browser_documents(pubs, released_stories=released(asset), include_story_tables=True),
+        ):
+            with self.assertRaises(ValueError):
+                bad_call()
+
     def test_no_shared_fanout_across_locales_for_text_tables(self):
         asset = "adv_script_single_locale"
         key = f"Adv/Episode/{asset}/{asset}-Text"
@@ -933,6 +968,34 @@ class StoryTablePublishTests(unittest.TestCase):
         index2 = json.loads((out2 / marker2["siteRoot"] / "index.json").read_bytes())
         self.assertIn("zh-Hant/Adv/Episode/adv_script_pub_ok/adv_script_pub_ok-Text/adv_script_pub_ok-Text.json",
                       index2["files"])
+
+    def test_include_story_tables_publish_and_cli_end_to_end(self):
+        marker = site.publish(self.root, self.output, include_story_tables=True)
+        site_root = self.output / marker["siteRoot"]
+        for asset in ("adv_script_pub_ok", "adv_script_pub_secret"):
+            rel = f"zh-Hant/Adv/Episode/{asset}/{asset}-Text/{asset}-Text.json"
+            self.assertTrue((site_root / rel).is_file(), rel)
+            catalog = (site_root / "browser/zh-tw.json").read_text(encoding="utf-8")
+            self.assertIn(asset, catalog)
+
+        with self.assertRaises(ValueError):
+            site.publish(self.root, self.output.parent / "never",
+                         released_stories=released("adv_script_pub_ok"), include_story_tables=True)
+
+        wl_path = self.output.parent / "released-both.json"
+        wl_path.write_text(json.dumps(released("adv_script_pub_ok")), encoding="utf-8")
+        cli_out = self.output.parent / "cli-both"
+        with patch("sys.argv", ["updater.site", "--store", str(self.root), "--output", str(cli_out),
+                                "--released-stories", str(wl_path), "--include-story-tables"]):
+            self.assertEqual(site.main(), 2)
+        self.assertFalse((cli_out / "build.json").exists())
+
+        cli_all = self.output.parent / "cli-all"
+        with patch("sys.argv", ["updater.site", "--store", str(self.root), "--output", str(cli_all),
+                                "--include-story-tables"]):
+            self.assertEqual(site.main(), 0)
+        built = json.loads((cli_all / "build.json").read_bytes())["siteRoot"]
+        self.assertTrue((cli_all / built / "zh-Hant/Adv/Episode/adv_script_pub_secret/adv_script_pub_secret-Text/adv_script_pub_secret-Text.json").is_file())
 
     def test_cli_released_stories_flag_end_to_end(self):
         wl_path = self.output.parent / "cli-released.json"
