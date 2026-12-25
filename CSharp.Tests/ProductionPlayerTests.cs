@@ -393,6 +393,121 @@ public sealed partial class ProductionPlayerTests
     }
 
     [Fact]
+    public async Task ProductionStoryAudioWritesAllCueSheetsAndSilencesShardCuesAbsentFromAcb()
+    {
+        var config = new Config();
+        using var dir = new TempDirectory();
+        using var audioDir = new TempDirectory();
+
+        static PyObject CopyRow(PyObject source)
+        {
+            var copy = new PyObject();
+            foreach (var (key, value) in source) copy[key] = value;
+            return copy;
+        }
+
+        async Task<PlayerStoryResourceExport> AudioExport(string sheet, params (string[] Cues, int Freq)[] specs)
+        {
+            var artifacts = new List<PlayerStoryArtifact>();
+            for (var i = 0; i < specs.Length; i++)
+            {
+                var (cueNames, freq) = specs[i];
+                var path = Path.Combine(audioDir.Path, $"{sheet}-{i}.m4a");
+                await Processes.Run(config.Ffmpeg, ["-nostdin", "-hide_banner", "-v", "error", "-xerror", "-y",
+                    "-f", "lavfi", "-i", $"sine=frequency={freq}:sample_rate=48000:duration=0.5",
+                    "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", path], CancellationToken.None);
+                var probe = await CriMedia.Probe(config, path, CancellationToken.None);
+                var bytes = await File.ReadAllBytesAsync(path);
+                var metadata = new { cues = cueNames.Select((name, index) => new { id = (long)index, name }), probe };
+                var artifact = new Artifact($"{i:D5}.m4a", cueNames[0], "audio/mp4", bytes.LongLength,
+                    Convert.ToHexStringLower(SHA256.HashData(bytes)), JsonSerializer.SerializeToElement(metadata, Json.Options));
+                artifacts.Add(new PlayerStoryArtifact(artifact, bytes));
+            }
+            return new PlayerStoryResourceExport(new AdvStory.Resource("audio", "Cri/Sound/" + sheet, true), [.. artifacts]);
+        }
+
+        var plan = Assert.Single(ProductionStories([StorySource("tw", "zh-Hant", 10014)]));
+        var seed = StoryDocument(plan);
+        var voiceSheet = "adv_voice_mygo_001_1_15";
+        var cueSheets = new PyObject
+        {
+            ["21"] = new PyObject { ["_id"] = 21L, ["_cueSheetName"] = voiceSheet },
+            ["22"] = new PyObject { ["_id"] = 22L, ["_cueSheetName"] = "se_common_unused" }
+        };
+        var sounds = new PyObject
+        {
+            ["11"] = new PyObject { ["_id"] = 11L, ["_soundCueSheetID"] = 21L, ["_cueName"] = voiceSheet + "_035" },
+            ["12"] = new PyObject { ["_id"] = 12L, ["_soundCueSheetID"] = 21L, ["_cueName"] = voiceSheet + "_036" },
+            ["13"] = new PyObject { ["_id"] = 13L, ["_soundCueSheetID"] = 21L, ["_cueName"] = voiceSheet + "_099" }
+        };
+        var command = new PyObject();
+        foreach (var (key, value) in seed.Episode.Commands[0]) command[key] = value;
+        command["VoiceIDs"] = new List<object?> { 12L };
+        var episode = seed.Episode with
+        {
+            Commands = [command],
+            Sounds = sounds,
+            Cuesheets = cueSheets,
+            Resources = []
+        };
+        episode = AddStoryAudioResources(episode, key => key.StartsWith("Cri/Sound/", StringComparison.Ordinal));
+        Assert.Equal(2, episode.Resources.Count(r => r.Kind == "audio"));
+
+        var badSheetSound = CopyRow(sounds);
+        badSheetSound["12"] = new PyObject { ["_id"] = 12L, ["_soundCueSheetID"] = 99L, ["_cueName"] = voiceSheet + "_036" };
+        Assert.Throws<InvalidDataException>(() => AddStoryAudioResources(episode with { Sounds = badSheetSound }, _ => true));
+        var unsafeCueSound = CopyRow(sounds);
+        unsafeCueSound["12"] = new PyObject { ["_id"] = 12L, ["_soundCueSheetID"] = 21L, ["_cueName"] = "../escape" };
+        Assert.Throws<InvalidDataException>(() => AddStoryAudioResources(episode with { Sounds = unsafeCueSound }, _ => true));
+        var duplicateSheetNames = CopyRow(cueSheets);
+        duplicateSheetNames["23"] = new PyObject { ["_id"] = 23L, ["_cueSheetName"] = voiceSheet };
+        Assert.Throws<InvalidDataException>(() => AddStoryAudioResources(episode with { Cuesheets = duplicateSheetNames }, _ => true));
+
+        var export1 = await AudioExport(voiceSheet, (new[] { voiceSheet + "_035" }, 440), (new[] { voiceSheet + "_extra" }, 660));
+        var export2 = await AudioExport("se_common_unused", (new[] { "se_common_test" }, 330));
+        ValidatePlayerStoryDocument(episode, [export1, export2]);
+        var document = seed with { Episode = episode, Runtime = RuntimeDocuments(episode), ResourceExports = [export1, export2] };
+        var result = WriteProductionStories(dir.Path, [document], []);
+        Assert.Equal(new PlayerStorySiteResult(1, 0), result);
+
+        var writer = new AdvStory.SiteWriter(dir.Path);
+        var manifest = JsonNode.Parse(File.ReadAllBytes(Path.Combine(dir.Path, "stories", "10014.json")))!.AsObject();
+        var files = manifest["files"]!.AsObject();
+        byte[] ReadCommon(string logical) => writer.Read(UnityTree.Obj(PyJson.Parse(Encoding.UTF8.GetBytes(files[logical]!.ToJsonString()))));
+        var story = UnityTree.Obj(PyJson.Parse(ReadCommon("story.json")));
+        var storyAudio = UnityTree.Obj(story["audio"]);
+        Assert.Equal(2, storyAudio.Count);
+        Assert.Equal("audio/" + voiceSheet, storyAudio[voiceSheet]);
+        Assert.Equal("audio/se_common_unused", storyAudio["se_common_unused"]);
+        Assert.True(manifest["audio"]!.GetValue<bool>());
+
+        var cues = UnityTree.Obj(PyJson.Parse(ReadCommon($"audio/{voiceSheet}/cues.json")));
+        Assert.Equal(2, cues.Count);
+        Assert.True(cues.ContainsKey(voiceSheet + "_035"));
+        Assert.True(cues.ContainsKey(voiceSheet + "_extra"));
+        Assert.False(cues.ContainsKey(voiceSheet + "_036"));
+        Assert.False(cues.ContainsKey(voiceSheet + "_099"));
+        foreach (var cue in new[] { voiceSheet + "_035", voiceSheet + "_extra" })
+        {
+            Assert.Equal(cue + ".m4a", (string)UnityTree.Obj(cues[cue])["file"]!);
+            Assert.True(files.ContainsKey($"audio/{voiceSheet}/{cue}.m4a"));
+            Assert.True(ReadCommon($"audio/{voiceSheet}/{cue}.m4a").Length > 100);
+        }
+        var unusedCues = UnityTree.Obj(PyJson.Parse(ReadCommon("audio/se_common_unused/cues.json")));
+        Assert.True(unusedCues.ContainsKey("se_common_test"));
+
+        if (Environment.GetEnvironmentVariable("MOENOTES_AUDIO_E2E_DIR") is { Length: > 0 } keepDir)
+        {
+            foreach (var file in Directory.GetFiles(dir.Path, "*", SearchOption.AllDirectories))
+            {
+                var destination = Path.Combine(keepDir, Path.GetRelativePath(dir.Path, file));
+                Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+                File.Copy(file, destination, true);
+            }
+        }
+    }
+
+    [Fact]
     public void ProductionStoryCountsCoverAllFivePinnedLocaleDocumentsAndJapaneseRoot()
     {
         using var dir = new TempDirectory();

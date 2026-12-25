@@ -123,7 +123,7 @@ public sealed class StoryAudioSiteTests
     }
 
     [Fact]
-    public void RejectsMissingCueSheetAndUnownedOrMissingArtifacts()
+    public void RejectsMissingCueSheetAndUnownedOrMissingOrDuplicateExports()
     {
         using var temp = new TempDirectory();
         var missingSheet = Episode([(21, "voice_sheet")], [(11, 99, "voice_main")]);
@@ -131,10 +131,95 @@ public sealed class StoryAudioSiteTests
             [Export("voice_sheet", Artifact(["voice_main"]))], new AdvStory.SiteWriter(temp.Path)));
 
         Assert.Throws<InvalidDataException>(() => BuildStoryAudioProjection(OneCue(),
-            [Export("voice_sheet", Artifact(["other_cue"]))], new AdvStory.SiteWriter(temp.Path)));
+            [Export("other_sheet", Artifact(["other_cue"]))], new AdvStory.SiteWriter(temp.Path)));
         Assert.Throws<InvalidDataException>(() => BuildStoryAudioProjection(OneCue(), [], new AdvStory.SiteWriter(temp.Path)));
         Assert.Throws<InvalidDataException>(() => BuildStoryAudioProjection(OneCue(),
             [Export("voice_sheet")], new AdvStory.SiteWriter(temp.Path)));
+        Assert.Throws<InvalidDataException>(() => BuildStoryAudioProjection(OneCue(),
+            [Export("voice_sheet", Artifact(["voice_main"], 1)), Export("voice_sheet", Artifact(["other"], 2))],
+            new AdvStory.SiteWriter(temp.Path)));
+    }
+
+    [Fact]
+    public void ProjectsAllCueSheetsAndAcbCuesWhenSoundShardCuesAreMissingFromAcb()
+    {
+        using var temp = new TempDirectory();
+        // Models Story 10014 / adv_voice_mygo_001_1_15: _036 and an unreferenced row are in -Sound, but absent
+        // from the ACB's exported waveforms; extra ACB cues and an unreferenced -SoundCueSheet row still project.
+        var episode = Episode([(21, "adv_voice_mygo_001_1_15"), (22, "se_unused")],
+            [(11, 21, "adv_voice_mygo_001_1_15_035"), (12, 21, "adv_voice_mygo_001_1_15_036"), (13, 21, "unreferenced_row_cue")]);
+        var writer = new AdvStory.SiteWriter(temp.Path);
+        var aliasArtifact = Artifact(["adv_voice_mygo_001_1_15_035", "alias_take"], 1);
+        var baseArtifact = Artifact(["ignored"], 2);
+        var bareCueArtifact = baseArtifact with
+        {
+            Artifact = baseArtifact.Artifact with
+            {
+                Metadata = new JsonObject
+                {
+                    ["cues"] = new JsonArray("extra_acb_cue"),
+                    ["probe"] = Probe()
+                }
+            }
+        };
+        var result = BuildStoryAudioProjection(episode,
+            [Export("adv_voice_mygo_001_1_15", aliasArtifact, bareCueArtifact), Export("se_unused", Artifact(["se_common_test"], 3))],
+            writer);
+
+        Assert.Equal(2, result.Audio.Count);
+        Assert.Equal("audio/adv_voice_mygo_001_1_15", result.Audio["adv_voice_mygo_001_1_15"]);
+        Assert.Equal("audio/se_unused", result.Audio["se_unused"]);
+
+        var voiceCues = JsonNode.Parse(writer.Read(UnityTree.Obj(result.Files["audio/adv_voice_mygo_001_1_15/cues.json"])))!.AsObject();
+        Assert.Equal(new[] { "adv_voice_mygo_001_1_15_035", "alias_take", "extra_acb_cue" }, voiceCues.Select(p => p.Key).ToArray());
+        Assert.False(voiceCues.ContainsKey("adv_voice_mygo_001_1_15_036"));
+        Assert.False(voiceCues.ContainsKey("unreferenced_row_cue"));
+        Assert.Equal("adv_voice_mygo_001_1_15_035.m4a", (string?)voiceCues["adv_voice_mygo_001_1_15_035"]!["file"]);
+        Assert.Equal("alias_take.m4a", (string?)voiceCues["alias_take"]!["file"]);
+        Assert.Equal(UnityTree.Obj(result.Files["audio/adv_voice_mygo_001_1_15/adv_voice_mygo_001_1_15_035.m4a"])["asset"],
+            UnityTree.Obj(result.Files["audio/adv_voice_mygo_001_1_15/alias_take.m4a"])["asset"]);
+        Assert.True(result.Files.ContainsKey("audio/adv_voice_mygo_001_1_15/extra_acb_cue.m4a"));
+
+        var unusedCues = JsonNode.Parse(writer.Read(UnityTree.Obj(result.Files["audio/se_unused/cues.json"])))!.AsObject();
+        Assert.Equal("se_common_test", Assert.Single(unusedCues).Key);
+        Assert.Equal("se_common_test.m4a", (string?)unusedCues["se_common_test"]!["file"]);
+        Assert.True(result.Files.ContainsKey("audio/se_unused/se_common_test.m4a"));
+    }
+
+    [Fact]
+    public void RejectsEmptyDuplicateOrUnsafeArtifactCuesAndTamperedMetadata()
+    {
+        using var temp = new TempDirectory();
+        var writer = new AdvStory.SiteWriter(temp.Path);
+        Assert.Throws<InvalidDataException>(() => BuildStoryAudioProjection(OneCue(),
+            [Export("voice_sheet", Artifact([]))], writer));
+        Assert.Throws<InvalidDataException>(() => BuildStoryAudioProjection(OneCue(),
+            [Export("voice_sheet", Artifact(["voice_main"], 1), Artifact(["voice_main"], 2))], writer));
+        Assert.Throws<InvalidDataException>(() => BuildStoryAudioProjection(OneCue(),
+            [Export("voice_sheet", Artifact(["../escape"]))], writer));
+
+        var valid = Artifact(["voice_main"]);
+        var wrongSha = valid with { Artifact = valid.Artifact with { Sha256 = new string('0', 64) } };
+        var wrongSize = valid with { Artifact = valid.Artifact with { Bytes = valid.Artifact.Bytes + 1 } };
+        var badTimeBase = new JsonObject
+        {
+            ["cues"] = new JsonArray(new JsonObject { ["id"] = 0, ["name"] = "voice_main" }),
+            ["probe"] = new JsonObject
+            {
+                ["streams"] = new JsonArray(new JsonObject
+                {
+                    ["codec_type"] = "audio",
+                    ["codec_name"] = "aac",
+                    ["sample_rate"] = "44100",
+                    ["channels"] = 2,
+                    ["time_base"] = "1/13",
+                    ["duration_ts"] = "3"
+                })
+            }
+        };
+        var inexactSamples = valid with { Artifact = valid.Artifact with { Metadata = badTimeBase } };
+        foreach (var invalid in new[] { wrongSha, wrongSize, inexactSamples })
+            Assert.Throws<InvalidDataException>(() => BuildStoryAudioProjection(OneCue(), [Export("voice_sheet", invalid)], writer));
     }
 
     [Fact]

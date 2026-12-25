@@ -19,7 +19,6 @@ public sealed partial class AssetService
     {
         var sheetsById = new Dictionary<string, string>(StringComparer.Ordinal);
         var sheetIdsByName = new Dictionary<string, string>(StringComparer.Ordinal);
-        var cuesBySheet = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
         foreach (var (key, value) in episode.Cuesheets)
         {
             Require(value is PyObject, $"Story {episode.AdvId} has an invalid cue-sheet row {key}");
@@ -38,11 +37,9 @@ public sealed partial class AssetService
             Require(StoryAudioId(row.Get("_id")) == key, $"Story {episode.AdvId} has a mismatched sound id {key}");
             var sheetId = StoryAudioId(row.Get("_soundCueSheetID"));
             Require(sheetId != "0", $"Story {episode.AdvId} sound {key} has no cue-sheet id");
-            if (!sheetsById.TryGetValue(sheetId, out var sheet))
+            if (!sheetsById.ContainsKey(sheetId))
                 throw new InvalidDataException($"Story {episode.AdvId} sound {key} references a missing cue sheet {sheetId}");
-            var cue = StoryAudioSegment(row.Get("_cueName") as string, "cue name");
-            if (!cuesBySheet.TryGetValue(sheet, out var cues)) cuesBySheet[sheet] = cues = new(StringComparer.Ordinal);
-            cues.Add(cue);
+            _ = StoryAudioSegment(row.Get("_cueName") as string, "cue name");
         }
 
         var audioExports = new Dictionary<string, PlayerStoryResourceExport>(StringComparer.Ordinal);
@@ -58,13 +55,16 @@ public sealed partial class AssetService
             Require(audioExports.TryAdd(sheet, exported), $"Story {episode.AdvId} has duplicate audio exports for {sheet}");
         }
 
+        // Match nnnotes and ournotes-player: project every episode cue sheet directory and every ACB cue the
+        // worker exported into cues.json. A -Sound row whose _cueName is absent from cues.json (an unreferenced /
+        // IgnoreData shard row, a silent ACB cue without waveforms, or a cue missing from the official ACB) is not
+        // an error: StorySession preloads episode.sounds and substitutes MISSING_CUE silence for that cue name.
         var preparedSheets = new List<StoryAudioSheetFiles>();
-        foreach (var sheet in cuesBySheet.Keys.Order(StringComparer.Ordinal))
+        foreach (var sheet in sheetIdsByName.Keys.Order(StringComparer.Ordinal))
         {
             Require(audioExports.TryGetValue(sheet, out var exported),
                 $"Story {episode.AdvId} is missing the audio export for cue sheet {sheet}");
             Require(exported!.Artifacts is { Length: > 0 }, $"Story {episode.AdvId} cue sheet {sheet} has no audio artifacts");
-            var expectedCues = cuesBySheet[sheet];
             var mappedCues = new HashSet<string>(StringComparer.Ordinal);
             var artifactNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var cueFiles = new List<StoryAudioCueFile>();
@@ -97,16 +97,14 @@ public sealed partial class AssetService
                     var cue = StoryAudioSegment(cueName is JsonValue scalar && scalar.TryGetValue<string>(out var name) ? name : null,
                         "artifact cue name");
                     Require(artifactCues.Add(cue), $"Story {episode.AdvId} AAC artifact repeats cue {sheet}/{cue}");
-                    Require(expectedCues.Contains(cue), $"Story {episode.AdvId} has an unowned AAC cue {sheet}/{cue}");
                     Require(mappedCues.Add(cue), $"Story {episode.AdvId} has duplicate AAC artifacts for cue {sheet}/{cue}");
                     cueFiles.Add(new(cue, bytes, info.SampleRate, info.Channels, info.Samples));
                 }
             }
-            Require(expectedCues.SetEquals(mappedCues),
-                $"Story {episode.AdvId} cue sheet {sheet} has missing audio cues: {string.Join(",", expectedCues.Except(mappedCues, StringComparer.Ordinal).Order(StringComparer.Ordinal))}");
+            Require(mappedCues.Count > 0, $"Story {episode.AdvId} cue sheet {sheet} has no playable audio cues");
             preparedSheets.Add(new(sheet, [.. cueFiles.OrderBy(cue => cue.Cue, StringComparer.Ordinal)]));
         }
-        Require(audioExports.Count == cuesBySheet.Count, $"Story {episode.AdvId} has an unprojected audio export");
+        Require(audioExports.Count == sheetIdsByName.Count, $"Story {episode.AdvId} has an unprojected audio export");
 
         var files = new PyObject();
         var audio = new PyObject();

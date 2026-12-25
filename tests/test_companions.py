@@ -201,7 +201,8 @@ def story_site_tree(root, prefix="", *, shared_ui=False, mutate=None, mutate_mod
                                                                              bytes=model_bytes, **summary)])))
     story_json = {
         "advId": story_id, "episode": "episode.json", "scene": "scene.json", "ui": "ui/ui.json",
-        "models": {model_key: model_id}, "audio": {"Sheet": "audio/Sheet"}, "frames": "frames.json", "effects": "effects.json",
+        "models": {model_key: model_id}, "audio": {"Sheet": "audio/Sheet", "UnusedSheet": "audio/UnusedSheet"},
+        "frames": "frames.json", "effects": "effects.json",
         "postEffects": "posteffects.json", "stills": "stills.json", "talkWindows": "talkwindows.json",
         "chat": "chat.json", "videos": "videos/videos.json", "crilips": None,
     }
@@ -288,7 +289,10 @@ def story_site_tree(root, prefix="", *, shared_ui=False, mutate=None, mutate_mod
     command(2, "Talk", TargetName="person", VoiceIDs=[4], AdvTextID="0")
     video = {"_id": 2, "_assetName": "intro/movie", "_hasAudio": False}
     episode_json.update(commandCount=len(episode_json["commands"]), videos={"2": video},
-                        sounds={"4": {"_id": 4, "_soundCueSheetID": 5, "_cueName": "hello"}},
+                        sounds={"4": {"_id": 4, "_soundCueSheetID": 5, "_cueName": "hello"},
+                                # A -Sound row (e.g. stale/unreferenced or removed from the ACB) whose cue is
+                                # absent from cues.json plays silence in ournotes-player and is valid.
+                                "7": {"_id": 7, "_soundCueSheetID": 5, "_cueName": "missing_voice_036"}},
                         cuesheets={"5": {"_id": 5, "_cueSheetName": "Sheet"},
                                    "6": {"_id": 6, "_cueSheetName": "UnusedSheet"}})
     frame = prefab("Adv/Frame/intro/frame", "frame", "AdvFrame", {"type": "TMPro.TextMeshProUGUI"})
@@ -310,20 +314,46 @@ def story_site_tree(root, prefix="", *, shared_ui=False, mutate=None, mutate_mod
                       "icons": {}, "stamps": {}, "text": [], "sounds": [], "cueSheets": []},
         "videos/videos.json": {"videos": {"2": {"master": copy.deepcopy(video), "file": "videos/intro/movie.webm",
                                                "frames": 100, "frameRate": [30, 1], "displayWidth": 320, "displayHeight": 180}}},
-        "audio/Sheet/cues.json": {"hello": {"file": "hello.m4a", "sampleRate": 44100, "channels": 2, "samples": 100}},
+        "audio/Sheet/cues.json": {
+            "hello": {"file": "hello.m4a", "sampleRate": 44100, "channels": 2, "samples": 100},
+            # An ACB cue not listed in episode.sounds is still part of the exported sheet (nnnotes cri.decode).
+            "extra_acb": {"file": "extra_acb.m4a", "sampleRate": 44100, "channels": 2, "samples": 100},
+        },
+        "audio/UnusedSheet/cues.json": {
+            "unused_se": {"file": "unused_se.m4a", "sampleRate": 48000, "channels": 1, "samples": 960},
+        },
     }
-    binary = {"videos/intro/movie.webm": b"\x1a\x45\xdf\xa3\x42\x82\x84webm", "audio/Sheet/hello.m4a": b"\0\0\0\x10ftypM4A     "}
+    sheet_m4a = b"\0\0\0\x10ftyp" + b"SheetAAC"
+    unused_m4a = b"\0\0\0\x10ftyp" + b"UnusedAC"
+    binary = {"videos/intro/movie.webm": b"\x1a\x45\xdf\xa3\x42\x82\x84webm",
+              "audio/Sheet/hello.m4a": sheet_m4a, "audio/Sheet/extra_acb.m4a": sheet_m4a,
+              "audio/UnusedSheet/unused_se.m4a": unused_m4a}
     png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR" + struct.pack(">II", 1, 1)
     texture = f"assets/{digest(png)}.png"
     binary["ui/" + texture] = png
     ui_json["textures"]["portrait"] = dict(texture=texture, name="portrait", width=1, height=1)
     resource = dict(kind="frame", address=frame["key"], present=True)
-    episode_json["resources"] = [resource, dict(kind="live2d", address=model_key, present=True)]
+    audio_resources = [dict(kind="audio", address="Cri/Sound/Sheet", present=True),
+                       dict(kind="audio", address="Cri/Sound/UnusedSheet", present=True)]
+    episode_json["resources"] = [resource, dict(kind="live2d", address=model_key, present=True), *audio_resources]
     descriptor = "resources/frame/" + digest(b"frame\0Adv/Frame/intro/frame") + ".json"
     artifact = encode(frame)
     blob = site_asset(root, artifact, prefix=prefix)
     documents[descriptor] = {**resource, "artifacts": [dict(name="prefab.json", label="frame", mime="application/json",
                                                           bytes=len(artifact), sha256=digest(artifact), asset=blob["asset"], metadata=None)]}
+    for audio_res, m4a, label, cue_entries, rate, channels, samples in (
+        (audio_resources[0], sheet_m4a, "hello",
+         [{"id": 1, "name": "hello"}, {"id": 2, "name": "extra_acb"}], "44100", 2, "100"),
+        (audio_resources[1], unused_m4a, "unused_se",
+         [{"id": 1, "name": "unused_se"}], "48000", 1, "960"),
+    ):
+        probe = {"streams": [{"codec_type": "audio", "codec_name": "aac", "sample_rate": rate,
+                              "channels": channels, "time_base": f"1/{rate}", "duration_ts": samples}]}
+        audio_blob = site_asset(root, m4a, "m4a", prefix=prefix)
+        audio_descriptor = ("resources/audio/" + digest((audio_res["kind"] + "\0" + audio_res["address"]).encode()) + ".json")
+        documents[audio_descriptor] = {**audio_res, "artifacts": [
+            dict(name="00000.m4a", label=label, mime="audio/mp4", bytes=len(m4a), sha256=digest(m4a),
+                 asset=audio_blob["asset"], metadata={"cues": cue_entries, "probe": probe})]}
     if shared_ui:
         documents["ui/ui.json"] = ui_json
     localized = {}
@@ -552,10 +582,70 @@ class CompanionTests(unittest.TestCase):
                 with self.assertRaisesRegex(CompanionError, message):
                     companions._verify(source.__getitem__, source)
 
+    def test_story_audio_matches_player_missing_cue_silence_and_acb_closure(self):
+        # Baseline fixture already carries:
+        # - sound 7 (`missing_voice_036`) in episode.sounds but not in cues.json (Case A unreferenced row);
+        # - `extra_acb` in cues.json but not in episode.sounds (extra ACB waveform cue);
+        # - `UnusedSheet` in episode.cuesheets with no episode.sounds rows, still in story.audio with cues.json.
+        source = {}
+        story_site_tree(source)
+        companions._verify(source.__getitem__, source)
+
+        # Case B: an active command's VoiceIDs references sound 7 whose cue is absent from the ACB/cues.json.
+        def active_missing_voice(docs, locales, binary):
+            talk = next(row for row in docs["episode.json"]["commands"] if row["cmd"] == "Talk")
+            talk["VoiceIDs"] = [4, 7]
+        active_source = {}
+        story_site_tree(active_source, mutate=active_missing_voice)
+        companions._verify(active_source.__getitem__, active_source)
+
+        def dup_artifact(docs, locales, binary):
+            path = next(p for p in docs if p.startswith("resources/audio/") and docs[p]["address"] == "Cri/Sound/Sheet")
+            artifact = copy.deepcopy(docs[path]["artifacts"][0])
+            artifact["name"] = "00001.m4a"
+            docs[path]["artifacts"].append(artifact)
+
+        def bad_probe(docs, locales, binary):
+            path = next(p for p in docs if p.startswith("resources/audio/") and docs[p]["address"] == "Cri/Sound/Sheet")
+            stream = docs[path]["artifacts"][0]["metadata"]["probe"]["streams"][0]
+            stream.update(time_base="1/13", duration_ts="3")
+
+        def drop_audio_resource(docs, locales, binary):
+            docs["episode.json"]["resources"] = [r for r in docs["episode.json"]["resources"]
+                                                 if r["address"] != "Cri/Sound/Sheet"]
+
+        cases = [
+            ("Missing or orphan cues", lambda d, l, b: d["audio/Sheet/cues.json"].clear()),
+            ("Missing or orphan cues", lambda d, l, b: d["audio/Sheet/cues.json"].pop("extra_acb")),
+            ("Missing or orphan cues", lambda d, l, b: d["audio/Sheet/cues.json"].update(
+                orphan=dict(d["audio/Sheet/cues.json"]["hello"], file="orphan.m4a"))),
+            ("companion path|Missing cue sheet", lambda d, l, b: d["episode.json"]["sounds"]["7"].update(_soundCueSheetID=999)),
+            ("companion path|Missing cue sheet", lambda d, l, b: d["episode.json"]["sounds"]["7"].update(_cueName="../escape")),
+            ("Story audio directories differ from cue sheets", lambda d, l, b: d["story.json"]["audio"].pop("UnusedSheet")),
+            ("Story audio directories differ from cue sheets", lambda d, l, b: d["story.json"]["audio"].update(Bogus="audio/Bogus")),
+            ("Missing or invalid audio cue file", lambda d, l, b: d["audio/Sheet/cues.json"]["hello"].update(sampleRate=48000)),
+            ("Missing or invalid audio cue file", lambda d, l, b: b.update({"audio/Sheet/hello.m4a": b"\0\0\0\x10ftyp" + b"EVILAAC!"})),
+            ("no exact sample count", bad_probe),
+            ("empty cue list", lambda d, l, b: d[next(p for p in d if p.startswith("resources/audio/") and
+                d[p]["address"] == "Cri/Sound/Sheet")]["artifacts"][0]["metadata"].update(cues=[])),
+            ("Duplicate exported audio cue", dup_artifact),
+            ("story resource descriptors", lambda d, l, b: d.pop(next(p for p in d if p.startswith("resources/audio/") and
+                d[p]["address"] == "Cri/Sound/Sheet"))),
+            ("story resource descriptors", drop_audio_resource),
+            ("Orphan common story files", lambda d, l, b: b.update(
+                {"audio/Sheet/orphan.m4a": b["audio/Sheet/hello.m4a"]})),
+        ]
+        for message, mutate in cases:
+            with self.subTest(message=message, mutation=mutate):
+                root = {}
+                story_site_tree(root, mutate=mutate)
+                with self.assertRaisesRegex(CompanionError, message):
+                    companions._verify(root.__getitem__, root)
+
     def test_story_resource_descriptor_owns_implicit_blob(self):
         def modify(change):
             def mutate(documents, locales, binary):
-                path = next(p for p in documents if p.startswith("resources/"))
+                path = next(p for p in documents if p.startswith("resources/frame/"))
                 change(documents, path, documents[path]["artifacts"][0])
             return mutate
 
@@ -578,7 +668,7 @@ class CompanionTests(unittest.TestCase):
         source = {}
         story_site_tree(source)
         common = json.loads(source["stories/1.json"])["files"]
-        entry = next(entry for path, entry in common.items() if path.startswith("resources/"))
+        entry = next(entry for path, entry in common.items() if path.startswith("resources/frame/"))
         asset = json.loads(source[entry["asset"]])["artifacts"][0]["asset"]
         self.assertNotIn(asset, {entry.get("asset") for entry in common.values()})
         source[asset] = bytes(len(source[asset]))

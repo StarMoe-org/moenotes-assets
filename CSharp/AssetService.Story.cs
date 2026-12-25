@@ -389,20 +389,34 @@ public sealed partial class AssetService
             Object("master"), document.Get("title") is PyObject title ? title : null);
     }
 
-    private static AdvStory.Episode AddStoryAudioResources(AdvStory.Episode episode, Func<string, bool> has)
+    internal static AdvStory.Episode AddStoryAudioResources(AdvStory.Episode episode, Func<string, bool> has)
     {
-        // StorySession preloads episode.sounds, not TargetName (which often names a speaker).
+        // StorySession resolves sound rows through episode.sounds -> episode.cuesheets (never TargetName, which often
+        // names a speaker), preloads every episode.sounds row, and plays MISSING_CUE silence for a cue name that is not
+        // in cues.json. nnnotes and ournotes-player validate-data require every episode cue sheet's audio directory.
         var resources = episode.Resources.ToDictionary(ResourceKey, StringComparer.Ordinal);
-        foreach (var (id, value) in episode.Sounds)
+        var sheetsById = new Dictionary<string, string>(StringComparer.Ordinal);
+        var sheetIdsByName = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var (key, value) in episode.Cuesheets)
         {
-            var sound = UnityTree.Obj(value);
-            var sheetId = StoryId(sound.Get("_soundCueSheetID"));
-            if (sheetId == "0" || episode.Cuesheets.Get(sheetId) is not PyObject sheet ||
-                sheet.Get("_cueSheetName") is not string { Length: > 0 } name || name.Contains('/'))
-                throw new InvalidDataException($"Story {episode.AdvId} sound {id} has no valid cue sheet {sheetId}");
-            var address = "Cri/Sound/" + AdvStory.RequirePath(name);
+            if (value is not PyObject sheet || StoryId(sheet.Get("_id")) != key)
+                throw new InvalidDataException($"Story {episode.AdvId} has an invalid cue sheet row {key}");
+            var name = StoryAudioSegment(sheet.Get("_cueSheetName") as string, "cue-sheet name");
+            if (!sheetIdsByName.Add(name))
+                throw new InvalidDataException($"Story {episode.AdvId} has duplicate cue-sheet name {name}");
+            sheetsById[key] = name;
+            var address = "Cri/Sound/" + name;
             var resource = new AdvStory.Resource("audio", address, has(address));
             resources.TryAdd(ResourceKey(resource), resource);
+        }
+        foreach (var (id, value) in episode.Sounds)
+        {
+            if (value is not PyObject sound || sound.Get("_soundCueSheetID") is not { } rawSheetId)
+                throw new InvalidDataException($"Story {episode.AdvId} has an invalid sound row {id}");
+            var sheetId = StoryId(rawSheetId);
+            if (sheetId == "0" || !sheetsById.ContainsKey(sheetId))
+                throw new InvalidDataException($"Story {episode.AdvId} sound {id} has no valid cue sheet {sheetId}");
+            _ = StoryAudioSegment(sound.Get("_cueName") as string, "cue name");
         }
         return episode with { Resources = [.. resources.OrderBy(p => p.Key, StringComparer.Ordinal).Select(p => p.Value)] };
     }

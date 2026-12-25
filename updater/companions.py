@@ -420,8 +420,63 @@ def _story_textures(doc, files, used, ui=False):
             used.add(logical)
 
 
+def _story_audio_probe_int(value, upper):
+    if type(value) is int:
+        number = value
+    elif isinstance(value, str) and value.isascii() and value.isdigit():
+        number = int(value)
+    else:
+        raise CompanionError("Invalid story AAC probe integer")
+    if number <= 0 or number > upper:
+        raise CompanionError("Invalid story AAC probe integer")
+    return number
+
+
+def _story_audio_artifact_cues(metadata, label):
+    """(cue names, (sampleRate, channels, samples)) from one AAC artifact's worker metadata.
+
+    Mirrors C# BuildStoryAudioProjection's metadata/probe validation (StoryAudioSegment / StoryAudioProbe).
+    """
+    _object(metadata, f"{label} metadata", ("cues", "probe"))
+    cue_values = _array(metadata["cues"], f"{label} cues")
+    if not cue_values:
+        raise CompanionError(f"{label} AAC artifact has an empty cue list")
+    names = []
+    for value in cue_values:
+        cue = path_name(value.get("name") if isinstance(value, dict) else value)
+        if "/" in cue:
+            raise CompanionError(f"{label} has an unsafe AAC cue name")
+        names.append(cue)
+    probe = _object(metadata["probe"], f"{label} probe")
+    streams = _array(probe.get("streams"), f"{label} probe streams")
+    if len(streams) != 1:
+        raise CompanionError(f"{label} AAC probe must contain exactly one stream")
+    stream = _object(streams[0], f"{label} audio stream")
+    if stream.get("codec_type") != "audio" or stream.get("codec_name") != "aac":
+        raise CompanionError(f"{label} AAC probe has an unsupported stream")
+    sample_rate = _story_audio_probe_int(stream.get("sample_rate"), 768_000)
+    channels = _story_audio_probe_int(stream.get("channels"), 2)
+    if channels not in (1, 2):
+        raise CompanionError(f"{label} AAC probe has an unsupported channel count")
+    duration_ts = _story_audio_probe_int(stream.get("duration_ts"), 2**63 - 1)
+    time_base = stream.get("time_base")
+    if not isinstance(time_base, str) or time_base.count("/") != 1:
+        raise CompanionError(f"{label} AAC probe has an invalid time base")
+    num_text, den_text = time_base.split("/")
+    if any(not part or not part.isascii() or not part.isdigit() for part in (num_text, den_text)):
+        raise CompanionError(f"{label} AAC probe has an invalid time base")
+    numerator, denominator = int(num_text), int(den_text)
+    if not (0 < numerator <= 2**63 - 1 and 0 < denominator <= 2**63 - 1):
+        raise CompanionError(f"{label} AAC probe has an invalid time base")
+    total = duration_ts * numerator * sample_rate
+    samples, remainder = divmod(total, denominator)
+    if remainder or samples <= 0 or samples > 2**63 - 1:
+        raise CompanionError(f"{label} AAC probe has no exact sample count")
+    return names, (sample_rate, channels, samples)
+
+
 def _story_audio(story, episode, common, commands):
-    sheets, cues = {}, {}
+    sheets = {}
     for key, row in episode["cuesheets"].items():
         sheet = path_name(row.get("_cueSheetName"))
         if "/" in sheet or sheet in sheets.values():
@@ -432,7 +487,6 @@ def _story_audio(story, episode, common, commands):
         cue = path_name(row.get("_cueName"))
         if sheet is None or "/" in cue:
             raise CompanionError("Missing cue sheet or invalid cue name")
-        cues.setdefault(sheet, set()).add(cue)
     for command in commands:
         if command["cmd"] not in ("Bgm", "Se", "Voice"):
             continue
@@ -440,17 +494,44 @@ def _story_audio(story, episode, common, commands):
             if key.lower() in ("voiceid", "soundid", "bgmid", "seid") and value:
                 if _story_id(value, "sound") not in episode["sounds"]:
                     raise CompanionError("Audio command references missing sound")
-    if story["audio"] != {sheet: f"audio/{sheet}" for sheet in cues}:
+    # ournotes-player validate-data and nnnotes story.py carry every episode cue sheet directory. A -Sound row
+    # whose _cueName is not in cues.json (unreferenced/IgnoreData row, silent ACB cue, or cue absent from the ACB)
+    # is valid: StorySession.preload substitutes MISSING_CUE silence for that cue name.
+    if story["audio"] != {sheet: f"audio/{sheet}" for sheet in sorted(sheets.values())}:
         raise CompanionError("Story audio directories differ from cue sheets")
     paths = set()
-    for sheet, expected in cues.items():
+    for sheet in sorted(sheets.values()):
         directory = story["audio"][sheet] + "/"
         logical = directory + "cues.json"
         if logical not in common:
             raise CompanionError(f"Missing audio cue document: {logical}")
         paths.add(logical)
         rows = _object(parse_json(common[logical], logical), logical)
-        if not expected or rows.keys() != expected:
+        desc_path = "resources/audio/" + digest(f"audio\0Cri/Sound/{sheet}".encode("utf-8")) + ".json"
+        if desc_path not in common:
+            raise CompanionError(f"Missing audio resource descriptor for {sheet}")
+        descriptor = _object(parse_json(common[desc_path], desc_path), desc_path,
+                             ("kind", "address", "present", "artifacts"), exact=True)
+        if (descriptor["kind"] != "audio" or descriptor["address"] != f"Cri/Sound/{sheet}"
+                or descriptor["present"] is not True):
+            raise CompanionError(f"Audio resource descriptor identity mismatch for {sheet}")
+        artifacts = _array(descriptor["artifacts"], f"{sheet} audio artifacts")
+        if not artifacts:
+            raise CompanionError(f"Empty audio resource descriptor for {sheet}")
+        expected = {}
+        for artifact in artifacts:
+            _object(artifact, f"{sheet} audio artifact", ("sha256", "bytes", "metadata"))
+            names, timing = _story_audio_artifact_cues(artifact["metadata"], f"{sheet} AAC artifact")
+            sha, size = artifact["sha256"], artifact["bytes"]
+            if not isinstance(sha, str) or type(size) is not int or size <= 0:
+                raise CompanionError(f"Invalid audio artifact digest or size for {sheet}")
+            for cue in names:
+                if cue in expected:
+                    raise CompanionError(f"Duplicate exported audio cue {sheet}/{cue}")
+                expected[cue] = (timing, sha, size)
+        # cues.json names exactly the exported ACB waveform cues (like nnnotes cri.decode), never the unfulfilled
+        # shard cue names; every mapped cue must be present and backed by its verified artifact blob.
+        if not expected or rows.keys() != expected.keys():
             raise CompanionError(f"Missing or orphan cues in {logical}")
         for cue, row in rows.items():
             _object(row, "audio cue", ("file", "sampleRate", "channels", "samples"))
@@ -462,7 +543,11 @@ def _story_audio(story, episode, common, commands):
             _integer(row.get("encoderDelay", 0), "encoderDelay")
             name = path_name(row["file"])
             path = directory + name
-            if name != cue + ".m4a" or path not in common or common[path][4:8] != b"ftyp":
+            timing, sha, size = expected[cue]
+            if (name != cue + ".m4a" or path not in common
+                    or (row["sampleRate"], row["channels"], row["samples"]) != timing
+                    or len(common[path]) != size or digest(common[path]) != sha
+                    or common[path][4:8] != b"ftyp"):
                 raise CompanionError(f"Missing or invalid audio cue file for {sheet}/{cue}")
             paths.add(path)
     return paths
