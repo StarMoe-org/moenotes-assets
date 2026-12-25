@@ -1,8 +1,9 @@
 """M8 Mode B Stage 2: adv-field-map and thin story media-map artifacts + C# parity reference.
 
-All private artifacts live strictly under ``<pool_dir>/story-pool/internal/``:
-  internal/adv-field-map.json
-  internal/media-maps/<region>/<advId>.json
+Working artifacts live under ``<pool_dir>/story-pool/internal/`` and browser-readable mirrors under
+``<pool_dir>/story-pool/meta/`` (served read-only by Nginx, never ``internal/``):
+  meta/adv-field-map.json
+  meta/media-maps/<region>/<advId>.json
 
 No S3 / object storage SDK is used. Public immutable blobs follow the existing
 content-addressed ``story-pool/assets/<sha>.<ext>`` convention.
@@ -203,11 +204,19 @@ def build_adv_field_map(
     }
 
 
-def write_adv_field_map(pool_dir: str | Path, field_map: dict[str, Any]) -> Path:
+def write_adv_field_map(
+    pool_dir: str | Path,
+    field_map: dict[str, Any],
+    *,
+    publish_public_meta: bool = True,
+) -> Path:
     if field_map.get("format") != ADV_FIELD_MAP_FORMAT:
         raise StoryPoolError("refusing to write adv-field-map with wrong format")
-    target = Path(pool_dir) / "story-pool" / "internal" / "adv-field-map.json"
+    pool_root = Path(pool_dir) / "story-pool"
+    target = pool_root / "internal" / "adv-field-map.json"
     atomic_write_json(target, field_map)
+    if publish_public_meta:
+        atomic_write_json(pool_root / "meta" / "adv-field-map.json", field_map)
     return target
 
 
@@ -421,11 +430,13 @@ def build_story_media_map(
     adv_field_map: dict[str, Any] | None = None,
     commands_map: dict[str, str] | None = None,
     write: bool = True,
+    publish_public_meta: bool = True,
 ) -> dict[str, Any]:
     """Extract moenotes.story-media-map/1 from a verified story's runtime documents.
 
-    Dynamic assembled JSONs are excluded from `commonMediaFiles`; per-story output is written only to
-    `<pool_dir>/story-pool/internal/media-maps/<region>/<advId>.json` (never a public path).
+    Dynamic assembled JSONs are excluded from `commonMediaFiles`; working output is written to
+    `story-pool/internal/media-maps/<region>/<advId>.json` and mirrored to `story-pool/meta/media-maps/...`
+    when `publish_public_meta` is enabled.
     """
     # Allow a single bundle object {manifest, episode, story, scene, ui, languages, host, simple} as arg 1.
     if episode is None and "manifest" in manifest and "story" in manifest:
@@ -671,10 +682,90 @@ def build_story_media_map(
         pool_root = Path(pool_dir) / "story-pool"
         target = pool_root / "internal" / "media-maps" / region / f"{adv_id}.json"
         atomic_write_json(target, media_map)
+        if publish_public_meta:
+            atomic_write_json(pool_root / "meta" / "media-maps" / region / f"{adv_id}.json", media_map)
         if adv_field_map is not None:
-            write_adv_field_map(pool_dir, adv_field_map)
+            write_adv_field_map(pool_dir, adv_field_map, publish_public_meta=publish_public_meta)
 
     return media_map
+
+
+def extract_story_media_map_from_pool(
+    pool_dir: str | Path,
+    region: str,
+    adv_id: int,
+    *,
+    adv_field_map: dict[str, Any] | None = None,
+    publish_public_meta: bool = True,
+) -> dict[str, Any]:
+    """Build and persist a Stage 2 media map from an already verified pool thin manifest + CAS blobs."""
+    validate_region(region)
+    if type(adv_id) is not int or adv_id <= 0:
+        raise StoryPoolError(f"invalid advId for pool media-map: {adv_id!r}")
+    pool_root = Path(pool_dir) / "story-pool"
+    manifest_path = pool_root / "internal" / "manifests" / region / f"{adv_id}.json"
+    if not manifest_path.is_file():
+        manifest_path = pool_root / "meta" / "manifests" / region / f"{adv_id}.json"
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError) as error:
+        raise StoryPoolError(f"cannot read pool thin manifest for {region}/{adv_id}: {error}") from error
+
+    def read_asset(asset: str) -> bytes:
+        from updater.story_pool import ASSET_PATH_RE
+
+        if not isinstance(asset, str) or not ASSET_PATH_RE.fullmatch(asset):
+            raise StoryPoolError(f"unsafe pool asset reference: {asset!r}")
+        try:
+            return (pool_root / asset).read_bytes()
+        except OSError as error:
+            raise StoryPoolError(f"missing pool blob {asset}: {error}") from error
+
+    files = manifest.get("files") if isinstance(manifest.get("files"), dict) else {}
+    lang_groups = manifest.get("languages") if isinstance(manifest.get("languages"), dict) else {}
+
+    def optional_doc(desc: Any) -> dict[str, Any] | None:
+        if not isinstance(desc, dict) or not ("asset" in desc or "parts" in desc):
+            return None
+        try:
+            doc = read_logical_document(desc, read_asset)
+        except (StoryPoolError, OSError, ValueError, UnicodeDecodeError):
+            # Descriptors themselves remain authoritative for templates; inline extraction is best-effort.
+            return None
+        return doc if isinstance(doc, dict) else None
+
+    episode = optional_doc(files.get("episode.json"))
+    story = optional_doc(files.get("story.json"))
+    scene = optional_doc(files.get("scene.json"))
+    ui_desc = files.get("ui/ui.json") or next(
+        (group.get("files", {}).get("ui/ui.json") for group in lang_groups.values()
+         if isinstance(group, dict) and isinstance(group.get("files"), dict) and "ui/ui.json" in group["files"]),
+        None,
+    )
+    ui = optional_doc(ui_desc)
+    host_doc = optional_doc(files.get("host/host.json"))
+    ui_by_lang: dict[str, dict[str, Any]] = {}
+    for lang in STORY_LANGUAGES:
+        group = lang_groups.get(lang) if isinstance(lang_groups.get(lang), dict) else {}
+        lang_ui = optional_doc((group.get("files") or {}).get("ui/ui.json") if isinstance(group.get("files"), dict) else None)
+        if lang_ui is not None:
+            ui_by_lang[lang] = lang_ui
+
+    return build_story_media_map(
+        manifest,
+        episode,
+        story,
+        scene,
+        ui,
+        lang_groups,
+        region=region,
+        pool_dir=pool_dir,
+        host=host_doc if host_doc is not None else (manifest.get("host") if isinstance(manifest.get("host"), dict) else None),
+        ui_by_lang=ui_by_lang or None,
+        adv_field_map=adv_field_map,
+        write=True,
+        publish_public_meta=publish_public_meta,
+    )
 
 
 def _decode_pool_bytes(wire: bytes, asset: str) -> bytes:

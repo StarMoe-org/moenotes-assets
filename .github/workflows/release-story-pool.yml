@@ -1,0 +1,186 @@
+name: Release Story Pool (Seed / Incremental)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Seed from legacy story sites or incrementally produce new story pool entries"
+        required: true
+        type: choice
+        options: ["incremental", "seed"]
+        default: "incremental"
+      regions:
+        description: "Comma-separated pool regions"
+        required: false
+        type: string
+        default: "tw,jp"
+      max_stories:
+        description: "Maximum new stories to build in incremental mode (0 = all)"
+        required: false
+        type: string
+        default: "50"
+      workers:
+        description: "Concurrent seed / asset worker count"
+        required: false
+        type: string
+        default: "6"
+      seed_tw_source:
+        description: "Legacy international story site root used in seed mode"
+        required: false
+        type: string
+        default: "https://storage.bdon.moe/moenotes"
+      seed_jp_source:
+        description: "Legacy JP story site root used in seed mode"
+        required: false
+        type: string
+        default: "https://storage.bdon.moe/moenotes/jp"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: moenotes-story-pool
+  cancel-in-progress: false
+
+jobs:
+  story-pool:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    env:
+      MOENOTES_JP_VERSION_BROKER_URL: https://metadata.bdon.moe/jp/version-lease
+      MOENOTES_ASSET_DEPLOY_HOST: "109.110.170.39"
+      MOENOTES_ASSET_DEPLOY_HOST_KEY: "109.110.170.39 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBfl4Xosc3/8rXUku5BPq9oqcII73deTOMXYG/9eKJbY"
+      MOENOTES_UPDATER_DEBUG: "1"
+      MODE: ${{ inputs.mode }}
+      REGIONS: ${{ inputs.regions }}
+      MAX_STORIES: ${{ inputs.max_stories }}
+      WORKERS: ${{ inputs.workers }}
+      SEED_TW_SOURCE: ${{ inputs.seed_tw_source }}
+      SEED_JP_SOURCE: ${{ inputs.seed_jp_source }}
+    steps:
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/swift /opt/ghc /usr/local/.ghcup || true
+          df -h "$PWD" "$RUNNER_TEMP"
+
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.x
+          cache: true
+          cache-dependency-path: "**/packages.lock.json"
+
+      - name: Install FFmpeg, rsync and Python 3.13 venv (uv)
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg rsync openssh-client
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          export PATH="$HOME/.local/bin:$PATH"
+          uv python install 3.13
+          uv venv --python 3.13 "$RUNNER_TEMP/venv"
+          uv pip install --python "$RUNNER_TEMP/venv/bin/python" -r updater/requirements.txt
+          echo "MOENOTES_UPDATER_PYTHON=$RUNNER_TEMP/venv/bin/python" >> "$GITHUB_ENV"
+
+      - name: Build MoenotesAssets.dll
+        run: |
+          dotnet restore MoenotesAssets.slnx --locked-mode
+          dotnet build MoenotesAssets.slnx -c Release --no-restore -warnaserror
+
+      - name: Seed or incrementally produce story pool and push via pool-push
+        env:
+          MOENOTES_ASSET_DEPLOY_KEY_B64: ${{ secrets.MOENOTES_ASSET_DEPLOY_KEY_B64 }}
+          MOENOTES_JP_VERSION_BROKER_TOKEN: ${{ secrets.MOENOTES_JP_VERSION_BROKER_TOKEN }}
+        run: |
+          set -euo pipefail
+          : "${MOENOTES_JP_VERSION_BROKER_TOKEN:?Missing secret MOENOTES_JP_VERSION_BROKER_TOKEN}"
+          : "${MOENOTES_ASSET_DEPLOY_KEY_B64:?Missing secret MOENOTES_ASSET_DEPLOY_KEY_B64}"
+          [[ "$WORKERS" =~ ^[1-9][0-9]*$ ]] || { echo "workers must be a positive integer"; exit 2; }
+          [[ "$MAX_STORIES" =~ ^[0-9]+$ ]] || { echo "max_stories must be a non-negative integer"; exit 2; }
+          IFS=',' read -ra CHECK_REGIONS <<< "$REGIONS"
+          for reg in "${CHECK_REGIONS[@]}"; do
+            reg="$(echo "$reg" | xargs)"
+            [[ "$reg" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || { echo "invalid region: $reg"; exit 2; }
+          done
+
+          WORK="$RUNNER_TEMP/story-pool-work"
+          POOL="$WORK/pool"
+          MASTER="$WORK/masterdata"
+          APK_DATA="$WORK/apk-data"
+          KEY="$WORK/deploy_ed25519"
+          KNOWN_HOSTS="$WORK/known_hosts"
+          mkdir -p "$POOL" "$WORK"
+          trap 'rm -f "$KEY" "$KNOWN_HOSTS"' EXIT
+
+          printf '%s' "$MOENOTES_ASSET_DEPLOY_KEY_B64" | tr -d '"\047\r\n ' | base64 -d > "$KEY"
+          printf '%s\n' "$MOENOTES_ASSET_DEPLOY_HOST_KEY" > "$KNOWN_HOSTS"
+          chmod 0600 "$KEY" "$KNOWN_HOSTS"
+
+          PYTHON="$MOENOTES_UPDATER_PYTHON"
+
+          if [ "$MODE" = "seed" ]; then
+            IFS=',' read -ra SEED_REGIONS <<< "$REGIONS"
+            for reg in "${SEED_REGIONS[@]}"; do
+              reg="$(echo "$reg" | xargs)"
+              case "$reg" in
+                tw) SOURCE="$SEED_TW_SOURCE" ;;
+                jp) SOURCE="$SEED_JP_SOURCE" ;;
+                *) echo "Unsupported seed region: $reg"; exit 2 ;;
+              esac
+              echo "=== Seeding story pool region=$reg from $SOURCE ==="
+              status=0
+              "$PYTHON" -B -m deploy.seed_story_pool \
+                --source "$SOURCE" --pool-dir "$POOL" --region "$reg" \
+                --workers "$WORKERS" --publish-meta || status=$?
+              # Exit 1 means isolated per-story failures; verified stories still get mirrored and pushed.
+              [ "$status" -le 1 ] || exit "$status"
+            done
+            "$PYTHON" -B -m updater.story_pool sync-meta \
+              --pool-dir "$POOL" --adv-story-cs CSharp/AdvStory.cs
+          elif [ "$MODE" = "incremental" ]; then
+            echo "=== Pulling lightweight pool metadata via pool-pull (excluding assets/) ==="
+            "$PYTHON" -B -m updater.story_pool pull-meta \
+              --pool-dir "$POOL" --host "$MOENOTES_ASSET_DEPLOY_HOST" \
+              --identity "$KEY" --known-hosts "$KNOWN_HOSTS" \
+              || echo "pool-pull metadata unavailable (fresh pool); continuing"
+
+            echo "=== Preparing MasterData (--include-stories) and verified apk-data ==="
+            "$PYTHON" -B -m deploy.prepare_masterdata --root "$MASTER" --include-stories
+            "$PYTHON" -B -m deploy.fetch_apk_data fetch \
+              --repo "${GITHUB_REPOSITORY}" \
+              --tag "${MOENOTES_APK_DATA_TAG:-apk-data-latest}" \
+              --output "$APK_DATA"
+
+            cp config.runner.toml "$WORK/config.gha.toml"
+            sed -i "s/^workers = .*/workers = $WORKERS/" "$WORK/config.gha.toml"
+            sed -i 's/^videos = .*/videos = 2/' "$WORK/config.gha.toml"
+            sed -i 's/^worker_memory_bytes = .*/worker_memory_bytes = 2147483648/' "$WORK/config.gha.toml"
+            sed -i "s|^data_dir = .*|data_dir = \"$WORK/runner-data\"|" "$WORK/config.gha.toml"
+
+            echo "=== Running incremental story pool producer (with sync-meta) ==="
+            status=0
+            "$PYTHON" -B -m updater.story_pool_producer \
+              --pool-dir "$POOL" --from-release --regions "$REGIONS" \
+              --max-stories "$MAX_STORIES" \
+              --master-root "$MASTER" --apk-data "$APK_DATA" \
+              --assembly CSharp/bin/Release/net10.0/MoenotesAssets.dll \
+              --config "$WORK/config.gha.toml" \
+              --adv-story-cs CSharp/AdvStory.cs \
+              --extract-media-maps --sync-meta || status=$?
+            [ "$status" -le 1 ] || exit "$status"
+            "$PYTHON" -B -m updater.story_pool sync-meta \
+              --pool-dir "$POOL" --adv-story-cs CSharp/AdvStory.cs
+          else
+            echo "Unsupported mode: $MODE"
+            exit 2
+          fi
+
+          echo "=== Pushing story pool via pool-push SSH gate (assets -> models -> meta -> internal) ==="
+          "$PYTHON" -B -m updater.story_pool push \
+            --pool-dir "$POOL" --host "$MOENOTES_ASSET_DEPLOY_HOST" \
+            --identity "$KEY" --known-hosts "$KNOWN_HOSTS"

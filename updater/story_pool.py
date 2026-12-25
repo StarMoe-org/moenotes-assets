@@ -3,13 +3,18 @@
 Layout under ``<pool_dir>/story-pool/`` (aligned with deploy/moenotes-assets.nginx.conf and ssh_gate.py):
   assets/<sha>.<ext>[.gz]                  public immutable content-addressed blobs
   models/<id>.json                         public model manifests
-  internal/manifests/<region>/<advId>.json  private thin story manifests (never under public dirs)
-  internal/pool-ready-<region>.json        private ready index (moenotes.story-index-lite/1)
+  internal/manifests/<region>/<advId>.json  private working copy of thin story manifests
+  internal/pool-ready-<region>.json        private working copy of ready index
+  meta/pool-ready-<region>.json            public browser-ready index (moenotes.story-index-lite/1)
+  meta/manifests/<region>/<advId>.json     public thin Stage 1 manifests
+  meta/media-maps/<region>/<advId>.json    public Stage 2 media maps
+  meta/adv-field-map.json                  public C# AdvStory field/command map
 
-No S3 / object storage SDK: synchronization uses rsync over SSH (``pool-push``) only.
+No S3 / object storage SDK: synchronization uses rsync over SSH (``pool-push`` / ``pool-pull``) only.
 """
 from __future__ import annotations
 
+import argparse
 import gzip
 import hashlib
 import json
@@ -17,6 +22,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shlex
+import subprocess
 import tempfile
 import threading
 import time
@@ -39,6 +45,9 @@ BLOAT_STORY_JSON_RE = re.compile(r"^story/\d+\.json$")
 DEFAULT_POOL_USER = "moenotes-assets-deploy"
 DEFAULT_POOL_PORT = 22
 POOL_RRSYNC_GATE = "pool-push"
+POOL_RRSYNC_PULL_GATE = "pool-pull"
+_POOL_READY_NAME_RE = re.compile(r"^pool-ready-([a-z0-9][a-z0-9_-]{0,31})\.json$")
+_STORY_META_NAME_RE = re.compile(r"^([1-9]\d*)\.json$")
 
 _READY_WRITE_LOCK = threading.Lock()
 
@@ -231,12 +240,15 @@ class StoryPoolIngester:
         max_attempts: int = 4,
         retry_backoff: float = 0.2,
         opener: Callable[[str], bytes] | None = None,
+        publish_public_meta: bool = True,
     ) -> None:
         self.pool_dir = Path(pool_dir)
         self.story_pool_dir = self.pool_dir / "story-pool"
         self.assets_dir = self.story_pool_dir / "assets"
         self.models_dir = self.story_pool_dir / "models"
         self.internal_dir = self.story_pool_dir / "internal"
+        self.meta_dir = self.story_pool_dir / "meta"
+        self.publish_public_meta = publish_public_meta
         self.timeout = timeout
         self.max_attempts = max(1, max_attempts)
         self.retry_backoff = retry_backoff
@@ -486,6 +498,8 @@ class StoryPoolIngester:
         if commit:
             manifest_path = self.internal_dir / "manifests" / region / f"{adv_id}.json"
             atomic_write_json(manifest_path, thin)
+            if self.publish_public_meta:
+                atomic_write_json(self.meta_dir / "manifests" / region / f"{adv_id}.json", thin)
 
         ready_entry: dict[str, Any] = {
             "advId": adv_id,
@@ -555,6 +569,8 @@ class StoryPoolIngester:
                 "stories": rows,
             }
             atomic_write_json(self.internal_dir / f"pool-ready-{region}.json", doc)
+            if self.publish_public_meta:
+                atomic_write_json(self.meta_dir / f"pool-ready-{region}.json", doc)
             return doc
 
 
@@ -598,7 +614,9 @@ def build_pool_push_rsync_cmd(
     sync normally. Never passes `--delete` (the gate also enforces `-no-del`).
     """
     # Allow either (pool_dir, subdir, host=...) or (pool_dir, host, ...) calling conventions.
-    valid_subdirs = ("story-pool/assets/", "story-pool/models/", "story-pool/internal/")
+    valid_subdirs = (
+        "story-pool/assets/", "story-pool/models/", "story-pool/meta/", "story-pool/internal/",
+    )
     if subdir.strip("/") + "/" not in valid_subdirs and not subdir.startswith("story-pool"):
         if host is None and "/" not in subdir and "\\" not in subdir and subdir not in ("", ".", ".."):
             host = subdir
@@ -640,10 +658,190 @@ def build_pool_push_rsync_commands(
     port: int = DEFAULT_POOL_PORT,
     extra_ssh_options: Iterable[str] = (),
 ) -> list[list[str]]:
+    # Immutable blobs first (with --ignore-existing), then mutable model/meta/internal JSON.
     return [
         build_pool_push_rsync_cmd(
             pool_dir, subdir, host=host, user=user, identity=identity, known_hosts=known_hosts,
             port=port, extra_ssh_options=extra_ssh_options,
         )
-        for subdir in ("story-pool/assets/", "story-pool/models/", "story-pool/internal/")
+        for subdir in (
+            "story-pool/assets/", "story-pool/models/", "story-pool/meta/", "story-pool/internal/",
+        )
     ]
+
+
+def _write_bytes_if_changed(path: Path, data: bytes) -> bool:
+    try:
+        if path.is_file() and not path.is_symlink() and path.read_bytes() == data:
+            return False
+    except OSError:
+        pass
+    atomic_write_bytes(path, data)
+    return True
+
+
+def sync_public_story_meta(
+    pool_dir: str | Path,
+    *,
+    adv_story_cs: str | Path | None = None,
+    regions: Iterable[str] | None = None,
+) -> dict[str, Any]:
+    """Atomically mirror verified internal pool metadata into public ``story-pool/meta/``.
+
+    Mirrors ``pool-ready-<region>.json``, ``manifests/<region>/<advId>.json`` and
+    ``media-maps/<region>/<advId>.json`` from ``internal/`` without touching ``internal/`` working state.
+    ``adv-field-map.json`` is exported from ``adv_story_cs`` when supplied, else mirrored from ``internal/``.
+    Safe to run against a live seed/producer directory while rsync uploads run afterwards.
+    """
+    root = Path(pool_dir) / "story-pool"
+    internal = root / "internal"
+    meta = root / "meta"
+    region_filter = None
+    if regions is not None:
+        region_filter = {validate_region(region) for region in regions}
+
+    def region_allowed(region: str) -> bool:
+        return region_filter is None or region in region_filter
+
+    pool_ready = 0
+    for source in sorted(internal.glob("pool-ready-*.json")):
+        match = _POOL_READY_NAME_RE.fullmatch(source.name)
+        if not match or not region_allowed(match.group(1)) or not source.is_file() or source.is_symlink():
+            continue
+        try:
+            doc = json.loads(source.read_bytes().decode("utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError):
+            continue
+        if not isinstance(doc, dict) or doc.get("format") != POOL_READY_FORMAT:
+            continue
+        _write_bytes_if_changed(meta / source.name, source.read_bytes())
+        pool_ready += 1
+
+    def mirror_tree(subdir: str) -> int:
+        count = 0
+        base = internal / subdir
+        if not base.is_dir():
+            return 0
+        for region_dir in sorted(base.iterdir()):
+            if not region_dir.is_dir() or region_dir.is_symlink() or not REGION_RE.fullmatch(region_dir.name):
+                continue
+            if not region_allowed(region_dir.name):
+                continue
+            for source in sorted(region_dir.glob("*.json")):
+                if not _STORY_META_NAME_RE.fullmatch(source.name) or not source.is_file() or source.is_symlink():
+                    continue
+                _write_bytes_if_changed(meta / subdir / region_dir.name / source.name, source.read_bytes())
+                count += 1
+        return count
+
+    manifests = mirror_tree("manifests")
+    media_maps = mirror_tree("media-maps")
+
+    field_map_written = False
+    if adv_story_cs is not None:
+        from updater.story_assembly import build_adv_field_map
+
+        field_map = build_adv_field_map(adv_story_cs)
+        atomic_write_json(meta / "adv-field-map.json", field_map)
+        field_map_written = True
+    else:
+        internal_field_map = internal / "adv-field-map.json"
+        if internal_field_map.is_file() and not internal_field_map.is_symlink():
+            field_map_written = _write_bytes_if_changed(
+                meta / "adv-field-map.json", internal_field_map.read_bytes()
+            ) or (meta / "adv-field-map.json").is_file()
+
+    return {
+        "poolReady": pool_ready,
+        "manifests": manifests,
+        "mediaMaps": media_maps,
+        "advFieldMap": field_map_written,
+    }
+
+
+def build_pool_pull_rsync_cmd(
+    pool_dir: str | Path,
+    *,
+    host: str,
+    user: str = DEFAULT_POOL_USER,
+    identity: str | Path | None = None,
+    known_hosts: str | Path | None = None,
+    port: int = DEFAULT_POOL_PORT,
+    exclude_assets: bool = True,
+    extra_ssh_options: Iterable[str] = (),
+) -> list[str]:
+    """Build a read-only ``pool-pull`` rsync command for lightweight pool metadata (assets excluded by default)."""
+    if not isinstance(host, str) or not host or any(ch in host for ch in " \t\r\n"):
+        raise StoryPoolError(f"invalid pool pull host: {host!r}")
+    if not isinstance(user, str) or not user or any(ch in user for ch in " \t\r\n@"):
+        raise StoryPoolError(f"invalid pool pull user: {user!r}")
+    ssh_parts = _ssh_transport_parts(identity, known_hosts, port, extra_ssh_options)
+    local_root = Path(pool_dir)
+    local_root.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        "rsync",
+        "-rltpz", "--partial", "--info=stats2",
+    ]
+    if exclude_assets:
+        cmd += ["--exclude=/story-pool/assets/"]
+    cmd += [
+        "--rsync-path=" + POOL_RRSYNC_PULL_GATE,
+        "-e", " ".join(shlex.quote(part) for part in ssh_parts),
+        f"{user}@{host}:./story-pool",
+        str(local_root.resolve()).replace("\\", "/").rstrip("/") + "/",
+    ]
+    return cmd
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Story pool public metadata sync and rsync gate helpers.")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sync_cmd = sub.add_parser("sync-meta", help="Atomically mirror internal pool metadata into story-pool/meta/")
+    sync_cmd.add_argument("--pool-dir", required=True, type=Path)
+    sync_cmd.add_argument("--adv-story-cs", type=Path, help="Path to CSharp/AdvStory.cs for adv-field-map.json")
+    sync_cmd.add_argument("--region", action="append", help="Restrict pool-ready/manifest mirroring to region (repeatable)")
+
+    push_cmd = sub.add_parser("push", help="Push pool subdirectories via the pool-push SSH gate")
+    push_cmd.add_argument("--pool-dir", required=True, type=Path)
+    push_cmd.add_argument("--host", default=None)
+    push_cmd.add_argument("--user", default=DEFAULT_POOL_USER)
+    push_cmd.add_argument("--identity", required=True)
+    push_cmd.add_argument("--known-hosts", required=True)
+    push_cmd.add_argument("--ssh-port", type=int, default=DEFAULT_POOL_PORT)
+
+    pull_cmd = sub.add_parser("pull-meta", help="Pull lightweight pool metadata via pool-pull (excluding assets/)")
+    pull_cmd.add_argument("--pool-dir", required=True, type=Path)
+    pull_cmd.add_argument("--host", default=None)
+    pull_cmd.add_argument("--user", default=DEFAULT_POOL_USER)
+    pull_cmd.add_argument("--identity", required=True)
+    pull_cmd.add_argument("--known-hosts", required=True)
+    pull_cmd.add_argument("--ssh-port", type=int, default=DEFAULT_POOL_PORT)
+    pull_cmd.add_argument("--include-assets", action="store_true", help="Do not exclude story-pool/assets/")
+
+    args = parser.parse_args(argv)
+    if args.command == "sync-meta":
+        summary = sync_public_story_meta(args.pool_dir, adv_story_cs=args.adv_story_cs, regions=args.region)
+        print(json.dumps(summary, sort_keys=True))
+        return 0
+
+    host = args.host or os.environ.get("MOENOTES_ASSET_DEPLOY_HOST", "")
+    if not host:
+        raise SystemExit("--host (or MOENOTES_ASSET_DEPLOY_HOST) is required")
+    if args.command == "push":
+        commands = build_pool_push_rsync_commands(
+            args.pool_dir, host=host, user=args.user, identity=args.identity,
+            known_hosts=args.known_hosts, port=args.ssh_port,
+        )
+    else:
+        commands = [build_pool_pull_rsync_cmd(
+            args.pool_dir, host=host, user=args.user, identity=args.identity,
+            known_hosts=args.known_hosts, port=args.ssh_port, exclude_assets=not args.include_assets,
+        )]
+    for command in commands:
+        subprocess.run(command, check=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

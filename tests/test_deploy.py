@@ -278,9 +278,9 @@ class StepFiveRsyncAndNginxTests(unittest.TestCase):
         self.assertFalse(any(line.strip().startswith("gzip_static") for line in conf.splitlines() if not line.strip().startswith("#")))
         self.assertNotIn("application/gzip", conf)
         blocks = conf.split("location ")[1:]
-        self.assertEqual(len(blocks), 7)
+        self.assertEqual(len(blocks), 8)
         public_blocks = [block for block in blocks if "/internal/" not in block.split("\n", 1)[0]]
-        self.assertEqual(len(public_blocks), 5)
+        self.assertEqual(len(public_blocks), 6)
         for block in public_blocks:
             self.assertIn("add_header", block)
             self.assertIn('add_header Access-Control-Allow-Origin "*" always;', block)
@@ -289,7 +289,7 @@ class StepFiveRsyncAndNginxTests(unittest.TestCase):
             self.assertNotIn("Content-Encoding", block)
 
         workflow = (root / ".github" / "workflows" / "release-assets.yml").read_text(encoding="utf-8")
-        self.assertIn("updater.site --store \"$STORE\" --output \"$DELTA\" --link-manifest --omit-site-index-hashes", workflow)
+        self.assertIn("updater.site --store \"$STORE\" --output \"$DELTA\" --link-manifest --omit-site-index-hashes --include-story-tables", workflow)
 
 
 class PoolInfrastructureTests(unittest.TestCase):
@@ -384,6 +384,16 @@ class PoolInfrastructureTests(unittest.TestCase):
         self.assertIn('add_header Cache-Control "no-cache" always;', models)
         self.assertNotIn("max-age=31536000", models)
 
+        meta = by_location["^~ /moenotes-assets/pool/story-pool/meta/"]
+        self.assertIn("alias /mnt/storage/moenotes-assets/pool/story-pool/meta/;", meta)
+        self.assertIn("gzip on;", meta)
+        self.assertIn("gzip_vary on;", meta)
+        self.assertIn("gzip_types application/json;", meta)
+        self.assertNotIn("gzip off;", meta)
+        self.assertNotIn("gzip_static", meta)
+        self.assertIn('add_header Cache-Control "no-cache" always;', meta)
+        self.assertNotIn("max-age=31536000", meta)
+
         music = by_location["^~ /moenotes-assets/pool/music/"]
         self.assertIn("alias /mnt/storage/moenotes-assets/pool/music/;", music)
         self.assertIn("gzip on;", music)
@@ -395,6 +405,7 @@ class PoolInfrastructureTests(unittest.TestCase):
             "^~ /moenotes-assets/versions/",
             "^~ /moenotes-assets/pool/story-pool/assets/",
             "^~ /moenotes-assets/pool/story-pool/models/",
+            "^~ /moenotes-assets/pool/story-pool/meta/",
             "^~ /moenotes-assets/pool/music/",
         ]
         for selector in public_selectors:
@@ -413,7 +424,7 @@ class PoolInfrastructureTests(unittest.TestCase):
     def test_install_server_creates_public_and_restricted_pool_directories(self):
         script = (self.NGINX_ROOT / "deploy" / "install-server.sh").read_text(encoding="utf-8")
         lines = [line.strip() for line in script.splitlines() if line.strip().startswith("install -d ")]
-        public_dirs = ["$root/pool", "$root/pool/story-pool", "$root/pool/story-pool/assets", "$root/pool/story-pool/models", "$root/pool/music"]
+        public_dirs = ["$root/pool", "$root/pool/story-pool", "$root/pool/story-pool/assets", "$root/pool/story-pool/models", "$root/pool/story-pool/meta", "$root/pool/music"]
         internal_dirs = ["$root/pool/internal", "$root/pool/story-pool/internal"]
         writable = [line for line in lines if '-m 2775' in line and '"$root/pool"' in line]
         self.assertEqual(len(writable), 1)
@@ -426,6 +437,34 @@ class PoolInfrastructureTests(unittest.TestCase):
         for directory in internal_dirs:
             self.assertIn(f'"{directory}"', restricted[0])
             self.assertNotIn(f'"{directory}"', writable[0])
+
+    def test_release_story_pool_workflow_yaml_and_contract(self):
+        import yaml
+        root = self.NGINX_ROOT
+        raw = (root / ".github" / "workflows" / "release-story-pool.yml").read_text(encoding="utf-8")
+        doc = yaml.safe_load(raw)
+        on_block = doc.get("on") or doc.get(True)
+        inputs = on_block["workflow_dispatch"]["inputs"]
+        self.assertEqual(inputs["mode"]["options"], ["incremental", "seed"])
+        self.assertEqual(inputs["mode"]["default"], "incremental")
+        self.assertEqual(inputs["regions"]["default"], "tw,jp")
+        self.assertEqual(inputs["max_stories"]["default"], "50")
+        self.assertEqual(inputs["workers"]["default"], "6")
+        self.assertEqual(inputs["seed_tw_source"]["default"], "https://storage.bdon.moe/moenotes")
+        self.assertEqual(inputs["seed_jp_source"]["default"], "https://storage.bdon.moe/moenotes/jp")
+        self.assertEqual(doc["concurrency"]["group"], "moenotes-story-pool")
+        job = doc["jobs"]["story-pool"]
+        self.assertEqual(job["timeout-minutes"], 330)
+        self.assertEqual(job["env"]["MOENOTES_ASSET_DEPLOY_HOST"], "109.110.170.39")
+        self.assertIn("ssh-ed25519", job["env"]["MOENOTES_ASSET_DEPLOY_HOST_KEY"])
+        self.assertIn("deploy.seed_story_pool", raw)
+        self.assertIn("updater.story_pool_producer", raw)
+        self.assertIn("sync-meta", raw)
+        self.assertIn("pull-meta", raw)
+        self.assertIn("--include-stories", raw)
+        self.assertIn("pool-push", raw)
+        self.assertIn("secrets.MOENOTES_ASSET_DEPLOY_KEY_B64", raw)
+        self.assertIn("secrets.MOENOTES_JP_VERSION_BROKER_TOKEN", raw)
 
 if __name__ == "__main__":
     unittest.main()

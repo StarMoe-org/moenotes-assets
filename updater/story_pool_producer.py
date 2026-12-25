@@ -7,18 +7,21 @@ Tracks `(advId, region, clientVersion, resourceSnapshot, playbackMode)` fingerpr
 
 CLI:
   python -B -m updater.story_pool_producer --pool-dir /srv/pool --region tw --specs specs.json
+  python -B -m updater.story_pool_producer --pool-dir /srv/pool --from-release --regions tw,jp --sync-meta
 """
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import json
 import logging
+import os
 from pathlib import Path
 import shlex
 import subprocess
 import sys
 import tempfile
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Iterator
 
 if __package__ in (None, ""):  # Direct script invocation support.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -32,8 +35,19 @@ from updater.story_pool import (  # noqa: E402
     build_pool_push_rsync_commands,
     iter_descriptor_blobs,
     sanitize_files,
+    sync_public_story_meta,
     validate_region,
     verify_overlay_closure,
+)
+from updater.story_assembly import (  # noqa: E402
+    build_adv_field_map,
+    extract_story_media_map_from_pool,
+    write_adv_field_map,
+)
+
+# C# AssetService.PlayerScopes: every catalog scope must be planned before a stories-only build.
+PLAYER_CATALOG_SCOPES = (
+    ("tw", "zh-Hant"), ("tw", "zh-Hans"), ("en", "en"), ("kr", "ko"), ("jp", "ja"),
 )
 
 LOGGER = logging.getLogger("updater.story_pool_producer")
@@ -131,6 +145,9 @@ def produce_story_pool(
     *,
     builder: StoryBuilder | None = None,
     ingester: StoryPoolIngester | None = None,
+    extract_media_maps: bool = False,
+    publish_public_meta: bool = True,
+    adv_field_map: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Incrementally build/ingest changed story specs into the shared content-addressed pool.
 
@@ -198,9 +215,22 @@ def produce_story_pool(
             stories_state[str(adv_id)] = {"fingerprint": fingerprint, "region": spec_region}
             _write_state(pool, stories_state)
             rebuilt += 1
+            if extract_media_maps:
+                try:
+                    extract_story_media_map_from_pool(
+                        pool_dir, spec_region, adv_id, adv_field_map=adv_field_map,
+                        publish_public_meta=publish_public_meta,
+                    )
+                except Exception as map_error:  # Stage 1 thin manifest remains playable if Stage 2 extraction fails.
+                    LOGGER.warning("media-map extraction skipped for advId=%s region=%s: %s", adv_id, spec_region, map_error)
         except Exception as error:  # Fail closed: keep prior ready stories, manifests and state untouched.
             LOGGER.warning("story pool producer failed for advId=%s region=%s: %s", adv_id, spec_region, error)
             failures.append({"advId": adv_id, "error": str(error)[:500]})
+
+    if publish_public_meta:
+        if adv_field_map is not None:
+            write_adv_field_map(pool_dir, adv_field_map, publish_public_meta=True)
+        sync_public_story_meta(pool_dir)
 
     return {
         "region": default_region,
@@ -215,11 +245,151 @@ def produce_story_pool(
     }
 
 
+def parse_regions(value: str | Iterable[str]) -> list[str]:
+    raw = value.split(",") if isinstance(value, str) else list(value)
+    regions: list[str] = []
+    for item in raw:
+        for token in str(item).split(","):
+            token = token.strip()
+            if token:
+                regions.append(validate_region(token))
+    if not regions:
+        raise StoryPoolError("at least one region is required")
+    return list(dict.fromkeys(regions))
+
+
+@contextmanager
+def _player_env(master_root: Path, apk_data: Path) -> Iterator[None]:
+    keys = ("MOENOTES_PLAYER_MASTER_ROOT", "MOENOTES_PLAYER_APK_DATA")
+    saved = {key: os.environ.get(key) for key in keys}
+    os.environ["MOENOTES_PLAYER_MASTER_ROOT"] = str(master_root)
+    os.environ["MOENOTES_PLAYER_APK_DATA"] = str(apk_data)
+    try:
+        yield
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
+def _master_snapshot_label(master_root: Path, region: str) -> str:
+    try:
+        doc = json.loads((master_root / "current_version.json").read_text(encoding="utf-8"))
+        entry = doc.get("regions", {}).get(region)
+        if isinstance(entry, dict) and isinstance(entry.get("version"), (str, int)):
+            return str(entry["version"])
+        if isinstance(entry, dict) and isinstance(entry.get("data_version"), str):
+            return entry["data_version"]
+    except (OSError, ValueError):
+        pass
+    return "unknown"
+
+
+def build_release_story_specs(
+    pool_dir: str | Path,
+    regions: Iterable[str],
+    *,
+    max_stories: int,
+    master_root: str | Path,
+    apk_data: str | Path,
+    assembly: str | Path,
+    config: str | Path,
+    source_opener: Callable[..., Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Build candidate C# story sites (`stories_only=True`) and return producer specs for ingestion.
+
+    For `max_stories > 0`, stories already listed in the requested pool-ready indexes are skipped so each run
+    advances to new episodes; `max_stories == 0` builds every eligible story to refresh changed fingerprints.
+    """
+    if type(max_stories) is not int or max_stories < 0:
+        raise StoryPoolError("max_stories must be a non-negative integer")
+    selected_regions = parse_regions(regions)
+    master_path, apk_path = Path(master_root).resolve(), Path(apk_data).resolve()
+    if not master_path.is_dir() or not apk_path.is_dir():
+        raise StoryPoolError("master_root and apk_data must be existing directories")
+
+    skip_ids: set[int] = set()
+    if max_stories > 0:
+        pool = StoryPoolIngester(pool_dir, publish_public_meta=False)
+        for reg in selected_regions:
+            doc = pool.read_pool_ready(reg)
+            for row in (doc or {}).get("stories", []):
+                if isinstance(row, dict) and type(row.get("advId")) is int and row["advId"] > 0:
+                    skip_ids.add(row["advId"])
+
+    if source_opener is None:
+        from updater.source import open_source
+
+        source_opener = open_source
+
+    with _player_env(master_path, apk_path):
+        with source_opener(assembly, config) as source:
+            for scope_region, locale in PLAYER_CATALOG_SCOPES:
+                source.plan_catalog(scope_region, locale, skip_stories=False)
+            result = source.build_stories(
+                story_skip_ids=sorted(skip_ids) if (skip_ids and max_stories > 0) else None,
+                story_batch_limit=max_stories,
+            )
+
+    specs: list[dict[str, Any]] = []
+    raw_path = result.get("path") if isinstance(result, dict) else None
+    if isinstance(raw_path, str) and raw_path and Path(raw_path).is_dir():
+        site_root = Path(raw_path).resolve()
+        for reg in selected_regions:
+            reg_root = site_root / "jp" if reg == "jp" else site_root
+            index_path = reg_root / "stories.json"
+            if not index_path.is_file():
+                continue
+            index = json.loads(index_path.read_text(encoding="utf-8"))
+            rows = index.get("stories") if isinstance(index, dict) else None
+            if not isinstance(rows, list):
+                continue
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                adv_id = None
+                if isinstance(row.get("id"), str) and row["id"].isdigit():
+                    adv_id = int(row["id"])
+                elif type(row.get("advId")) is int:
+                    adv_id = row["advId"]
+                elif isinstance(row.get("manifest"), str) and row["manifest"].rsplit("/", 1)[-1].endswith(".json"):
+                    stem = row["manifest"].rsplit("/", 1)[-1][:-5]
+                    adv_id = int(stem) if stem.isdigit() else None
+                if not adv_id or adv_id <= 0:
+                    continue
+                specs.append({
+                    "advId": adv_id,
+                    "region": reg,
+                    "clientVersion": _master_snapshot_label(master_path, reg),
+                    "resourceSnapshot": _master_snapshot_label(master_path, reg),
+                    "playbackMode": 1 if row.get("playbackMode") == 1 else 0,
+                    "asset": row.get("asset") if isinstance(row.get("asset"), str) else "",
+                    "title": row.get("title") if isinstance(row.get("title"), str) else None,
+                    "siteDir": str(reg_root),
+                })
+    return specs
+
+
 def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Incremental Story atomic pool producer (M7).")
     parser.add_argument("--pool-dir", required=True, help="Pool root directory containing story-pool/")
     parser.add_argument("--region", help="Default region for candidate specs without their own region")
-    parser.add_argument("--specs", required=True, help="Path to JSON list of candidate story specs (or '-' for stdin)")
+    parser.add_argument("--specs", help="Path to JSON list of candidate story specs (or '-' for stdin)")
+    parser.add_argument("--from-release", action="store_true",
+                        help="Build candidate story sites directly with C# asset-source before ingesting")
+    parser.add_argument("--regions", default="tw,jp", help="Comma-separated regions for --from-release (default: tw,jp)")
+    parser.add_argument("--max-stories", type=int, default=50, help="Max new stories per region batch (0 = all)")
+    parser.add_argument("--master-root", type=Path, help="MasterData mirror root for --from-release")
+    parser.add_argument("--apk-data", type=Path, help="Verified APK data directory for --from-release")
+    parser.add_argument("--assembly", type=Path, default=Path("CSharp/bin/Release/net10.0/MoenotesAssets.dll"))
+    parser.add_argument("--config", type=Path, help="C# runner TOML config for --from-release")
+    parser.add_argument("--adv-story-cs", type=Path, help="CSharp/AdvStory.cs path to export adv-field-map.json")
+    parser.add_argument("--extract-media-maps", action="store_true",
+                        help="Extract Stage 2 media maps for rebuilt stories from verified pool blobs")
+    parser.add_argument("--sync-meta", action="store_true",
+                        help="Run sync-meta into story-pool/meta/ after producing")
     parser.add_argument("--build-command", help="Optional default build command template ({work_dir}, {advId})")
     parser.add_argument("--push", action="store_true", help="Push changed pool files via pool-push rsync afterwards")
     parser.add_argument("--host", help="Remote static assets server host for --push")
@@ -232,11 +402,31 @@ def _build_arg_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = _build_arg_parser().parse_args(argv)
-    raw = sys.stdin.read() if args.specs == "-" else Path(args.specs).read_text(encoding="utf-8")
-    parsed = json.loads(raw)
-    specs = parsed.get("stories") if isinstance(parsed, dict) else parsed
-    if not isinstance(specs, list):
-        raise SystemExit("--specs must decode to a JSON list of story specs")
+    field_map = None
+    if args.adv_story_cs:
+        field_map = build_adv_field_map(args.adv_story_cs)
+        write_adv_field_map(args.pool_dir, field_map)
+
+    if args.from_release:
+        if not (args.master_root and args.apk_data and args.config):
+            raise SystemExit("--from-release requires --master-root, --apk-data and --config")
+        try:
+            regions = parse_regions(args.regions)
+        except StoryPoolError as error:
+            raise SystemExit(str(error)) from error
+        specs = build_release_story_specs(
+            args.pool_dir, regions, max_stories=args.max_stories,
+            master_root=args.master_root, apk_data=args.apk_data,
+            assembly=args.assembly, config=args.config,
+        )
+    else:
+        if not args.specs:
+            raise SystemExit("either --specs or --from-release is required")
+        raw = sys.stdin.read() if args.specs == "-" else Path(args.specs).read_text(encoding="utf-8")
+        parsed = json.loads(raw)
+        specs = parsed.get("stories") if isinstance(parsed, dict) else parsed
+        if not isinstance(specs, list):
+            raise SystemExit("--specs must decode to a JSON list of story specs")
 
     builder_override = None
     if args.build_command:
@@ -249,7 +439,13 @@ def main(argv: list[str] | None = None) -> int:
 
         builder_override = default_builder
 
-    summary = produce_story_pool(specs, args.pool_dir, args.region, builder=builder_override)
+    summary = produce_story_pool(
+        specs, args.pool_dir, args.region, builder=builder_override,
+        extract_media_maps=args.extract_media_maps, adv_field_map=field_map,
+    )
+    if args.sync_meta:
+        sync_meta_summary = sync_public_story_meta(args.pool_dir, adv_story_cs=args.adv_story_cs)
+        summary["syncMeta"] = sync_meta_summary
     if args.push:
         if not args.host:
             raise SystemExit("--host is required with --push")

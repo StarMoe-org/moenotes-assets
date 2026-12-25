@@ -13,9 +13,16 @@ import unittest
 from deploy.seed_story_pool import build_pool_push_rsync_cmd, seed_story_pool
 from updater.story_pool import (
     POOL_READY_FORMAT,
+    build_pool_pull_rsync_cmd,
     build_pool_push_rsync_commands,
+    main as story_pool_main,
+    sync_public_story_meta,
 )
-from updater.story_pool_producer import default_story_builder, produce_story_pool
+from updater.story_pool_producer import (
+    build_release_story_specs,
+    default_story_builder,
+    produce_story_pool,
+)
 
 SITE_PREFIX = "/moenotes"
 
@@ -266,6 +273,11 @@ class StoryPoolSeedTests(unittest.TestCase):
             self.assertFalse((story_pool / "stories").exists())
             for rel in ("pool-ready-tw.json", "manifests/tw/10001.json", "manifests/tw/10200.json"):
                 self.assertTrue((story_pool / "internal" / rel).is_file(), rel)
+            # Browser-readable public mirrors exist alongside internal/ and never expose producer-state.
+            for rel in ("pool-ready-tw.json", "manifests/tw/10001.json", "manifests/tw/10200.json"):
+                self.assertEqual((story_pool / "meta" / rel).read_bytes(), (story_pool / "internal" / rel).read_bytes())
+            self.assertFalse((story_pool / "meta" / "producer-state.json").exists())
+            self.assertFalse((story_pool / "meta" / "internal").exists())
             for corrupt_id in fixture["corrupt_ids"]:
                 self.assertFalse((story_pool / "internal" / "manifests" / "tw" / f"{corrupt_id}.json").exists())
 
@@ -436,17 +448,117 @@ class PoolPushRsyncCmdTests(unittest.TestCase):
         all_cmds = build_pool_push_rsync_commands(
             Path("/srv/pool"), host="109.110.170.39", identity="key", known_hosts="kh",
         )
-        self.assertEqual(len(all_cmds), 3)
+        self.assertEqual(len(all_cmds), 4)
         self.assertIn("--ignore-existing", all_cmds[0])
-        self.assertNotIn("--ignore-existing", all_cmds[1])
-        self.assertNotIn("--ignore-existing", all_cmds[2])
+        self.assertTrue(all_cmds[0][-1].endswith(":./story-pool/assets/"))
+        self.assertTrue(all_cmds[1][-1].endswith(":./story-pool/models/"))
+        self.assertTrue(all_cmds[2][-1].endswith(":./story-pool/meta/"))
+        self.assertTrue(all_cmds[3][-1].endswith(":./story-pool/internal/"))
+        for cmd in all_cmds[1:]:
+            self.assertNotIn("--ignore-existing", cmd)
         for one in all_cmds:
             self.assertIn("--rsync-path=pool-push", one)
             self.assertFalse(any(arg.startswith("--delete") for arg in one))
             self.assertTrue(one[-1].endswith(":./story-pool/" + one[-1].split(":./story-pool/")[1]))
 
+        pull = build_pool_pull_rsync_cmd(
+            Path("/srv/pool"), host="109.110.170.39", identity="key", known_hosts="kh",
+        )
+        self.assertIn("--rsync-path=pool-pull", pull)
+        self.assertIn("--exclude=/story-pool/assets/", pull)
+        self.assertIn("moenotes-assets-deploy@109.110.170.39:./story-pool", pull)
+        self.assertNotIn("--rsync-path=pool-push", pull)
+
         with self.assertRaises(Exception):
             build_pool_push_rsync_cmd(Path("/srv/pool"), "../escape", host="109.110.170.39")
+
+
+class PublicMetaSyncTests(unittest.TestCase):
+    def test_sync_meta_restores_deleted_public_meta_and_exports_field_map(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pool_dir = Path(tmp)
+            internal = pool_dir / "story-pool" / "internal"
+            (internal / "manifests" / "tw").mkdir(parents=True)
+            (internal / "media-maps" / "tw").mkdir(parents=True)
+            ready = {"format": POOL_READY_FORMAT, "region": "tw", "count": 1,
+                     "stories": [{"advId": 10001, "asset": "a"}]}
+            (internal / "pool-ready-tw.json").write_text(json.dumps(ready), encoding="utf-8")
+            thin = {"format": "ournotes.story-manifest/2", "advId": 10001, "files": {}, "models": {}}
+            (internal / "manifests" / "tw" / "10001.json").write_text(json.dumps(thin), encoding="utf-8")
+            mm = {"format": "moenotes.story-media-map/1", "advId": 10001}
+            (internal / "media-maps" / "tw" / "10001.json").write_text(json.dumps(mm), encoding="utf-8")
+            # Reject traversal-like or non-numeric names and private producer state.
+            (internal / "manifests" / "tw" / "bad.json").write_text("{}", encoding="utf-8")
+            (internal / "producer-state.json").write_text("{}", encoding="utf-8")
+
+            adv_cs = Path(__file__).resolve().parents[1] / "CSharp" / "AdvStory.cs"
+            rc = story_pool_main([
+                "sync-meta", "--pool-dir", str(pool_dir), "--adv-story-cs", str(adv_cs),
+            ])
+            self.assertEqual(rc, 0)
+            meta = pool_dir / "story-pool" / "meta"
+            self.assertEqual(json.loads((meta / "pool-ready-tw.json").read_text()), ready)
+            self.assertEqual(json.loads((meta / "manifests" / "tw" / "10001.json").read_text()), thin)
+            self.assertEqual(json.loads((meta / "media-maps" / "tw" / "10001.json").read_text()), mm)
+            self.assertFalse((meta / "manifests" / "tw" / "bad.json").exists())
+            self.assertFalse((meta / "producer-state.json").exists())
+            field_map = json.loads((meta / "adv-field-map.json").read_text(encoding="utf-8"))
+            self.assertEqual(field_map["format"], "moenotes.adv-field-map/1")
+            self.assertEqual(len(field_map["commands"]), 68)
+
+            # Simulate an already-running seed directory whose meta/ was wiped: sync-meta repopulates in one pass.
+            import shutil
+            shutil.rmtree(meta)
+            summary = sync_public_story_meta(pool_dir)
+            self.assertEqual(summary["manifests"], 1)
+            self.assertTrue((meta / "pool-ready-tw.json").is_file())
+
+
+class BuildReleaseSpecsTests(unittest.TestCase):
+    def test_build_release_story_specs_plans_catalogs_and_maps_regional_roots(self):
+        from contextlib import contextmanager
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            master, apk, pool_dir = base / "master", base / "apk", base / "pool"
+            master.mkdir(); apk.mkdir()
+            (master / "current_version.json").write_text(json.dumps({"regions": {"tw": {"version": "9"}}}))
+            built = base / "built"
+            (built / "jp").mkdir(parents=True)
+            (built / "stories.json").write_text(json.dumps({
+                "format": "ournotes.stories/1",
+                "stories": [{"id": "101", "manifest": "stories/101.json", "asset": "a"}],
+            }))
+            (built / "jp" / "stories.json").write_text(json.dumps({
+                "format": "ournotes.stories/1",
+                "stories": [{"id": "201", "manifest": "stories/201.json", "asset": "b", "playbackMode": 1}],
+            }))
+            from updater.story_pool import StoryPoolIngester
+            StoryPoolIngester(pool_dir).update_pool_ready("tw", {555: {"advId": 555}})
+
+            calls = {"plans": [], "build": None}
+
+            class FakeSource:
+                def plan_catalog(self, region, locale, skip_stories=False):
+                    calls["plans"].append((region, locale))
+                    return {}
+
+                def build_stories(self, **kwargs):
+                    calls["build"] = kwargs
+                    return {"path": str(built), "story_count": 2}
+
+            @contextmanager
+            def opener(assembly, config):
+                yield FakeSource()
+
+            specs = build_release_story_specs(
+                pool_dir, ["tw", "jp"], max_stories=5, master_root=master, apk_data=apk,
+                assembly="asm.dll", config="cfg.toml", source_opener=opener,
+            )
+            self.assertEqual(len(calls["plans"]), 5)
+            self.assertEqual(calls["build"], {"story_skip_ids": [555], "story_batch_limit": 5})
+            self.assertEqual({(s["region"], s["advId"]) for s in specs}, {("tw", 101), ("jp", 201)})
+            self.assertEqual(specs[0]["siteDir"], str(built.resolve()))
+            self.assertEqual(specs[1]["siteDir"], str((built / "jp").resolve()))
 
 
 if __name__ == "__main__":

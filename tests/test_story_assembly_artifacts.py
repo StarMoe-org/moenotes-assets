@@ -12,6 +12,7 @@ from updater.story_assembly import (
     build_adv_field_map,
     build_story_media_map,
     enrich_commands_reference,
+    extract_story_media_map_from_pool,
 )
 from updater.story_pool import StoryPoolError
 
@@ -238,6 +239,12 @@ class StoryMediaMapTests(unittest.TestCase):
             # Never written to a public enumerable path.
             self.assertFalse((Path(tmp) / "story-pool" / "media-maps").exists())
             self.assertFalse((Path(tmp) / "story-pool" / "stories").exists())
+            # Browser-readable public mirrors under story-pool/meta/.
+            self.assertTrue((Path(tmp) / "story-pool" / "meta" / "media-maps" / "tw" / "10001.json").is_file())
+            self.assertEqual(
+                json.loads((Path(tmp) / "story-pool" / "meta" / "adv-field-map.json").read_text(encoding="utf-8")),
+                field_map,
+            )
 
     def test_overlay_media_map_includes_overlay_block(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -274,6 +281,57 @@ class StoryMediaMapTests(unittest.TestCase):
                     / "jp"
                     / "10001.json"
                 ).is_file()
+            )
+
+
+class PoolMediaMapExtractionTests(unittest.TestCase):
+    def test_extract_from_verified_pool_blobs_writes_internal_and_public_meta(self):
+        import hashlib
+        field_map = build_adv_field_map(ADV_STORY_CS)
+        with tempfile.TemporaryDirectory() as tmp:
+            pool_root = Path(tmp) / "story-pool"
+            (pool_root / "internal" / "manifests" / "tw").mkdir(parents=True)
+            manifest = _manifest(0)
+            docs = {
+                "1": _episode_doc(0),
+                "2": _story_doc(0),
+                "3": _scene_doc(),
+                "4": _ui_doc(),
+            }
+            (pool_root / "assets").mkdir(parents=True, exist_ok=True)
+            real_files = {}
+            for key, desc in manifest["files"].items():
+                doc = docs.get(desc["asset"].split("/")[-1][:1])
+                if doc is None:
+                    continue  # leave non-JSON media descriptors pointing at pool blobs only
+                raw = json.dumps(doc, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                sha = hashlib.sha256(raw).hexdigest()
+                rel = f"assets/{sha}.json"
+                target = pool_root / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(raw)
+                real_files[key] = {"asset": rel, "size": len(raw)}
+            for lang in manifest["languages"]:
+                # Give every language the same JSON ui/fonts blob so no missing pool blob is dereferenced.
+                raw_fonts = b'{"fonts":[]}'
+                sha_f = hashlib.sha256(raw_fonts).hexdigest()
+                (pool_root / f"assets/{sha_f}.json").write_bytes(raw_fonts)
+                manifest["languages"][lang]["files"]["ui/fonts.json"] = {"asset": f"assets/{sha_f}.json"}
+            manifest["files"].update(real_files)
+            manifest["files"]["ui/ui.json"] = real_files["ui/ui.json"]
+            thin_path = pool_root / "internal" / "manifests" / "tw" / "10001.json"
+            thin_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+            media_map = extract_story_media_map_from_pool(
+                Path(tmp), "tw", 10001, adv_field_map=field_map,
+            )
+            self.assertEqual(media_map["format"], STORY_MEDIA_MAP_FORMAT)
+            self.assertEqual(media_map["master"]["_titleTextId"], "8888")
+            self.assertEqual(media_map["audioIndex"], {"voice_sheet": "audio/voice", "bgm_sheet": "audio/bgm"})
+            self.assertTrue((pool_root / "internal" / "media-maps" / "tw" / "10001.json").is_file())
+            self.assertEqual(
+                json.loads((pool_root / "meta" / "media-maps" / "tw" / "10001.json").read_text(encoding="utf-8")),
+                media_map,
             )
 
 

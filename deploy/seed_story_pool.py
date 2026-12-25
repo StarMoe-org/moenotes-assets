@@ -5,7 +5,8 @@ Reads `<source_root>/stories.json` (`ournotes.stories/1`) and every `stories/<ad
 (`ournotes.story-manifest/2`), collects the runtime descriptor closure (common files, all committed
 language groups, referenced `models/<id>.json` files and 2/3/4-tuple `parts`), strips dead/bloat files
 (`sources/*`, `resources/*`, `story/<id>.json`), verifies every blob's SHA-256 / size / stored wire length,
-and writes thin manifests plus `pool-ready-<region>.json` strictly under `story-pool/internal/`.
+and writes thin manifests plus `pool-ready-<region>.json` under `story-pool/internal/` and mirrors browser-readable
+copies under `story-pool/meta/` (enabled by default).
 
 Example:
   python -B -m deploy.seed_story_pool --source https://storage.bdon.moe/moenotes \
@@ -35,6 +36,7 @@ from updater.story_pool import (  # noqa: E402
     atomic_write_json,
     build_pool_push_rsync_cmd,
     build_pool_push_rsync_commands,
+    sync_public_story_meta,
     validate_region,
 )
 
@@ -46,6 +48,8 @@ def seed_story_pool(
     *,
     workers: int = 4,
     ingester: StoryPoolIngester | None = None,
+    publish_public_meta: bool = True,
+    adv_story_cs: str | Path | None = None,
 ) -> dict[str, Any]:
     """Migrate a legacy story site into `<pool_dir>/story-pool` and return the JSON summary report."""
     validate_region(region)
@@ -89,6 +93,8 @@ def seed_story_pool(
     for adv_id, result, error in ordered:
         if result is not None and adv_id is not None:
             atomic_write_json(pool.internal_dir / "manifests" / region / f"{adv_id}.json", result["thinManifest"])
+            if publish_public_meta and pool.publish_public_meta:
+                atomic_write_json(pool.meta_dir / "manifests" / region / f"{adv_id}.json", result["thinManifest"])
             ready_rows.append(result["readyEntry"])
         else:
             failures.append({"advId": adv_id, "error": error or "unknown story seed failure"})
@@ -96,6 +102,8 @@ def seed_story_pool(
     ready_rows.sort(key=lambda row: row["advId"])
     # Rebuild pool-ready for this region from verified closures only (atomic rename).
     pool.update_pool_ready(region, {row["advId"]: row for row in ready_rows}, replace=True)
+    if publish_public_meta:
+        sync_public_story_meta(pool_dir, adv_story_cs=adv_story_cs, regions=[region])
 
     return {
         "region": region,
@@ -114,6 +122,9 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--pool-dir", required=True, help="Local pool root (containing story-pool/)")
     parser.add_argument("--region", required=True, help="Pool region key (e.g. tw or jp)")
     parser.add_argument("--workers", type=int, default=4, help="Concurrent story fetch workers (default: 4)")
+    parser.add_argument("--publish-meta", action=argparse.BooleanOptionalAction, default=True,
+                        help="Write browser-readable metadata under story-pool/meta/ (default: enabled)")
+    parser.add_argument("--adv-story-cs", type=Path, help="Optional CSharp/AdvStory.cs to emit meta/adv-field-map.json")
     parser.add_argument("--push", action="store_true", help="rsync-push the pool via the pool-push SSH gate afterwards")
     parser.add_argument("--host", help="Remote static assets server host for --push")
     parser.add_argument("--user", default=DEFAULT_POOL_USER, help="Restricted deploy SSH user")
@@ -125,7 +136,10 @@ def _build_arg_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = _build_arg_parser().parse_args(argv)
-    summary = seed_story_pool(args.source, args.pool_dir, args.region, workers=args.workers)
+    summary = seed_story_pool(
+        args.source, args.pool_dir, args.region, workers=args.workers,
+        publish_public_meta=args.publish_meta, adv_story_cs=args.adv_story_cs,
+    )
     if args.push:
         if not args.host:
             raise SystemExit("--host is required with --push")
