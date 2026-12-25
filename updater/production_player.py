@@ -17,7 +17,7 @@ from .storage import Conflict, LocalStore
 
 FINGERPRINT_FORMAT = "moenotes.player-fingerprint/1"
 FINGERPRINT_INPUTS_FORMAT = "moenotes.player-inputs/1"
-BASE_PLAYER_RECIPE_VERSION = "moenotes.base-player/1"
+BASE_PLAYER_RECIPE_VERSION = "moenotes.base-player/2"
 BASE_FINGERPRINT_INPUTS_FORMAT = "moenotes.base-player-inputs/1"
 FINGERPRINT_STATE_KEY = "state/player-build-fingerprint.json"
 MASTER_REGIONS = ("hk-tw-mo", "en", "kr", "jp")
@@ -165,6 +165,151 @@ def _songs_source(root):
     return names
 
 
+_SONGS_SITE_ANCHOR = 'const site = new URL(q.get("site") || "../music-data/", location.href);'
+_SONGS_SITE_PATCH = ('const site = q.get("site") ? new URL(q.get("site"), location.href) : '
+                     '(/\\/versions\\/[^/]+\\/songs(?:\\/|$)/.test(location.pathname) ? new URL("../music/zh-cn/", location.href) '
+                     ': new URL("../music-data/", location.href));')
+
+_SONGS_APP_ANCHOR = """// ---------------------------------------------------------------- app
+const main = async () => {"""
+
+_SONGS_DECODER_BLOCK = r'''// moenotes:begin decodeMusicFactsView
+/* Pure decoder for moenotes.music-facts/1 + moenotes.music-master/1 into the static page view model. */
+function decodeMusicFactsView(facts, master, build, site) {
+  const DIFFS = ["easy", "normal", "hard", "expert"];
+  if (!facts || facts.format !== "moenotes.music-facts/1" || !Array.isArray(facts.songs) || !Array.isArray(facts.bonus)) {
+    throw new Error("Invalid music-facts document");
+  }
+  if (!master || master.format !== "moenotes.music-master/1" || !Array.isArray(master.songs)) {
+    throw new Error("Invalid music-master document");
+  }
+  const pk = facts.plainKind;
+  if (!Number.isInteger(pk) || pk < 0) throw new Error("Invalid plainKind");
+  const bonus = facts.bonus;
+  const synthKinds = Array.from({ length: pk + 1 }, (_, i) => i === pk
+    ? { id: pk, effectType: 2000, durationMs: 5000, skillTargetIds: [], skillConditionGroup: 0, skillReleaseConditionGroup: 0, effectLimitCount: 0, effectExecuteLimitCount: 0 }
+    : { id: i });
+  const plainWeights = (row) => Array.from({ length: pk + 1 }, (_, k) => (k === pk ? row : null));
+  const bp = (build && build.provenance) || {};
+  const fp = facts.provenance || {};
+  const provenance = {
+    ...(fp.developmentSample !== undefined ? { developmentSample: fp.developmentSample } : {}),
+    ...(fp.localModel !== undefined ? { localModel: fp.localModel } : {}),
+    ...(fp.exporter !== undefined ? { exporter: fp.exporter } : {}),
+    region: bp.region ?? "",
+    master: { version: bp.masterVersion ?? "" },
+    deck: { ...(fp.deck || {}), ...(bp.deckCommit !== undefined ? { commit: bp.deckCommit } : {}) },
+    ...(bp.client !== undefined ? { client: bp.client } : {}),
+  };
+  const expandDeck = (dm, exp, off, missions, skillEventsMs) => {
+    const [positions, skip, justNotes, unplayable, eventPos, rangeCount, bonusIdx] = dm;
+    const bonusRows = bonus[bonusIdx];
+    const ranges = Array.from({ length: rangeCount }, (_, i) => {
+      const percents = bonusRows[i] || [];
+      return { index: i, mission: missions[i], rankBonusPercent: percents[0], rankBonusPercents: percents.slice() };
+    });
+    const events = skillEventsMs.map((ms, i) => [eventPos ? eventPos[i] : i, ms]);
+    let expectation = null;
+    if (exp !== null) {
+      const [scoreEst, scorePerfectC, weightsPlainC, rangeRows, rwPlainC] = exp;
+      const weights = Array.from({ length: pk + 1 }, (_, k) => (k === pk ? weightsPlainC.map((c) => [c, 0]) : null));
+      const rangeWeights = rwPlainC === null ? null
+        : Array.from({ length: pk + 1 }, (_, k) => (k === pk ? rwPlainC.map((row) => row.map((v) => [v, 0])) : null));
+      const rangesOut = rangeRows.map((rr) => ({
+        rangeScore: [rr[0], 0],
+        rangeScorePerfect: [rr[1], 0],
+        rankBonus: [rr[2], 0],
+        rankBonusPerfect: [rr[3], 0],
+        maxCombo: rr[4],
+        justCount: rr[5],
+        luckPoints: [rr[6][0], rr[6][1]],
+      }));
+      expectation = {
+        score: [scoreEst[0], scoreEst[1]], scorePerfect: [scorePerfectC, 0],
+        weights, rangeWeights, ranges: rangesOut,
+      };
+    }
+    const offSeeds = off === null ? [] : [{ seed: 0, score: off[0], weights: plainWeights(off[1]) }];
+    return { positions, skip, justNotes, unplayable, ranges, events, expectation, offSeeds, gekisouAptitude: null };
+  };
+  const masterSongs = new Map(master.songs.map((s) => [s.id, s]));
+  const songs = facts.songs.map((row) => {
+    const mm = masterSongs.get(row[0]);
+    const textFields = mm ? {
+      title: mm.title ?? null, ruby: mm.ruby ?? null, phonetic: mm.phonetic ?? null,
+      lyricist: mm.lyricist ?? null, composer: mm.composer ?? null, arranger: mm.arranger ?? null,
+      bandName: mm.bandName ?? null, scoreRanks: mm.scoreRanks ?? [],
+    } : { title: null, scoreRanks: [] };
+    const charts = row[7].map((c) => ({
+      scoreId: c[0], difficulty: DIFFS[c[1]], level: c[2], displayLevel: c[3], fullComboCount: c[4],
+      notes: { judged: c[4], byOperateType: { 1: c[5][0], 40: c[5][1], 20: c[5][2], 60: c[5][3], 120: c[5][4] } },
+      bpm: { main: c[6][0], min: c[6][1], max: c[6][2], changes: c[7].map(([timeMs, bpm]) => ({ timeMs, bpm })) },
+      firstNoteMs: c[8], lastJudgedNoteMs: c[9], lastNoteMs: c[10], musicLengthMs: c[11],
+      skillEventsMs: c[12], fevers: c[13],
+      deck: expandDeck(c[14], c[15], c[16], row[5], c[12]),
+    }));
+    return {
+      id: row[0], ...textFields, bandIds: row[2],
+      ...(row[3] !== null ? { musicType: row[3] } : {}),
+      gekisouMissions: row[5],
+      ...(row[6] !== null ? { jacket: row[6] } : {}),
+      bgm: { length: { durationMs: row[1], lengthMs: row[1] } },
+      charts,
+    };
+  });
+  return {
+    format: "nnnotes.music-data/2",
+    languages: ["ja", "en", "zh-Hant", "zh-Hans", "ko"],
+    provenance, bands: master.bands, characters: master.characters, gekisouCatalog: master.gekisouCatalog,
+    deck: { model: { power: facts.power }, kinds: synthKinds, gekisouAptitude: null },
+    songs,
+    ...(build && build.replay ? { replay: { ...build.replay, manifestUrl: new URL(build.replay.manifestUrl, new URL("build.json", site)).href } } : {}),
+  };
+}
+// moenotes:end decodeMusicFactsView
+
+// ---------------------------------------------------------------- app
+const main = async () => {'''
+
+_SONGS_BOOT_ANCHOR = '  const songs = await load("music-data.json");'
+_SONGS_BOOT_PATCH = r'''  const build = await load("build.json", true);
+  let songs = null;
+  if (build && build.facts && build.facts.file && build.master && build.master.file) {
+    const compact = await Promise.all([load(build.facts.file), load(build.master.file)]).catch(() => [null, null]);
+    if (compact[0] && compact[1]) {
+      try { songs = decodeMusicFactsView(compact[0], compact[1], build, site); } catch (error) { songs = null; }
+    }
+  }
+  if (!songs) songs = await load("music-data.json");'''
+
+
+def _patch_songs_page(path):
+    """Deterministically upgrade songs/songs.js to dual-read build.json compact pointers.
+
+    Every anchor must occur exactly once; missing or repeated anchors fail closed with PlayerBuildError.
+    """
+    path = Path(path)
+    try:
+        text = path.read_bytes().decode("utf-8")
+    except (OSError, UnicodeDecodeError) as error:
+        raise PlayerBuildError(f"Cannot read songs page script: {path}") from error
+    anchors = (
+        (_SONGS_SITE_ANCHOR, _SONGS_SITE_PATCH),
+        (_SONGS_APP_ANCHOR, _SONGS_DECODER_BLOCK),
+        (_SONGS_BOOT_ANCHOR, _SONGS_BOOT_PATCH),
+    )
+    for anchor, _replacement in anchors:
+        if text.count(anchor) != 1:
+            raise PlayerBuildError(f"Songs page anchor must occur exactly once (got {text.count(anchor)})")
+    for anchor, replacement in anchors:
+        text = text.replace(anchor, replacement, 1)
+    try:
+        path.write_bytes(text.encode("utf-8"))
+    except OSError as error:
+        raise PlayerBuildError(f"Cannot write patched songs page script: {path}") from error
+    return text
+
+
 def _copy_player_pages(root, player_source, player_commit, *, skip_stories=False):
     source = Path(player_source).absolute()
     if source.is_symlink() or not source.is_dir():
@@ -194,6 +339,7 @@ def _copy_player_pages(root, player_source, player_commit, *, skip_stories=False
 
     copy_tree(source / "examples/live2d", root / "live2d")
     copy_tree(source / "examples/songs", root / "songs")
+    _patch_songs_page(root / "songs" / "songs.js")
     regions = (root,) if skip_stories else (root, root / "jp")
     if not skip_stories:
         # Story consumers use independent regional site roots.

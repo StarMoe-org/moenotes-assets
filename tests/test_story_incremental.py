@@ -17,6 +17,7 @@ from deploy import remote, store_cache
 from tests.test_companions import (recognition_tree, songs_tree, story_site_tree,
                                    synthetic_pins, write)
 from tests.test_music_site import LANGUAGE, snapshot
+from tests.test_production_player import synthetic_songs_js
 from updater import companions, release, site
 from updater.companions import CompanionError
 from updater.publication import Publication, digest, encode, version_key
@@ -337,7 +338,8 @@ class IncrementalStoryBuildFunctionTests(unittest.TestCase):
         write(player_source, "examples/live2d/index.html", b"live2d")
         write(player_source, "examples/story-list/index.html", b"story")
         for name in sorted(companions._SONG_FILES):
-            write(player_source, name.replace("songs/", "examples/songs/", 1), b"// song")
+            write(player_source, name.replace("songs/", "examples/songs/", 1),
+                  synthetic_songs_js() if name == "songs/songs.js" else b"// song")
         for bundle in companions._PLAYER_BUNDLES:
             write(player_source, "dist/" + bundle, bundle.encode())
 

@@ -11,6 +11,7 @@ from unittest.mock import patch
 from deploy import remote
 from tests.test_companions import recognition_tree, synthetic_pins
 from tests.test_music_site import LANGUAGE, snapshot
+from tests.test_production_player import synthetic_songs_js
 from tests.test_site import SiteTests
 from updater import companions, player_site, production_player, release, site
 from updater.pipeline import SOURCES
@@ -91,7 +92,8 @@ def make_player_source(base: Path) -> Path:
     root = base / "player-source"
     write(root, "examples/live2d/index.html", b"live2d")
     for name in sorted(companions._SONG_FILES):
-        write(root, name.replace("songs/", "examples/songs/", 1), f"// {name}\n".encode())
+        data = synthetic_songs_js() if name == "songs/songs.js" else f"// {name}\n".encode()
+        write(root, name.replace("songs/", "examples/songs/", 1), data)
     for bundle in companions._PLAYER_BUNDLES:
         write(root, f"dist/{bundle}", bundle.encode())
     return root
