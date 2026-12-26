@@ -448,8 +448,7 @@ public sealed partial class AssetService
         IReadOnlyCollection<AdvStory.Resource> resources)
     {
         var files = new PyObject();
-        var shaderRecords = new SortedDictionary<string, PyObject>(StringComparer.Ordinal);
-        var shaderBlobs = new Dictionary<string, PlayerStoryArtifact>(StringComparer.Ordinal);
+        var shaderClosures = new SortedDictionary<string, (PyObject Row, Dictionary<string, PlayerStoryArtifact> Blobs, string ParsedSha)>(StringComparer.Ordinal);
         var uiPngs = new HashSet<string>(StringComparer.Ordinal);
         CollectRuntimeAssetReferences(runtime.Ui, uiPngs);
         var rootPngs = new HashSet<string>(StringComparer.Ordinal);
@@ -492,6 +491,14 @@ public sealed partial class AssetService
             var localNames = new HashSet<string>(StringComparer.Ordinal);
             var index = UnityTree.List(PyJson.Parse(indexItem.Bytes));
             var referenced = new HashSet<string>(StringComparer.Ordinal) { "shaders/shaders.json" };
+            foreach (var (blobName, item) in shaderFiles.Where(pair => pair.Key != "shaders/shaders.json"))
+            {
+                var digest = Convert.ToHexStringLower(SHA256.HashData(item.Bytes));
+                Require(item.Artifact.Bytes == item.Bytes.LongLength && item.Artifact.Sha256 == digest &&
+                    IsStoryArtifact("runtime-prefab", blobName, item.Artifact.MediaType),
+                    $"Story runtime shader artifact digest/MIME mismatch {prefab.Key}/{blobName}");
+            }
+            var prefabClosures = new List<(string Name, PyObject Row, Dictionary<string, PlayerStoryArtifact> Blobs, string ParsedSha)>();
             foreach (var value in index)
             {
                 Require(value is PyObject, $"Story runtime prefab {prefab.Key} has an invalid shader row");
@@ -503,34 +510,54 @@ public sealed partial class AssetService
                     referenced.Add("shaders/" + parsed) && variantRows.Count > 0 &&
                     shaderFiles.TryGetValue("shaders/" + parsed, out var summary) &&
                     UnityTree.Obj(PyJson.Parse(summary.Bytes)).Get("name") as string == name, $"Invalid or incomplete shader {name}");
+                var summaryBlob = shaderFiles["shaders/" + parsed];
+                var rowBlobs = new Dictionary<string, PlayerStoryArtifact>(StringComparer.Ordinal)
+                {
+                    ["shaders/" + parsed] = summaryBlob,
+                };
                 foreach (var variantValue in variantRows)
                 {
                     var variant = UnityTree.Obj(variantValue);
                     var file = AdvStory.RequirePath(UnityTree.Str(variant["file"]));
                     Require(file.EndsWith(".glsl", StringComparison.Ordinal) && referenced.Add("shaders/" + file) &&
+                        shaderFiles.ContainsKey("shaders/" + file) &&
                         variant.Get("platform") as string == ShaderDump.Platform && variant.Get("type") as string == ShaderDump.ProgramType,
                         $"Invalid shader variant {name}/{file}");
+                    rowBlobs["shaders/" + file] = shaderFiles["shaders/" + file];
                 }
-                if (shaderRecords.TryGetValue(name, out var previous))
-                {
-                    Require(parsed == previous.Get("parsed") as string && AdvStory.CanonicalJson(previous["variants"]).AsSpan()
-                        .SequenceEqual(AdvStory.CanonicalJson(row["variants"])), $"Conflicting shader records for {name}");
-                    if (StringComparer.Ordinal.Compare(UnityTree.Str(row["source"]), UnityTree.Str(previous["source"])) < 0)
-                        shaderRecords[name] = row;
-                }
-                else shaderRecords.Add(name, row);
+                prefabClosures.Add((name, row, rowBlobs, summaryBlob.Artifact.Sha256));
             }
             Require(referenced.SetEquals(shaderFiles.Keys), $"Story runtime prefab {prefab.Key} has incomplete shader file closure");
-            foreach (var (name, item) in shaderFiles.Where(pair => pair.Key != "shaders/shaders.json"))
+            // Different Unity bundles (e.g. APK vs CDN AssetBundles) can strip different keyword subsets from the same
+            // shader name (such as Universal Render Pipeline/2D/Sprite-Unlit-Default). Match nnnotes' single-winner-per-name
+            // behavior deterministically, preferring the richest variant closure and keeping each shader's files atomic.
+            foreach (var (name, row, rowBlobs, parsedSha) in prefabClosures)
             {
-                var digest = Convert.ToHexStringLower(SHA256.HashData(item.Bytes));
-                Require(item.Artifact.Bytes == item.Bytes.LongLength && item.Artifact.Sha256 == digest &&
-                    IsStoryArtifact("runtime-prefab", name, item.Artifact.MediaType),
-                    $"Story runtime shader artifact digest/MIME mismatch {prefab.Key}/{name}");
-                if (shaderBlobs.TryGetValue(name, out var previous))
+                if (!shaderClosures.TryGetValue(name, out var previous))
+                {
+                    shaderClosures.Add(name, (row, rowBlobs, parsedSha));
+                    continue;
+                }
+                var newCount = UnityTree.List(row["variants"]).Count;
+                var prevCount = UnityTree.List(previous.Row["variants"]).Count;
+                var sourceCmp = StringComparer.Ordinal.Compare(UnityTree.Str(row["source"]), UnityTree.Str(previous.Row["source"]));
+                var shaCmp = StringComparer.Ordinal.Compare(parsedSha, previous.ParsedSha);
+                if (newCount > prevCount || (newCount == prevCount && (sourceCmp < 0 || (sourceCmp == 0 && shaCmp < 0))))
+                    shaderClosures[name] = (row, rowBlobs, parsedSha);
+            }
+        }
+
+        var shaderRecords = new SortedDictionary<string, PyObject>(StringComparer.Ordinal);
+        var shaderBlobs = new Dictionary<string, PlayerStoryArtifact>(StringComparer.Ordinal);
+        foreach (var (name, closure) in shaderClosures)
+        {
+            shaderRecords.Add(name, closure.Row);
+            foreach (var (blobName, item) in closure.Blobs)
+            {
+                if (shaderBlobs.TryGetValue(blobName, out var previous))
                     Require(previous.Artifact.Sha256 == item.Artifact.Sha256 && previous.Bytes.AsSpan().SequenceEqual(item.Bytes),
-                        $"Story runtime shader artifact collision {name}");
-                else shaderBlobs.Add(name, item);
+                        $"Story runtime shader artifact collision {blobName}");
+                else shaderBlobs.Add(blobName, item);
             }
         }
 
