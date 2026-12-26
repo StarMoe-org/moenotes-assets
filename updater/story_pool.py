@@ -43,6 +43,9 @@ LANG_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 BLOAT_STORY_JSON_RE = re.compile(r"^story/\d+\.json$")
 
 DEFAULT_POOL_USER = "moenotes-assets-deploy"
+POOL_PUSH_SUBDIRS = (
+    "story-pool/assets/", "story-pool/models/", "story-pool/meta/", "story-pool/internal/",
+)
 DEFAULT_POOL_PORT = 22
 POOL_RRSYNC_GATE = "pool-push"
 POOL_RRSYNC_PULL_GATE = "pool-pull"
@@ -664,9 +667,7 @@ def build_pool_push_rsync_commands(
             pool_dir, subdir, host=host, user=user, identity=identity, known_hosts=known_hosts,
             port=port, extra_ssh_options=extra_ssh_options,
         )
-        for subdir in (
-            "story-pool/assets/", "story-pool/models/", "story-pool/meta/", "story-pool/internal/",
-        )
+        for subdir in POOL_PUSH_SUBDIRS
     ]
 
 
@@ -829,10 +830,15 @@ def main(argv: list[str] | None = None) -> int:
     if not host:
         raise SystemExit("--host (or MOENOTES_ASSET_DEPLOY_HOST) is required")
     if args.command == "push":
-        commands = build_pool_push_rsync_commands(
-            args.pool_dir, host=host, user=args.user, identity=args.identity,
-            known_hosts=args.known_hosts, port=args.ssh_port,
-        )
+        # Skip pool subdirs never created locally (e.g. no models/ or assets/) so rsync never fails with code 23.
+        commands = [
+            build_pool_push_rsync_cmd(
+                args.pool_dir, subdir, host=host, user=args.user, identity=args.identity,
+                known_hosts=args.known_hosts, port=args.ssh_port,
+            )
+            for subdir in POOL_PUSH_SUBDIRS
+            if (args.pool_dir / subdir).is_dir()
+        ]
     else:
         commands = [build_pool_pull_rsync_cmd(
             args.pool_dir, host=host, user=args.user, identity=args.identity,

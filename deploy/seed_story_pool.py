@@ -22,6 +22,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import traceback
 from typing import Any
 
 if __package__ in (None, ""):  # Support direct `python -B deploy/seed_story_pool.py ...`
@@ -135,25 +136,31 @@ def _build_arg_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = _build_arg_parser().parse_args(argv)
-    summary = seed_story_pool(
-        args.source, args.pool_dir, args.region, workers=args.workers,
-        publish_public_meta=args.publish_meta, adv_story_cs=args.adv_story_cs,
-    )
-    if args.push:
-        if not args.host:
-            raise SystemExit("--host is required with --push")
-        for command in build_pool_push_rsync_commands(
-            args.pool_dir,
-            host=args.host,
-            user=args.user,
-            identity=args.identity,
-            known_hosts=args.known_hosts,
-            port=args.ssh_port,
-        ):
-            subprocess.run(command, check=True)
-    print(json.dumps(summary, ensure_ascii=False))
-    return 0 if summary["failed"] == 0 else 1
+    """Exit 0 on full success, 1 on isolated per-story failures only, 2 on fatal errors."""
+    try:
+        args = _build_arg_parser().parse_args(argv)
+        summary = seed_story_pool(
+            args.source, args.pool_dir, args.region, workers=args.workers,
+            publish_public_meta=args.publish_meta, adv_story_cs=args.adv_story_cs,
+        )
+        if args.push:
+            if not args.host:
+                raise StoryPoolError("--host is required with --push")
+            for command in build_pool_push_rsync_commands(
+                args.pool_dir,
+                host=args.host,
+                user=args.user,
+                identity=args.identity,
+                known_hosts=args.known_hosts,
+                port=args.ssh_port,
+            ):
+                if Path(command[-2]).is_dir():
+                    subprocess.run(command, check=True)
+        print(json.dumps(summary, ensure_ascii=False))
+        return 0 if summary["failed"] == 0 else 1
+    except Exception:
+        traceback.print_exc()
+        return 2
 
 
 if __name__ == "__main__":

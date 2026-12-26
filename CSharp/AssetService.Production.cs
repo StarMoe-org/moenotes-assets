@@ -9,16 +9,17 @@ public sealed partial class AssetService
     private static readonly (string Region, string Locale)[] PlayerScopes =
         [("tw", "zh-Hant"), ("tw", "zh-Hans"), ("en", "en"), ("kr", "ko"), ("jp", "ja")];
 
-    internal static Snapshot[] ProductionSnapshots(IReadOnlyDictionary<(string Region, string Locale), Snapshot> pinned)
+    internal static Snapshot[] ProductionSnapshots(IReadOnlyDictionary<(string Region, string Locale), Snapshot> pinned,
+        string[]? storyRegions = null)
     {
         var snapshots = new List<Snapshot>();
-        foreach (var scope in PlayerScopes)
+        foreach (var scope in StoryPlayerScopes(storyRegions))
         {
             if (!pinned.TryGetValue(scope, out var snapshot) || string.IsNullOrEmpty(snapshot.Id) || (snapshot.Region, snapshot.Locale) != scope)
                 throw new InvalidDataException($"Missing or mismatched player snapshot: {scope.Region}/{scope.Locale}");
             snapshots.Add(snapshot);
         }
-        Require(pinned.Count == snapshots.Count, "Unexpected player snapshot scope");
+        Require(storyRegions != null || pinned.Count == snapshots.Count, "Unexpected player snapshot scope");
         return [.. snapshots];
     }
 
@@ -245,10 +246,12 @@ public sealed partial class AssetService
     }
 
     private async Task<object> BuildProductionPlayer(IReadOnlyDictionary<(string Region, string Locale), Snapshot> pinned, bool skipStories,
-        long[]? storyIds = null, long[]? storySkipIds = null, int? storyBatchLimit = null, bool storiesOnly = false)
+        long[]? storyIds = null, long[]? storySkipIds = null, int? storyBatchLimit = null, bool storiesOnly = false,
+        string[]? storyRegions = null)
     {
         Require(!storiesOnly || !skipStories, "Stories-only build conflicts with skip_stories");
-        var snapshots = ProductionSnapshots(pinned);
+        Require(storiesOnly || storyRegions == null, "story_regions requires stories_only");
+        var snapshots = ProductionSnapshots(pinned, storyRegions);
         var token = shutdown.Token;
         await chartGate.WaitAsync(token);
         try
@@ -275,7 +278,7 @@ public sealed partial class AssetService
             var names = sources.DistinctBy(s => s.Region).ToDictionary(s => s.Region, s => ModelSite.Names(s.Master, s.Snapshot.Locale));
             if (storiesOnly)
             {
-                var batch = SelectProductionStories(sources, storyIds, storySkipIds, storyBatchLimit);
+                var batch = SelectProductionStories(sources, storyIds, storySkipIds, storyBatchLimit, storyRegions);
                 Console.Error.WriteLine($"[player] selected {batch.SelectedIds.Length} stories, deferred {batch.DeferredIds.Length} (stories_only=True)");
                 if (batch.Plans.Length == 0)
                 {

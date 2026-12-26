@@ -21,6 +21,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import traceback
 from typing import Any, Callable, Iterable, Iterator
 
 if __package__ in (None, ""):  # Direct script invocation support.
@@ -45,7 +46,7 @@ from updater.story_assembly import (  # noqa: E402
     write_adv_field_map,
 )
 
-# C# AssetService.PlayerScopes: every catalog scope must be planned before a stories-only build.
+# C# AssetService.PlayerScopes: plan only scopes matching selected story regions by default.
 PLAYER_CATALOG_SCOPES = (
     ("tw", "zh-Hant"), ("tw", "zh-Hans"), ("en", "en"), ("kr", "ko"), ("jp", "ja"),
 )
@@ -332,11 +333,14 @@ def release_story_specs(
 
     with _player_env(master_path, apk_path):
         with source_opener(assembly, config) as source:
+            selected_scope_set = set(selected_regions)
             for scope_region, locale in PLAYER_CATALOG_SCOPES:
-                source.plan_catalog(scope_region, locale, skip_stories=False)
+                if scope_region in selected_scope_set:
+                    source.plan_catalog(scope_region, locale, skip_stories=False)
             result = source.build_stories(
                 story_skip_ids=sorted(skip_ids) if (skip_ids and max_stories > 0) else None,
                 story_batch_limit=max_stories,
+                story_regions=selected_regions,
             )
 
             specs: list[dict[str, Any]] = []
@@ -426,68 +430,71 @@ def _build_arg_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = _build_arg_parser().parse_args(argv)
-    field_map = None
-    if args.adv_story_cs:
-        field_map = build_adv_field_map(args.adv_story_cs)
-        write_adv_field_map(args.pool_dir, field_map)
+    """Exit 0 on full success, 1 on isolated per-story failures only, 2 on fatal errors."""
+    try:
+        args = _build_arg_parser().parse_args(argv)
+        field_map = None
+        if args.adv_story_cs:
+            field_map = build_adv_field_map(args.adv_story_cs)
+            write_adv_field_map(args.pool_dir, field_map)
 
-    builder_override = None
-    if args.build_command:
-        template = args.build_command
+        builder_override = None
+        if args.build_command:
+            template = args.build_command
 
-        def default_builder(spec: dict[str, Any], work_dir: Path) -> str | Path:
-            enriched = dict(spec)
-            enriched["command"] = shlex.split(template.format(work_dir=str(work_dir), advId=str(spec["advId"])))
-            return default_story_builder(enriched, work_dir)
+            def default_builder(spec: dict[str, Any], work_dir: Path) -> str | Path:
+                enriched = dict(spec)
+                enriched["command"] = shlex.split(template.format(work_dir=str(work_dir), advId=str(spec["advId"])))
+                return default_story_builder(enriched, work_dir)
 
-        builder_override = default_builder
+            builder_override = default_builder
 
-    if args.from_release:
-        if not (args.master_root and args.apk_data and args.config):
-            raise SystemExit("--from-release requires --master-root, --apk-data and --config")
-        try:
+        if args.from_release:
+            if not (args.master_root and args.apk_data and args.config):
+                raise StoryPoolError("--from-release requires --master-root, --apk-data and --config")
             regions = parse_regions(args.regions)
-        except StoryPoolError as error:
-            raise SystemExit(str(error)) from error
-        with release_story_specs(
-            args.pool_dir, regions, max_stories=args.max_stories,
-            master_root=args.master_root, apk_data=args.apk_data,
-            assembly=args.assembly, config=args.config,
-        ) as specs:
+            with release_story_specs(
+                args.pool_dir, regions, max_stories=args.max_stories,
+                master_root=args.master_root, apk_data=args.apk_data,
+                assembly=args.assembly, config=args.config,
+            ) as specs:
+                summary = produce_story_pool(
+                    specs, args.pool_dir, args.region, builder=builder_override,
+                    extract_media_maps=args.extract_media_maps, adv_field_map=field_map,
+                )
+        else:
+            if not args.specs:
+                raise StoryPoolError("either --specs or --from-release is required")
+            raw = sys.stdin.read() if args.specs == "-" else Path(args.specs).read_text(encoding="utf-8")
+            parsed = json.loads(raw)
+            specs = parsed.get("stories") if isinstance(parsed, dict) else parsed
+            if not isinstance(specs, list):
+                raise StoryPoolError("--specs must decode to a JSON list of story specs")
             summary = produce_story_pool(
                 specs, args.pool_dir, args.region, builder=builder_override,
                 extract_media_maps=args.extract_media_maps, adv_field_map=field_map,
             )
-    else:
-        if not args.specs:
-            raise SystemExit("either --specs or --from-release is required")
-        raw = sys.stdin.read() if args.specs == "-" else Path(args.specs).read_text(encoding="utf-8")
-        parsed = json.loads(raw)
-        specs = parsed.get("stories") if isinstance(parsed, dict) else parsed
-        if not isinstance(specs, list):
-            raise SystemExit("--specs must decode to a JSON list of story specs")
-        summary = produce_story_pool(
-            specs, args.pool_dir, args.region, builder=builder_override,
-            extract_media_maps=args.extract_media_maps, adv_field_map=field_map,
-        )
-    if args.sync_meta:
-        sync_meta_summary = sync_public_story_meta(args.pool_dir, adv_story_cs=args.adv_story_cs)
-        summary["syncMeta"] = sync_meta_summary
-    if args.push:
-        if not args.host:
-            raise SystemExit("--host is required with --push")
-        for command in build_pool_push_rsync_commands(
-            args.pool_dir,
-            host=args.host,
-            user=args.user,
-            identity=args.identity,
-            known_hosts=args.known_hosts,
-            port=args.ssh_port,
-        ):
-            subprocess.run(command, check=True)
-    print(json.dumps(summary, ensure_ascii=False))
-    return 0 if summary["failed"] == 0 else 1
+        if args.sync_meta:
+            sync_meta_summary = sync_public_story_meta(args.pool_dir, adv_story_cs=args.adv_story_cs)
+            summary["syncMeta"] = sync_meta_summary
+        if args.push:
+            if not args.host:
+                raise StoryPoolError("--host is required with --push")
+            for command in build_pool_push_rsync_commands(
+                args.pool_dir,
+                host=args.host,
+                user=args.user,
+                identity=args.identity,
+                known_hosts=args.known_hosts,
+                port=args.ssh_port,
+            ):
+                if Path(command[-2]).is_dir():
+                    subprocess.run(command, check=True)
+        print(json.dumps(summary, ensure_ascii=False))
+        return 0 if summary["failed"] == 0 else 1
+    except Exception:
+        traceback.print_exc()
+        return 2
 
 
 if __name__ == "__main__":

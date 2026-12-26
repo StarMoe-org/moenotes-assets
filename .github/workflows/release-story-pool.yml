@@ -139,7 +139,8 @@ jobs:
                 --source "$SOURCE" --pool-dir "$POOL" --region "$reg" \
                 --workers "$WORKERS" --publish-meta || status=$?
               # Exit 1 means isolated per-story failures; verified stories still get mirrored and pushed.
-              [ "$status" -le 1 ] || exit "$status"
+              # Exit 2 (or any non-0/1 status) is a fatal error: abort before sync-meta and push.
+              if [ "$status" -ne 0 ] && [ "$status" -ne 1 ]; then exit "$status"; fi
             done
             "$PYTHON" -B -m updater.story_pool sync-meta \
               --pool-dir "$POOL" --adv-story-cs CSharp/AdvStory.cs
@@ -173,7 +174,8 @@ jobs:
               --config "$WORK/config.gha.toml" \
               --adv-story-cs CSharp/AdvStory.cs \
               --extract-media-maps --sync-meta || status=$?
-            [ "$status" -le 1 ] || exit "$status"
+            # Only exit 0 or isolated per-story exit 1 continues to sync-meta and push.
+            if [ "$status" -ne 0 ] && [ "$status" -ne 1 ]; then exit "$status"; fi
             "$PYTHON" -B -m updater.story_pool sync-meta \
               --pool-dir "$POOL" --adv-story-cs CSharp/AdvStory.cs
           else

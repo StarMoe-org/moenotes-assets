@@ -204,6 +204,38 @@ public sealed partial class ProductionPlayerTests
     }
 
     [Fact]
+    public void StoryRegionsFilterScopesSnapshotsAndSelectedStories()
+    {
+        Assert.Equal(5, StoryPlayerScopes(null).Length);
+        Assert.Equal(new[] { ("jp", "ja") }, StoryPlayerScopes(["jp"]));
+        Assert.Equal(new[] { ("tw", "zh-Hant"), ("tw", "zh-Hans") }, StoryPlayerScopes(["tw"]));
+        Assert.Throws<InvalidDataException>(() => StoryPlayerScopes([]));
+        Assert.Throws<InvalidDataException>(() => StoryPlayerScopes(["xx"]));
+        Assert.Throws<InvalidDataException>(() => StoryPlayerScopes(["jp", "jp"]));
+
+        var pinned = Pinned();
+        Assert.Equal("ja", Assert.Single(ProductionSnapshots(pinned, ["jp"])).Locale);
+        var jpOnly = new Dictionary<(string Region, string Locale), Snapshot> { [("jp", "ja")] = pinned[("jp", "ja")] };
+        Assert.Equal("jp", Assert.Single(ProductionSnapshots(jpOnly, ["jp"])).Region);
+        Assert.Throws<InvalidDataException>(() => ProductionSnapshots(jpOnly, ["jp", "tw"]));
+
+        var sources = new[]
+        {
+            StorySource("tw", "zh-Hant", 101), StorySource("tw", "zh-Hans", 102),
+            StorySource("en", "en", 103), StorySource("jp", "ja", 201),
+        };
+        Assert.Equal(4, SelectProductionStories(sources, null, null, null).Plans.Length);
+        var jpBatch = SelectProductionStories(sources, null, null, null, ["jp"]);
+        Assert.Equal(201, Assert.Single(jpBatch.Plans).AdvId);
+        Assert.Equal(new long[] { 201 }, jpBatch.SelectedIds);
+        Assert.All(ProductionStories(sources, ["jp"]), plan => Assert.Equal("jp", plan.Source.Region));
+
+        var wire = Json.Read<SourceRequest>("{\"action\":\"player\",\"stories_only\":true,\"story_regions\":[\"jp\"]}");
+        Assert.True(wire.StoriesOnly);
+        Assert.Equal(new[] { "jp" }, wire.StoryRegions);
+    }
+
+    [Fact]
     public void ProductionStoryPlanRejectsAMissingEpisodeShardAndReferencedTextRowsFailClosed()
     {
         var source = StorySource("tw", "zh-Hant");

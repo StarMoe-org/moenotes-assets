@@ -3,14 +3,16 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import io
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
-from deploy.seed_story_pool import build_pool_push_rsync_cmd, seed_story_pool
+from deploy.seed_story_pool import build_pool_push_rsync_cmd, main as seed_story_pool_main, seed_story_pool
 from updater.story_pool import (
     POOL_READY_FORMAT,
     build_pool_pull_rsync_cmd,
@@ -21,8 +23,10 @@ from updater.story_pool import (
 from updater.story_pool_producer import (
     build_release_story_specs,
     default_story_builder,
+    main as story_pool_producer_main,
     produce_story_pool,
 )
+from updater.source import AssetSource
 
 SITE_PREFIX = "/moenotes"
 
@@ -556,12 +560,106 @@ class BuildReleaseSpecsTests(unittest.TestCase):
                 pool_dir, ["tw", "jp"], max_stories=5, master_root=master, apk_data=apk,
                 assembly="asm.dll", config="cfg.toml", source_opener=opener,
             )
-            self.assertEqual(len(calls["plans"]), 5)
+            self.assertEqual(calls["plans"], [("tw", "zh-Hant"), ("tw", "zh-Hans"), ("jp", "ja")])
             # Only IDs ready in EVERY selected region are skipped (555 is missing in jp, so not skipped).
-            self.assertEqual(calls["build"], {"story_skip_ids": [777], "story_batch_limit": 5})
+            self.assertEqual(calls["build"], {
+                "story_skip_ids": [777], "story_batch_limit": 5, "story_regions": ["tw", "jp"],
+            })
             self.assertEqual({(s["region"], s["advId"]) for s in specs}, {("tw", 101), ("jp", 201)})
             self.assertEqual(specs[0]["siteDir"], str(built.resolve()))
             self.assertEqual(specs[1]["siteDir"], str((built / "jp").resolve()))
+
+            # JP-only run plans ONLY the JP catalog scope and passes story_regions=["jp"] to C#.
+            calls["plans"].clear()
+            jp_only = build_release_story_specs(
+                pool_dir, ["jp"], max_stories=5, master_root=master, apk_data=apk,
+                assembly="asm.dll", config="cfg.toml", source_opener=opener,
+            )
+            self.assertEqual(calls["plans"], [("jp", "ja")])
+            self.assertEqual(calls["build"]["story_regions"], ["jp"])
+            self.assertEqual({(s["region"], s["advId"]) for s in jp_only}, {("jp", 201)})
+
+
+class StoryPoolExitAndScopeTests(unittest.TestCase):
+    def test_source_build_stories_passes_optional_story_regions(self):
+        payload = json.dumps({
+            "story_count": 0, "story_models": 0, "path": None, "story_ids": [], "story_deferred": [],
+        }) + "\n"
+
+        class Process:
+            def __init__(self):
+                self.stdin = io.StringIO()
+                self.stdout = io.StringIO(payload)
+
+        proc = Process()
+        AssetSource(proc).build_stories(story_batch_limit=5, story_regions=["jp"])
+        sent = json.loads(proc.stdin.getvalue())
+        self.assertEqual(sent["story_regions"], ["jp"])
+
+        proc2 = Process()
+        AssetSource(proc2).build_stories(story_batch_limit=5)
+        self.assertNotIn("story_regions", json.loads(proc2.stdin.getvalue()))
+
+    def test_seed_main_exit_codes_0_1_and_fatal_2(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = ["--source", str(Path(tmp) / "missing-site"), "--pool-dir", tmp, "--region", "tw"]
+            # Fatal: source stories.json cannot be fetched (or raises inside seed_story_pool).
+            self.assertEqual(seed_story_pool_main(base), 2)
+            with mock.patch("deploy.seed_story_pool.seed_story_pool", side_effect=RuntimeError("boom")):
+                self.assertEqual(seed_story_pool_main(base), 2)
+            # Isolated per-story failures keep returning 1.
+            with mock.patch("deploy.seed_story_pool.seed_story_pool", return_value={"failed": 2, "ready": 3}):
+                self.assertEqual(seed_story_pool_main(base), 1)
+            with mock.patch("deploy.seed_story_pool.seed_story_pool", return_value={"failed": 0, "ready": 3}):
+                self.assertEqual(seed_story_pool_main(base), 0)
+
+    def test_producer_main_exit_codes_per_story_1_and_fatal_2(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            specs_path = Path(tmp) / "specs.json"
+            specs_path.write_text(json.dumps([{"advId": -1, "region": "tw"}]), encoding="utf-8")
+            args = ["--pool-dir", tmp, "--region", "tw", "--specs", str(specs_path)]
+            # Invalid story spec fails isolated ingestion validation -> summary.failed == 1 -> exit 1.
+            self.assertEqual(story_pool_producer_main(args), 1)
+            # Fatal producer error (e.g. C# source crash escaping release_story_specs) -> exit 2.
+            with mock.patch("updater.story_pool_producer.produce_story_pool", side_effect=RuntimeError("C# crashed")):
+                self.assertEqual(story_pool_producer_main(args), 2)
+            with mock.patch("updater.story_pool_producer.release_story_specs", side_effect=RuntimeError("source died")):
+                self.assertEqual(story_pool_producer_main([
+                    "--pool-dir", tmp, "--from-release", "--regions", "jp",
+                    "--master-root", tmp, "--apk-data", tmp, "--config", "c.toml",
+                ]), 2)
+            # Fatal usage/config errors inside main also return 2 rather than bare SystemExit(1).
+            self.assertEqual(story_pool_producer_main(["--pool-dir", tmp, "--from-release"]), 2)
+
+    def test_pool_push_skips_absent_subdirs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pool_dir = Path(tmp)
+            (pool_dir / "story-pool" / "internal").mkdir(parents=True)
+            (pool_dir / "story-pool").mkdir(parents=True, exist_ok=True)
+            with mock.patch("updater.story_pool.subprocess.run") as run:
+                rc = story_pool_main([
+                    "push", "--pool-dir", str(pool_dir), "--host", "109.110.170.39",
+                    "--identity", "key", "--known-hosts", "kh",
+                ])
+            self.assertEqual(rc, 0)
+            self.assertEqual(run.call_count, 1)
+            self.assertTrue(run.call_args[0][0][-1].endswith(":./story-pool/internal/"))
+
+            # Completely empty pool dir pushes nothing and succeeds without rsync code 23.
+            with mock.patch("updater.story_pool.subprocess.run") as run:
+                rc = story_pool_main([
+                    "push", "--pool-dir", str(pool_dir / "empty"), "--host", "109.110.170.39",
+                    "--identity", "key", "--known-hosts", "kh",
+                ])
+            self.assertEqual(rc, 0)
+            run.assert_not_called()
+
+    def test_workflow_aborts_on_fatal_exit_2(self):
+        import yaml
+        raw = (Path(__file__).resolve().parents[1] / ".github" / "workflows" / "release-story-pool.yml").read_text(encoding="utf-8")
+        yaml.safe_load(raw)
+        self.assertNotIn('[ "$status" -le 1 ]', raw)
+        self.assertIn('if [ "$status" -ne 0 ] && [ "$status" -ne 1 ]; then exit "$status"; fi', raw)
 
 
 if __name__ == "__main__":

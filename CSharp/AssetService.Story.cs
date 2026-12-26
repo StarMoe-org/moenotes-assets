@@ -96,10 +96,27 @@ public sealed partial class AssetService
     private static bool IsOverlayStoryMaster(JsonObject master) =>
         master["_playbackMode"] is { } mode && ChartSite.Integer(mode) == 1;
 
-    /// <summary>Plans every MasterAdv episode against its own pinned region/locale catalog.</summary>
-    internal static PlayerStoryPlan[] ProductionStories(IReadOnlyList<ChartSource> sources)
+    /// <summary>Catalog scopes selected for story planning/build; null keeps all five player scopes.</summary>
+    internal static (string Region, string Locale)[] StoryPlayerScopes(string[]? storyRegions)
     {
-        var rows = StorySourceRows(sources);
+        if (storyRegions == null) return PlayerScopes;
+        Require(storyRegions.Length > 0, "story_regions must not be empty");
+        var regions = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var region in storyRegions)
+            Require(region is "tw" or "en" or "kr" or "jp" && regions.Add(region), $"Invalid or duplicate story region {region}");
+        return [.. PlayerScopes.Where(scope => regions.Contains(scope.Region))];
+    }
+
+    private static ChartSource[] FilterStorySources(IReadOnlyList<ChartSource> sources, string[]? storyRegions)
+    {
+        var scopes = StoryPlayerScopes(storyRegions).ToHashSet();
+        return [.. sources.Where(source => scopes.Contains((source.Region, source.Snapshot.Locale)))];
+    }
+
+    /// <summary>Plans every MasterAdv episode against its own pinned region/locale catalog.</summary>
+    internal static PlayerStoryPlan[] ProductionStories(IReadOnlyList<ChartSource> sources, string[]? storyRegions = null)
+    {
+        var rows = StorySourceRows(FilterStorySources(sources, storyRegions));
         var plans = new List<PlayerStoryPlan>();
         foreach (var (id, list) in rows)
         {
@@ -114,9 +131,9 @@ public sealed partial class AssetService
 
     /// <summary>Selects exact or incremental (missing + bounded) episodes while reporting unavailable shards.</summary>
     internal static PlayerStoryBatch SelectProductionStories(IReadOnlyList<ChartSource> sources,
-        IReadOnlyList<long>? storyIds, IReadOnlyList<long>? skipIds, int? batchLimit)
+        IReadOnlyList<long>? storyIds, IReadOnlyList<long>? skipIds, int? batchLimit, string[]? storyRegions = null)
     {
-        var rows = StorySourceRows(sources);
+        var rows = StorySourceRows(FilterStorySources(sources, storyRegions));
         if (storyIds != null)
         {
             var wanted = storyIds.Distinct().Order().ToArray();

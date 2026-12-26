@@ -89,9 +89,10 @@ public sealed partial class AssetService
     private const string AcbProfile = "csharp-acb-v1";
     private const string CuePrefix = "Cri/Sound/";
     private const int CatalogBatchSize = 64;
-    private sealed record SourceRequest(string Action, string? Region = null, string? Locale = null, string? Key = null, string? Known = null,
+    internal sealed record SourceRequest(string Action, string? Region = null, string? Locale = null, string? Key = null, string? Known = null,
         string Scope = "jackets", string[]? Keys = null, string? Prefix = null, string? Converter = null, bool SkipStories = false,
-        long[]? StoryIds = null, long[]? StorySkipIds = null, int? StoryBatchLimit = null, bool StoriesOnly = false);
+        long[]? StoryIds = null, long[]? StorySkipIds = null, int? StoryBatchLimit = null, bool StoriesOnly = false,
+        string[]? StoryRegions = null);
     internal sealed record SourceAsset(string Key, string Identity, string[] Dependencies, string Profile, string? Converter = null);
     internal sealed record CatalogAssetGroup(string Converter, SourceAsset[] Items);
     internal sealed record CatalogInventory(Dictionary<string, int> Converters, Dictionary<string, List<string>> DelegatedKeys,
@@ -274,7 +275,9 @@ public sealed partial class AssetService
                         Require(!jacketsOnly && changed.Count == 0, "Player requires pinned catalogs");
                         allowed.Clear();
                         stage = "player.catalog_refresh";
-                        var reusedScopes = PlayerScopes.Where(scope => !pinned.ContainsKey(scope)).ToArray();
+                        Require(request.StoriesOnly || request.StoryRegions == null, "story_regions requires stories_only");
+                        var playerScopes = StoryPlayerScopes(request.StoryRegions);
+                        var reusedScopes = playerScopes.Where(scope => !pinned.ContainsKey(scope)).ToArray();
                         Require(reusedScopes.All(reusedHashes.ContainsKey), "Player requires every catalog plan");
                         foreach (var playerScope in reusedScopes)
                         {
@@ -290,7 +293,7 @@ public sealed partial class AssetService
                         }
                         stage = "player.build";
                         result = await BuildProductionPlayer(pinned, request.SkipStories, request.StoryIds,
-                            request.StorySkipIds, request.StoryBatchLimit, request.StoriesOnly);
+                            request.StorySkipIds, request.StoryBatchLimit, request.StoriesOnly, request.StoryRegions);
                         break;
                     case "finish":
                         var current = await ReadSourceVersions();

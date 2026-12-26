@@ -1369,6 +1369,9 @@ public static class AdvScene
         switch (value)
         {
             case null: return null;
+            // Unused Unity fields can hold NaN; JSON has no NaN literal, so keep fields numeric at 0.
+            case float f when float.IsNaN(f): return 0f;
+            case double d when double.IsNaN(d): return 0d;
             case bool or long or ulong or double or string: return value;
             case int i: return (long)i;
             case uint u: return (long)u;
@@ -1376,8 +1379,8 @@ public static class AdvScene
             case ushort us: return (long)us;
             case byte b: return (long)b;
             case sbyte sb: return (long)sb;
-            case float f:
-                Require(float.IsFinite(f), "Non-finite ADV scene float"); return f;
+            // ±Infinity (e.g. stepped AnimationCurve slopes) is written by PyJson as 1e999 / -1e999.
+            case float f: return f;
             case byte[] bytes:
                 Require(bytes.Length <= maxValues - counter.Values, "ADV scene typed-tree byte budget");
                 counter.Values += bytes.Length;

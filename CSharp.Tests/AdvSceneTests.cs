@@ -33,6 +33,35 @@ public sealed class AdvSceneTests
             System.Text.Encoding.UTF8.GetString(PyJson.Minified(result)));
     }
 
+    [Fact]
+    public void NormalizeTypedTreeKeepsInfinitiesAndNormalizesNaNToZero()
+    {
+        var source = new PyObject
+        {
+            ["slope"] = float.PositiveInfinity,
+            ["negSlope"] = float.NegativeInfinity,
+            ["uninit"] = float.NaN,
+            ["finite"] = 1.25f,
+            ["values"] = new List<object?> { double.NaN, float.NaN, double.NegativeInfinity, 3L },
+        };
+
+        var result = UnityTree.Obj(AdvScene.NormalizeTypedTree(source, _ => null));
+        Assert.Equal(float.PositiveInfinity, Assert.IsType<float>(result["slope"]));
+        Assert.Equal(float.NegativeInfinity, Assert.IsType<float>(result["negSlope"]));
+        Assert.Equal(0f, Assert.IsType<float>(result["uninit"]));
+        Assert.Equal(1.25f, Assert.IsType<float>(result["finite"]));
+        Assert.Equal(new object?[] { 0d, 0f, double.NegativeInfinity, 3L }, UnityTree.List(result["values"]));
+
+        var json = System.Text.Encoding.UTF8.GetString(PyJson.Minified(result));
+        Assert.DoesNotContain("NaN", json);
+        Assert.Contains("\"slope\":1e999", json);
+        Assert.Contains("\"negSlope\":-1e999", json);
+        var parsed = UnityTree.Obj(PyJson.Parse(System.Text.Encoding.UTF8.GetBytes(json)));
+        Assert.True(double.IsPositiveInfinity((double)parsed["slope"]!));
+        Assert.True(double.IsNegativeInfinity((double)parsed["negSlope"]!));
+        Assert.Equal(0L, parsed["uninit"]);
+    }
+
     [Theory]
     [InlineData("Adv/PostEffect/Test", "VolumeProfile")]
     [InlineData("Adv/Transition/Test", "RuleTransitionSettings")]
