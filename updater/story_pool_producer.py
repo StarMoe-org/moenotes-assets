@@ -299,8 +299,12 @@ def release_story_specs(
     assembly: str | Path,
     config: str | Path,
     source_opener: Callable[..., Any] | None = None,
+    story_failures: list[dict[str, Any]] | None = None,
 ) -> Iterator[list[dict[str, Any]]]:
     """Build candidate C# story sites (`stories_only=True`) and keep the C# source temp dir alive while yielding specs.
+
+    C# story builds isolate per-episode failures (`isolate_story_errors=True`); isolated failures reported by C#
+    are appended to `story_failures` when a list is supplied so `main()` can report exit 1 after sync/push.
 
     For `max_stories > 0`, only advIds already ready in EVERY requested region are skipped (intersection, not union),
     so an episode ready in `tw` but missing in `jp` is never skipped during multi-region backfill.
@@ -341,7 +345,12 @@ def release_story_specs(
                 story_skip_ids=sorted(skip_ids) if (skip_ids and max_stories > 0) else None,
                 story_batch_limit=max_stories,
                 story_regions=selected_regions,
+                isolate_story_errors=True,
             )
+            if story_failures is not None and isinstance(result, dict):
+                for item in result.get("story_failures") or []:
+                    if isinstance(item, dict):
+                        story_failures.append(dict(item))
 
             specs: list[dict[str, Any]] = []
             raw_path = result.get("path") if isinstance(result, dict) else None
@@ -453,15 +462,24 @@ def main(argv: list[str] | None = None) -> int:
             if not (args.master_root and args.apk_data and args.config):
                 raise StoryPoolError("--from-release requires --master-root, --apk-data and --config")
             regions = parse_regions(args.regions)
+            build_failures: list[dict[str, Any]] = []
             with release_story_specs(
                 args.pool_dir, regions, max_stories=args.max_stories,
                 master_root=args.master_root, apk_data=args.apk_data,
                 assembly=args.assembly, config=args.config,
+                story_failures=build_failures,
             ) as specs:
                 summary = produce_story_pool(
                     specs, args.pool_dir, args.region, builder=builder_override,
                     extract_media_maps=args.extract_media_maps, adv_field_map=field_map,
                 )
+            if build_failures:
+                for item in build_failures:
+                    row = dict(item)
+                    if "advId" not in row and type(row.get("id")) is int:
+                        row["advId"] = row["id"]
+                    summary["failures"].append(row)
+                summary["failed"] = len(summary["failures"])
         else:
             if not args.specs:
                 raise StoryPoolError("either --specs or --from-release is required")

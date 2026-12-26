@@ -564,6 +564,7 @@ class BuildReleaseSpecsTests(unittest.TestCase):
             # Only IDs ready in EVERY selected region are skipped (555 is missing in jp, so not skipped).
             self.assertEqual(calls["build"], {
                 "story_skip_ids": [777], "story_batch_limit": 5, "story_regions": ["tw", "jp"],
+                "isolate_story_errors": True,
             })
             self.assertEqual({(s["region"], s["advId"]) for s in specs}, {("tw", 101), ("jp", 201)})
             self.assertEqual(specs[0]["siteDir"], str(built.resolve()))
@@ -599,6 +600,69 @@ class StoryPoolExitAndScopeTests(unittest.TestCase):
         proc2 = Process()
         AssetSource(proc2).build_stories(story_batch_limit=5)
         self.assertNotIn("story_regions", json.loads(proc2.stdin.getvalue()))
+        self.assertNotIn("isolate_story_errors", json.loads(proc2.stdin.getvalue()))
+
+        proc3 = Process()
+        AssetSource(proc3).build_stories(story_batch_limit=5, isolate_story_errors=True)
+        self.assertTrue(json.loads(proc3.stdin.getvalue())["isolate_story_errors"])
+
+    def test_producer_from_release_forwards_story_failures_and_exits_1_after_sync_push(self):
+        from contextlib import contextmanager, redirect_stdout
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            master, apk = base / "master", base / "apk"
+            master.mkdir(); apk.mkdir()
+            (master / "current_version.json").write_text(json.dumps({"regions": {"jp": {"version": "1"}}}))
+            built = base / "built"
+            built.mkdir()
+            (built / "stories.json").write_text(json.dumps({
+                "stories": [{"id": "10029", "manifest": "stories/10029.json"}],
+            }))
+            build_kwargs = {}
+
+            class FakeSource:
+                def plan_catalog(self, region, locale, skip_stories=False):
+                    return {}
+
+                def build_stories(self, **kwargs):
+                    build_kwargs.update(kwargs)
+                    return {
+                        "path": str(built), "story_count": 1,
+                        "story_failures": [{
+                            "id": 10028, "region": "jp",
+                            "error": "frame_letterbox_in: unresolved or ambiguous binding path CRC 2398320530",
+                        }],
+                    }
+
+            @contextmanager
+            def fake_opener(assembly, config):
+                yield FakeSource()
+
+            fake_summary = {"failed": 0, "failures": [], "ready": 1, "rebuilt": 1, "skipped": 0, "attempted": 1}
+            out = io.StringIO()
+            with mock.patch("updater.source.open_source", fake_opener), \
+                    mock.patch("updater.story_pool_producer.produce_story_pool", return_value=dict(fake_summary)) as produce, \
+                    mock.patch("updater.story_pool_producer.sync_public_story_meta", return_value={}) as sync_meta, \
+                    mock.patch("updater.story_pool_producer.build_pool_push_rsync_commands", return_value=[["rsync", str(base), "dest"]]), \
+                    mock.patch("updater.story_pool_producer.subprocess.run") as run, \
+                    redirect_stdout(out):
+                rc = story_pool_producer_main([
+                    "--pool-dir", str(base / "pool"), "--from-release", "--regions", "jp",
+                    "--master-root", str(master), "--apk-data", str(apk), "--config", "c.toml",
+                    "--sync-meta", "--push", "--host", "example.invalid",
+                ])
+            self.assertEqual(rc, 1)
+            self.assertTrue(build_kwargs["isolate_story_errors"])
+            self.assertTrue(produce.called)
+            self.assertTrue(sync_meta.called)
+            self.assertTrue(run.called)
+            summary = json.loads(out.getvalue())
+            self.assertEqual(summary["failed"], 1)
+            self.assertEqual(len(summary["failures"]), 1)
+            self.assertEqual(summary["failures"][0]["advId"], 10028)
+            self.assertEqual(summary["failures"][0]["id"], 10028)
+            self.assertEqual(summary["failures"][0]["region"], "jp")
 
     def test_seed_main_exit_codes_0_1_and_fatal_2(self):
         with tempfile.TemporaryDirectory() as tmp:

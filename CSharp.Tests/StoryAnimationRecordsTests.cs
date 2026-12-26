@@ -188,6 +188,61 @@ public sealed class StoryAnimationRecordsTests
     }
 
     [Fact]
+    public void UnresolvedBindingPathCrcKeepsMatchedBindingsAndStreamAlignment()
+    {
+        // Live JP failure: frame_letterbox_in binding path "Bottom" -> CRC 2398320530 absent under the Animator.
+        Assert.Equal(2398320530L, Crc("Bottom"));
+        var f = new Fixture(); var doc = Doc(f);
+        List(f.Bindings["genericBindings"])[0] = Binding(225, Crc("m_Alpha"), "Bottom");
+        StoryAnimationRecords.Project(doc, ui: false);
+
+        var controller = Obj(f.Component["m_Controller"]);
+        var clip = Obj(Assert.Single(List(controller["clips"])));
+        var bindings = List(clip["bindings"]).Select(Obj).ToArray();
+        Assert.Equal(3, bindings.Length);
+        Assert.Equal(true, bindings[0]["unresolved"]);
+        Assert.StartsWith("#unresolved/", StrOrNull(bindings[0]["path"]));
+        Assert.Equal("m_Alpha", bindings[0]["attribute"]);
+        // Valid matched bindings are never dropped or re-indexed.
+        Assert.Equal("", bindings[1]["path"]);
+        Assert.Equal("m_SizeDelta.x", bindings[1]["attribute"]);
+        Assert.Equal("localEulerAnglesRaw", bindings[2]["attribute"]);
+        Assert.Equal(4, List(clip["constant"]).Count);
+    }
+
+    [Fact]
+    public void BindingPathOutsideAnimatorSubtreeUsesUniqueAncestorRelativeTier()
+    {
+        var f = new Fixture(); var doc = Doc(f);
+        List(f.Bindings["genericBindings"])[0] = Binding(225, Crc("m_Alpha"), "Bottom");
+        List(doc["nodes"]).Add(new PyObject { ["path"] = "Root0/Holder/Bottom", ["components"] = Items() });
+        StoryAnimationRecords.Project(doc, ui: false);
+
+        var clip = Obj(Assert.Single(List(Obj(f.Component["m_Controller"])["clips"])));
+        var bindings = List(clip["bindings"]).Select(Obj).ToArray();
+        Assert.Equal("Bottom", bindings[0]["path"]);
+        Assert.False(bindings[0].ContainsKey("unresolved"));
+        Assert.Equal("m_Alpha", bindings[0]["attribute"]);
+    }
+
+    [Fact]
+    public void UiClipOmitsUnresolvedPathCurvesWithoutShiftingRemainingConstants()
+    {
+        var f = new Fixture(); var doc = Doc(f);
+        List(f.Bindings["genericBindings"])[0] = Binding(225, Crc("m_Alpha"), "Bottom");
+        StoryAnimationRecords.Project(doc, ui: true);
+
+        var uiClip = Obj(Obj(doc["clips"])["Fixture/Sample"]);
+        var curves = Obj(uiClip["curves"]);
+        Assert.False(curves.ContainsKey("CanvasGroup.m_Alpha"));
+        Assert.Equal(4, curves.Count);
+        Assert.Equal(8.25, Obj(curves["RectTransform.m_SizeDelta.x"])["constant"]);
+        Assert.Equal(-4.5, Obj(curves["Transform.localEulerAngles.z"])["constant"]);
+    }
+
+    static string? StrOrNull(object? value) => value as string;
+
+    [Fact]
     public void GenericOnlyPreservesTriggerConditionsAndDiscreteNulls()
     {
         var f = new Fixture(); var doc = Doc(f);

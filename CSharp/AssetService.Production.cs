@@ -184,30 +184,72 @@ public sealed partial class AssetService
             ? new($"{stage}/{nested.Stage}", cause) : new(stage, error);
     }
 
-    private async Task<List<PlayerStoryDocument>> BuildProductionStoryDocuments(IReadOnlyList<ChartSource> sources,
-        PlayerStoryPlan[] storyPlans, PlayerApk international, PlayerApk japan, CancellationToken token)
+    internal sealed record PlayerStoryFailure(long Id, string Region, string Error);
+
+    private async Task<(List<PlayerStoryDocument> Documents, List<PlayerStoryFailure> Failures)> BuildProductionStoryDocuments(
+        IReadOnlyList<ChartSource> sources, PlayerStoryPlan[] storyPlans, PlayerApk international, PlayerApk japan,
+        CancellationToken token, bool isolateStoryErrors = false)
     {
         var settings = new Dictionary<string, StorySettings>(StringComparer.Ordinal);
         foreach (var source in sources)
             settings.Add(source.Snapshot.Id, await LoadStorySettings(source, source.Region == "jp" ? japan : international, token));
         var resourceCache = new StoryResourceCache();
-        var storyDocuments = new List<PlayerStoryDocument>(storyPlans.Length);
-        var completedStories = 0;
-        await Parallel.ForEachAsync(storyPlans, new ParallelOptions { MaxDegreeOfParallelism = Config.Workers, CancellationToken = token }, async (plan, ct) =>
+        // Group by published story identity (jp vs intl root and advId): all locales of a failed episode are dropped together.
+        var orderedGroups = storyPlans.GroupBy(p => (IsJp: p.Source.Region == "jp", p.AdvId))
+            .Select(g => g.OrderBy(p => p.Source.Snapshot.Locale, StringComparer.Ordinal).ToArray())
+            .OrderBy(g => g[0].Source.Region, StringComparer.Ordinal).ThenBy(g => g[0].AdvId).ToArray();
+        var result = await ExecuteStoryGroupsAsync(orderedGroups, storyPlans.Length, async (groupPlans, ct) =>
+        {
+            var docs = new List<PlayerStoryDocument>(groupPlans.Length);
+            foreach (var plan in groupPlans)
+            {
+                try { docs.Add(await BuildPlayerStoryDocument(plan, settings[plan.Source.Snapshot.Id], resourceCache, token, ct)); }
+                catch (Exception error) when (!ct.IsCancellationRequested) { throw PlayerFailure(plan.Source, $"story/{plan.AdvId}", error); }
+            }
+            var primary = PrimaryStory(docs);
+            try
+            {
+                var runtime = await BuildProductionStoryRuntime(primary, docs.ToArray(), settings[primary.Plan.Source.Snapshot.Id], resourceCache, token, ct);
+                docs[docs.FindIndex(d => ReferenceEquals(d, primary))] = primary with { Runtime = runtime };
+            }
+            catch (Exception error) when (!ct.IsCancellationRequested) { throw PlayerFailure(primary.Plan.Source, $"story-runtime/{primary.Plan.AdvId}", error); }
+            return docs.ToArray();
+        }, isolateStoryErrors, Config.Workers, token);
+        Console.Error.WriteLine($"[player] story-resources total={resourceCache.Total} misses={resourceCache.Misses} l1_hits={resourceCache.L1Hits} l2_hits={resourceCache.L2Hits}");
+        return result;
+    }
+
+    internal static async Task<(List<PlayerStoryDocument> Documents, List<PlayerStoryFailure> Failures)> ExecuteStoryGroupsAsync(
+        IReadOnlyList<PlayerStoryPlan[]> groups, int totalPlans,
+        Func<PlayerStoryPlan[], CancellationToken, Task<PlayerStoryDocument[]>> buildGroup,
+        bool isolateStoryErrors, int maxParallelism, CancellationToken token)
+    {
+        var documents = new List<PlayerStoryDocument>(); var failures = new List<PlayerStoryFailure>();
+        var completedPlans = 0;
+        await Parallel.ForEachAsync(groups, new ParallelOptions { MaxDegreeOfParallelism = maxParallelism, CancellationToken = token }, async (group, ct) =>
         {
             try
             {
-                var document = await BuildPlayerStoryDocument(plan, settings[plan.Source.Snapshot.Id], resourceCache, token, ct);
-                lock (storyDocuments) storyDocuments.Add(document);
-                var done = Interlocked.Increment(ref completedStories);
-                if (done % 10 == 0 || done == storyPlans.Length)
-                    Console.Error.WriteLine($"[player] story-docs {done}/{storyPlans.Length}");
+                var built = await buildGroup(group, ct);
+                lock (documents) documents.AddRange(built);
             }
-            catch (Exception error) when (!ct.IsCancellationRequested) { throw PlayerFailure(plan.Source, $"story/{plan.AdvId}", error); }
+            catch (Exception error) when (isolateStoryErrors && !ct.IsCancellationRequested)
+            {
+                var inner = error is SourceStageException { InnerException: { } cause } ? cause : error;
+                var reason = SafeReason(inner); var id = group[0].AdvId;
+                var preferred = group[0].Source.Region == "jp" ? "ja" : "zh-Hant";
+                var region = group.FirstOrDefault(p => p.Source.Snapshot.Locale == preferred)?.Source.Region ?? group[0].Source.Region;
+                lock (failures) failures.Add(new(id, region, reason));
+                Console.Error.WriteLine($"[player] story.failed region={LogField(region)} id={id} reason={LogField(reason)}");
+            }
+            var done = Interlocked.Add(ref completedPlans, group.Length);
+            if (done % 10 == 0 || done == totalPlans)
+                Console.Error.WriteLine($"[player] story-docs {done}/{totalPlans}");
         });
-        var result = await BuildProductionStoryRuntimes(storyDocuments, settings, token, resourceCache);
-        Console.Error.WriteLine($"[player] story-resources total={resourceCache.Total} misses={resourceCache.Misses} l1_hits={resourceCache.L1Hits} l2_hits={resourceCache.L2Hits}");
-        return [.. result];
+        var orderedDocuments = documents.OrderBy(d => d.Plan.Source.Region, StringComparer.Ordinal)
+            .ThenBy(d => d.Plan.Source.Snapshot.Locale, StringComparer.Ordinal).ThenBy(d => d.Plan.AdvId).ToList();
+        var orderedFailures = failures.OrderBy(f => f.Region, StringComparer.Ordinal).ThenBy(f => f.Id).ToList();
+        return (orderedDocuments, orderedFailures);
     }
 
     private async Task<PlayerModel[]> BuildSelectedStoryModels(IReadOnlyList<ChartSource> sources,
@@ -247,10 +289,11 @@ public sealed partial class AssetService
 
     private async Task<object> BuildProductionPlayer(IReadOnlyDictionary<(string Region, string Locale), Snapshot> pinned, bool skipStories,
         long[]? storyIds = null, long[]? storySkipIds = null, int? storyBatchLimit = null, bool storiesOnly = false,
-        string[]? storyRegions = null)
+        string[]? storyRegions = null, bool isolateStoryErrors = false)
     {
         Require(!storiesOnly || !skipStories, "Stories-only build conflicts with skip_stories");
         Require(storiesOnly || storyRegions == null, "story_regions requires stories_only");
+        Require(!isolateStoryErrors || storiesOnly, "isolate_story_errors requires stories_only");
         var snapshots = ProductionSnapshots(pinned, storyRegions);
         var token = shutdown.Token;
         await chartGate.WaitAsync(token);
@@ -292,11 +335,27 @@ public sealed partial class AssetService
                         story_ids = batch.SelectedIds,
                         story_deferred = batch.DeferredIds,
                         apk_sha256 = international.Sha256,
-                        jp_apk_sha256 = japan.Sha256
+                        jp_apk_sha256 = japan.Sha256,
+                        story_failures = Array.Empty<object>()
                     };
                 }
                 Directory.CreateDirectory(ChartSiteRoot);
-                var documents = await BuildProductionStoryDocuments(sources, batch.Plans, international, japan, token);
+                var (documents, storyFailures) = await BuildProductionStoryDocuments(sources, batch.Plans, international, japan, token, isolateStoryErrors);
+                object[] failureRows = storyFailures.Select(f => (object)new { id = f.Id, region = f.Region, error = f.Error }).ToArray();
+                if (documents.Count == 0)
+                    return new
+                    {
+                        path = (string?)null,
+                        charts = 0,
+                        models = 0,
+                        story_count = 0,
+                        story_models = 0,
+                        story_ids = batch.SelectedIds,
+                        story_deferred = batch.DeferredIds,
+                        apk_sha256 = international.Sha256,
+                        jp_apk_sha256 = japan.Sha256,
+                        story_failures = failureRows
+                    };
                 var addresses = documents.Where(d => d.Plan.Source.Region != "jp")
                     .SelectMany(d => d.Episode.Resources).Where(r => r.Kind == "live2d")
                     .Select(r => r.Address).ToHashSet(StringComparer.Ordinal);
@@ -323,7 +382,8 @@ public sealed partial class AssetService
                     story_ids = batch.SelectedIds,
                     story_deferred = batch.DeferredIds,
                     apk_sha256 = international.Sha256,
-                    jp_apk_sha256 = japan.Sha256
+                    jp_apk_sha256 = japan.Sha256,
+                    story_failures = failureRows
                 };
             }
             var charts = ProductionCharts(sources);
@@ -385,7 +445,7 @@ public sealed partial class AssetService
                     jp_apk_sha256 = japan.Sha256
                 };
             }
-            var storyDocuments = await BuildProductionStoryDocuments(sources, storyPlans, international, japan, token);
+            var (storyDocuments, _) = await BuildProductionStoryDocuments(sources, storyPlans, international, japan, token);
             var japanStoryModels = await BuildProductionJpStoryModels(storyDocuments, japan, token);
             var stories = WriteProductionStories(ChartSiteRoot, storyDocuments, models, japanStoryModels);
             VerifyNoRawPlayerApk(ChartSiteRoot, international.Sha256, japan.Sha256);

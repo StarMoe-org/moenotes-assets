@@ -97,7 +97,8 @@ class AssetSource:
             raise SourceError("Player builder returned no local output")
         return result
 
-    def build_stories(self, *, story_ids=None, story_skip_ids=None, story_batch_limit=None, story_regions=None):
+    def build_stories(self, *, story_ids=None, story_skip_ids=None, story_batch_limit=None, story_regions=None,
+                      isolate_story_errors=False):
         args = dict(skip_stories=False, stories_only=True)
         if story_ids is not None:
             args["story_ids"] = [int(value) for value in story_ids]
@@ -107,6 +108,8 @@ class AssetSource:
             args["story_batch_limit"] = int(story_batch_limit)
         if story_regions is not None:
             args["story_regions"] = [str(value) for value in story_regions]
+        if isolate_story_errors:
+            args["isolate_story_errors"] = True
         result = self.request("player", **args)
         count = result.get("story_count")
         if type(count) is not int or count < 0:

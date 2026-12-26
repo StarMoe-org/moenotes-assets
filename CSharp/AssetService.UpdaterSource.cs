@@ -92,7 +92,7 @@ public sealed partial class AssetService
     internal sealed record SourceRequest(string Action, string? Region = null, string? Locale = null, string? Key = null, string? Known = null,
         string Scope = "jackets", string[]? Keys = null, string? Prefix = null, string? Converter = null, bool SkipStories = false,
         long[]? StoryIds = null, long[]? StorySkipIds = null, int? StoryBatchLimit = null, bool StoriesOnly = false,
-        string[]? StoryRegions = null);
+        string[]? StoryRegions = null, bool IsolateStoryErrors = false);
     internal sealed record SourceAsset(string Key, string Identity, string[] Dependencies, string Profile, string? Converter = null);
     internal sealed record CatalogAssetGroup(string Converter, SourceAsset[] Items);
     internal sealed record CatalogInventory(Dictionary<string, int> Converters, Dictionary<string, List<string>> DelegatedKeys,
@@ -276,6 +276,7 @@ public sealed partial class AssetService
                         allowed.Clear();
                         stage = "player.catalog_refresh";
                         Require(request.StoriesOnly || request.StoryRegions == null, "story_regions requires stories_only");
+                        Require(!request.IsolateStoryErrors || request.StoriesOnly, "isolate_story_errors requires stories_only");
                         var playerScopes = StoryPlayerScopes(request.StoryRegions);
                         var reusedScopes = playerScopes.Where(scope => !pinned.ContainsKey(scope)).ToArray();
                         Require(reusedScopes.All(reusedHashes.ContainsKey), "Player requires every catalog plan");
@@ -293,7 +294,8 @@ public sealed partial class AssetService
                         }
                         stage = "player.build";
                         result = await BuildProductionPlayer(pinned, request.SkipStories, request.StoryIds,
-                            request.StorySkipIds, request.StoryBatchLimit, request.StoriesOnly, request.StoryRegions);
+                            request.StorySkipIds, request.StoryBatchLimit, request.StoriesOnly, request.StoryRegions,
+                            request.IsolateStoryErrors);
                         break;
                     case "finish":
                         var current = await ReadSourceVersions();

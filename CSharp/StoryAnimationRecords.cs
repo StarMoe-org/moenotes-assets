@@ -116,11 +116,23 @@ internal static class StoryAnimationRecords
             .Where(t => t.Path == root || t.Path.StartsWith(root + "/", StringComparison.Ordinal))
             .Select(t => (t.Node, Path: t.Path == root ? "" : t.Path[(root.Length + 1)..]))
             .ToLookup(t => (long)Crc(t.Path));
+        // Like nnnotes _rel_table: paths relative to any ancestor (not only the Animator) as a second candidate tier.
+        var nodeByRelative = new Dictionary<string, PyObject>(StringComparer.Ordinal);
+        foreach (var node in nodes)
+        {
+            var parts = Str(node.Get("path")).Split('/');
+            for (var i = 1; i < parts.Length; i++)
+            {
+                var rel = string.Join('/', parts[i..]);
+                nodeByRelative.TryAdd(rel, node);
+            }
+        }
+        var relTargets = nodeByRelative.ToLookup(pair => (long)Crc(pair.Key), pair => (Node: pair.Value, Path: pair.Key));
         var clips = new List<object?>(); var byName = new PyObject();
         foreach (var pointer in List(tree.Get("m_AnimationClips")))
         {
             var (id, fields) = Reference(pointer, "AnimationClip", "clip", name);
-            var clip = Clip(fields, id, targets);
+            var clip = Clip(fields, id, targets, relTargets);
             Add(byName, id, clip, $"{name} clip");
             clips.Add(clip); // repeated slots still have a distinct m_ClipID
         }
@@ -239,15 +251,25 @@ internal static class StoryAnimationRecords
         "m_Size.x", "m_Size.y", "m_FlipX", "m_FlipY", "m_SortingOrder", "looping"];
     static uint Crc(string text) => ~BinaryTools.Crc32(Encoding.UTF8.GetBytes(text));
 
-    static PyObject Binding(PyObject b, ILookup<long, (PyObject Node, string Path)> targets, string name)
+    static PyObject Binding(PyObject b, ILookup<long, (PyObject Node, string Path)> targets,
+        ILookup<long, (PyObject Node, string Path)> relTargets, string name)
     {
         var pathCrc = Long(b.Get("path")); var attr = Long(b.Get("attribute")); var type = Long(b.Get("typeID"));
         var pptr = Flag(b, "isPPtrCurve");
         Require(!Flag(b, "isIntCurve") && !Flag(b, "isSerializeReferenceCurve", false) &&
             (!pptr || (type == 212 && attr == 0)), $"{name}: unsupported binding kind");
-        var paths = targets[pathCrc];
-        Require(paths.Count() == 1, $"{name}: unresolved or ambiguous binding path CRC {pathCrc}");
-        var (target, path) = paths.Single();
+        var paths = targets[pathCrc].ToArray();
+        Require(paths.Length <= 1, $"{name}: unresolved or ambiguous binding path CRC {pathCrc}");
+        PyObject? target; string path; bool unresolved = false;
+        if (paths.Length == 1) (target, path) = paths[0];
+        else
+        {
+            // nnnotes bind_clip/_resolve: outside root's subtree, keep a unique path from the wider relative-path
+            // tier (objects parented below root at runtime); a path absent from the prefab is ignored by Unity.
+            var tier = relTargets[pathCrc].ToArray();
+            if (tier.Length == 1) (target, path) = tier[0];
+            else { target = null; path = $"#unresolved/{pathCrc}"; unresolved = true; }
+        }
         var cls = type switch
         {
             1 => "GameObject",
@@ -260,6 +282,7 @@ internal static class StoryAnimationRecords
             _ => throw new InvalidDataException($"{name}: unsupported binding class {type}"),
         };
         var result = new PyObject { ["path"] = path, ["typeID"] = type, ["class"] = cls };
+        if (unresolved) result["unresolved"] = true;
         if (pptr)
         {
             result["attribute"] = null; result["attributeCrc"] = attr; result["pptr"] = true;
@@ -278,17 +301,22 @@ internal static class StoryAnimationRecords
         }
         else
         {
-            var fields = List(target["components"]).Select(Obj)
+            var fields = target == null ? Enumerable.Empty<string>() : List(target["components"]).Select(Obj)
                 .Where(c => (c.Get("class") as string ?? c.Get("type") as string)?.Split('.').Last() == cls)
                 .SelectMany(c => FlatNames(c.Get("fields")));
             var hits = RectProperties.Concat(EngineProperties).Concat(fields).Distinct(StringComparer.Ordinal).Where(k => Crc(k) == attr).ToArray();
-            Require(hits.Length == 1, $"{name}: unresolved or ambiguous {cls} attribute CRC {attr}");
-            result["attribute"] = hits[0];
+            if (unresolved) result["attribute"] = hits.Length == 1 ? hits[0] : $"crc_{attr}";
+            else
+            {
+                Require(hits.Length == 1, $"{name}: unresolved or ambiguous {cls} attribute CRC {attr}");
+                result["attribute"] = hits[0];
+            }
         }
         return result;
     }
 
-    static PyObject Clip(PyObject tree, string name, ILookup<long, (PyObject Node, string Path)> targets)
+    static PyObject Clip(PyObject tree, string name, ILookup<long, (PyObject Node, string Path)> targets,
+        ILookup<long, (PyObject Node, string Path)> relTargets)
     {
         Require(!Flag(tree, "m_Legacy") && !Flag(tree, "m_Compressed"), $"{name}: legacy/compressed clip");
         var muscle = Obj(tree.Get("m_MuscleClip")); var data = Data(muscle.Get("m_Clip"));
@@ -299,7 +327,7 @@ internal static class StoryAnimationRecords
         var constants = List(Obj(data.Get("m_ConstantClip")).Get("data"));
         foreach (var v in constants) Number(v, name);
         var cbc = Obj(tree.Get("m_ClipBindingConstant"));
-        var bindings = List(cbc.Get("genericBindings")).Select(b => Binding(Obj(b), targets, name)).ToArray();
+        var bindings = List(cbc.Get("genericBindings")).Select(b => Binding(Obj(b), targets, relTargets, name)).ToArray();
         Require(bindings.Select(b => (b["path"], b["class"], b["attribute"])).Distinct().Count() == bindings.Length,
             $"{name}: duplicate curve binding");
         var count = Long(streamed.Get("curveCount")); var discrete = Long(streamed.Get("discreteCurveCount", 0L));
@@ -365,18 +393,24 @@ internal static class StoryAnimationRecords
     {
         var name = Str(clip["clip"]); var stream = Obj(clip["streamed"]);
         Require(List(clip["events"]).Count == 0 && !stream.ContainsKey("discreteCurveCount"), $"{name}: UI events/discrete curves not supported");
-        var props = new List<string>();
+        var props = new List<string>(); var keptSlots = new List<int>(); var slot = 0;
         foreach (var binding in List(clip["bindings"]).Select(Obj))
         {
+            var width = (int)Long(binding.Get("curves", 1L));
+            if (binding.Get("unresolved") is true) { slot += width; continue; }
             Require(Str(binding["path"]) == "", $"{name}: UI binding below animated root");
             var attr = Str(binding["attribute"]);
             switch (Long(binding["typeID"]))
             {
-                case 224 when RectProperties.Contains(attr): props.Add($"RectTransform.{attr}"); break;
-                case 225 when attr == "m_Alpha": props.Add("CanvasGroup.m_Alpha"); break;
-                case 4 when attr == "localEulerAnglesRaw": props.AddRange(["Transform.localEulerAngles.x", "Transform.localEulerAngles.y", "Transform.localEulerAngles.z"]); break;
+                case 224 when RectProperties.Contains(attr): props.Add($"RectTransform.{attr}"); keptSlots.Add(slot); break;
+                case 225 when attr == "m_Alpha": props.Add("CanvasGroup.m_Alpha"); keptSlots.Add(slot); break;
+                case 4 when attr == "localEulerAnglesRaw":
+                    props.AddRange(["Transform.localEulerAngles.x", "Transform.localEulerAngles.y", "Transform.localEulerAngles.z"]);
+                    keptSlots.Add(slot); keptSlots.Add(slot + 1); keptSlots.Add(slot + 2);
+                    break;
                 default: throw new InvalidDataException($"{name}: unsupported UI binding {binding["class"]}.{attr}");
             }
+            slot += width;
         }
         Require(props.Distinct(StringComparer.Ordinal).Count() == props.Count, $"{name}: duplicate UI binding");
         var curves = new PyObject(); var count = (int)Long(stream["curveCount"]);
@@ -386,7 +420,10 @@ internal static class StoryAnimationRecords
                 keys[(int)Long(key[0])].Add(new List<object?> { frame[0], key[1], key[2], key[3], key[4] });
         var constants = List(clip["constant"]);
         for (var i = 0; i < props.Count; i++)
-            curves[props[i]] = i < count ? new PyObject { ["keys"] = keys[i] } : new PyObject { ["constant"] = constants[i - count] };
+        {
+            var curveSlot = keptSlots[i];
+            curves[props[i]] = curveSlot < count ? new PyObject { ["keys"] = keys[curveSlot] } : new PyObject { ["constant"] = constants[curveSlot - count] };
+        }
         return new PyObject
         {
             ["name"] = name,
