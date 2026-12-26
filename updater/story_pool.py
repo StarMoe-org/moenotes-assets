@@ -204,6 +204,10 @@ def atomic_write_bytes(path: Path, data: bytes) -> None:
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
+        # mkstemp creates 0600 files; rsync -rltp preserves mode, so Nginx (www-data) needs 0644 on public pool files.
+        # Private internal/ stays protected by its 2770 directory and Nginx 404 location rule.
+        if os.name == "posix":
+            os.chmod(tmp_path, 0o644)
         os.replace(tmp_path, path)
     except BaseException:
         try:
