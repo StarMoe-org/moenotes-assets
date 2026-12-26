@@ -34,6 +34,7 @@ DEFAULT_ROOT = Path("/mnt/storage/moenotes-assets")
 DEFAULT_KEEP = 3
 DEFAULT_MAX_FILES = 500_000
 DEFAULT_MAX_BYTES = 300 * 1024 * 1024 * 1024
+CURRENT_LINK_NAME = "current"
 LINKS_NAME = "links.json"
 LINKS_FORMAT = "moenotes.site-links/1"
 
@@ -232,6 +233,46 @@ def _version_directory(path: Path) -> bool:
     return True
 
 
+def _update_current_symlink(root: Path, revision: str) -> str | None:
+    """Atomically point `<root>/current` at the active site directory (`versions/<rev>/<siteRoot>`)."""
+    version = root / RELEASES_NAME / revision
+    build_path = version / "build.json"
+    if build_path.is_symlink() or not build_path.is_file():
+        return None
+    try:
+        build = json.loads(build_path.read_bytes())
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    site_root = build.get("siteRoot") if isinstance(build, dict) else None
+    if not isinstance(site_root, str) or not site_root:
+        return None
+    clean_site_root = _safe_path(site_root)
+    target_dir = version.joinpath(*clean_site_root.split("/"))
+    if target_dir.is_symlink() or not target_dir.is_dir():
+        return None
+    if not target_dir.resolve().is_relative_to(version.resolve()):
+        raise ManifestError(f"Release siteRoot escapes version directory: {site_root}")
+    rel_target = f"{RELEASES_NAME}/{revision}/{clean_site_root}"
+    link_path = root / CURRENT_LINK_NAME
+    tmp_path = root / f".{CURRENT_LINK_NAME}.tmp.{os.getpid()}"
+    try:
+        if tmp_path.is_symlink() or tmp_path.exists():
+            tmp_path.unlink()
+        os.symlink(rel_target, tmp_path)
+        os.replace(tmp_path, link_path)
+        _fsync_directory(root)
+    except OSError:
+        if tmp_path.is_symlink() or tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        if os.name == "nt":
+            return None
+        raise
+    return rel_target
+
+
 def _publish_locked(root: Path, revision: str, args: argparse.Namespace,
                     *, inode_cache: dict[tuple[int, int], tuple[int, str]] | None = None) -> dict:
     current = read_current(root)
@@ -269,12 +310,18 @@ def _publish_locked(root: Path, revision: str, args: argparse.Namespace,
     if current and current["revision"] == revision:
         if current["manifest_sha256"] != summary["manifest_sha256"]:
             raise ManifestError("Current manifest digest mismatch")
+        if not (root / CURRENT_LINK_NAME).is_symlink():
+            _update_current_symlink(root, revision)
         return {"published": False, "revision": revision, "generation": current["generation"], "removed": []}
     generation = current["generation"] + 1 if current else 1
     pointer = current_document(summary, generation)
     _atomic_write(root / CURRENT_NAME, (json.dumps(pointer, sort_keys=True, separators=(",", ":")) + "\n").encode())
+    current_target = _update_current_symlink(root, revision)
     removed = _prune_versions(root, revision, args.keep)
-    return {"published": True, "revision": revision, "generation": generation, "removed": removed}
+    result = {"published": True, "revision": revision, "generation": generation, "removed": removed}
+    if current_target is not None:
+        result["current_target"] = current_target
+    return result
 
 
 def publish(args: argparse.Namespace) -> dict:

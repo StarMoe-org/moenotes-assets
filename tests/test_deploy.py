@@ -278,15 +278,21 @@ class StepFiveRsyncAndNginxTests(unittest.TestCase):
         self.assertFalse(any(line.strip().startswith("gzip_static") for line in conf.splitlines() if not line.strip().startswith("#")))
         self.assertNotIn("application/gzip", conf)
         blocks = conf.split("location ")[1:]
-        self.assertEqual(len(blocks), 8)
+        self.assertEqual(len(blocks), 12)
         public_blocks = [block for block in blocks if "/internal/" not in block.split("\n", 1)[0]]
-        self.assertEqual(len(public_blocks), 6)
+        self.assertEqual(len(public_blocks), 10)
         for block in public_blocks:
             self.assertIn("add_header", block)
             self.assertIn('add_header Access-Control-Allow-Origin "*" always;', block)
             self.assertIn('add_header Access-Control-Expose-Headers "Content-Length, Content-Range, Accept-Ranges, ETag" always;', block)
             self.assertIn("autoindex off;", block)
             self.assertNotIn("Content-Encoding", block)
+        current_blocks = [b for b in blocks if b.startswith("^~ /moenotes-assets/current/")]
+        self.assertEqual(len(current_blocks), 4)
+        self.assertTrue(any(b.startswith("^~ /moenotes-assets/current/assets/") and "gzip off;" in b and "immutable" in b for b in current_blocks))
+        self.assertTrue(any(b.startswith("^~ /moenotes-assets/current/chart-site/assets/") and "gzip off;" in b and "immutable" in b for b in current_blocks))
+        self.assertTrue(any(b.startswith("^~ /moenotes-assets/current/music/shared/") and "immutable" in b for b in current_blocks))
+        self.assertTrue(any(b.startswith("^~ /moenotes-assets/current/ {") and '"no-cache"' in b for b in current_blocks))
 
         workflow = (root / ".github" / "workflows" / "release-assets.yml").read_text(encoding="utf-8")
         self.assertIn("updater.site --store \"$STORE\" --output \"$DELTA\" --link-manifest --omit-site-index-hashes --include-story-tables", workflow)
@@ -465,6 +471,31 @@ class PoolInfrastructureTests(unittest.TestCase):
         self.assertIn("pool-push", raw)
         self.assertIn("secrets.MOENOTES_ASSET_DEPLOY_KEY_B64", raw)
         self.assertIn("secrets.MOENOTES_JP_VERSION_BROKER_TOKEN", raw)
+
+    def test_update_current_symlink_tracks_active_site_root_and_rejects_escape(self):
+        import os
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            rev = "a" * 64
+            site_dir = root / "versions" / rev / "versions" / ("b" * 64)
+            site_dir.mkdir(parents=True)
+            (root / "versions" / rev / "build.json").write_text(
+                json.dumps({"format": "moenotes.site/1", "siteRoot": f"versions/{'b' * 64}"}),
+                encoding="utf-8",
+            )
+            target = remote._update_current_symlink(root, rev)
+            if os.name != "nt" or target is not None:
+                self.assertEqual(target, f"versions/{rev}/versions/{'b' * 64}")
+                self.assertTrue((root / "current").is_symlink())
+                self.assertEqual(os.readlink(root / "current"), target)
+            # Traversal in siteRoot must be rejected by _safe_path.
+            (root / "versions" / rev / "build.json").write_text(
+                json.dumps({"format": "moenotes.site/1", "siteRoot": "../../etc"}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ManifestError):
+                remote._update_current_symlink(root, rev)
+
 
 if __name__ == "__main__":
     unittest.main()
