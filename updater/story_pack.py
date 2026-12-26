@@ -9,12 +9,15 @@ Packs are strictly additive immutable CAS bundles under `story-pool/packs/<sha25
     plus `story_ref_count == 1` non-video small files. `.webm`/`.mp4` are NEVER packed.
   - Layer 3B (`kind="shared"`): global shared small shader/text blobs (`story_ref_count >= 2`, <= 64 KiB).
 
-Loose CAS `assets/` and `models/` files are never modified or deleted. Media maps keep
-`"format": "moenotes.story-media-map/1"` and gain an optional `"packs"` object.
+Loose CAS `assets/` and `models/` files are never modified or deleted during backfill. Media maps keep
+`"format": "moenotes.story-media-map/1"` and gain an optional `"packs"` object. Optional `prune-loose`
+safely removes verified packed non-audio loose blobs (e.g. Live2D model files) while preserving audio,
+video, unpacked textures/fonts, and `models/*.json`.
 
 CLI:
   python -B -m updater.story_pack backfill --pool-dir <pool> [--regions tw,jp] [--adv-id 10000] [--sync-meta]
-  python -B -m updater.story_pack verify --pool-dir <pool> [--check-bytes]
+  python -B -m updater.story_pack verify --pool-dir <pool> [--check-bytes] [--allow-pruned-loose]
+  python -B -m updater.story_pack prune-loose --pool-dir <pool> [--scope l2d|non-audio] [--apply]
   python -B -m updater.story_pack strip-packs --pool-dir <pool> [--sync-meta]
 """
 from __future__ import annotations
@@ -572,28 +575,35 @@ def read_pool_blob_or_cdn(
     opener: Callable[[str], bytes] | None = None,
     timeout: float = 60.0,
     max_attempts: int = 3,
+    cache_root: str | Path | None = None,
 ) -> bytes:
     """Read a CAS asset's raw wire bytes from local pool or fetch + SHA-256-verify from CDN.
 
     Verifies the SHA-256 embedded in `assets/<64hex>...` (decompressed content hash for `.gz`) before
-    trusting or caching the bytes. Verified CDN downloads are atomically cached into local `assets/`.
+    trusting or caching the bytes. Verified CDN downloads are atomically cached into `cache_root`
+    (or local `story-pool/assets/` when `cache_root` is omitted).
     """
     if not isinstance(asset, str) or not ASSET_PATH_RE.fullmatch(asset):
         raise PackError(f"invalid pool asset path: {asset!r}")
     story_root = _resolve_story_pool_root(pool_root)
-    local_path = story_root / asset
-    if local_path.is_file() and not local_path.is_symlink():
-        try:
-            wire = local_path.read_bytes()
-            _verify_cas_wire(asset, wire)
-            return wire
-        except (OSError, StoryPoolError):
-            pass  # Corrupt local cache: replace from verified CDN copy below.
+    cache_base = Path(cache_root) if cache_root is not None else story_root
+    candidates = [story_root / asset]
+    if cache_base != story_root:
+        candidates.append(cache_base / asset)
+    for local_path in candidates:
+        if local_path.is_file() and not local_path.is_symlink():
+            try:
+                wire = local_path.read_bytes()
+                _verify_cas_wire(asset, wire)
+                return wire
+            except (OSError, StoryPoolError):
+                pass  # Corrupt local cache: replace from verified CDN copy below.
 
     if not public_pool_base:
         raise PackError(f"blob {asset} missing locally and public_pool_base is not configured")
     base = public_pool_base.rstrip("/") + "/"
     url = base + asset
+    write_target = cache_base / asset
     last_error: Exception | None = None
     for attempt in range(1, max(1, max_attempts) + 1):
         try:
@@ -604,7 +614,7 @@ def read_pool_blob_or_cdn(
                 with urlopen(req, timeout=timeout) as resp:  # noqa: S310 - configured public pool base
                     wire = resp.read()
             _verify_cas_wire(asset, wire)
-            atomic_write_bytes(local_path, wire)
+            atomic_write_bytes(write_target, wire)
             return wire
         except HTTPError as error:
             last_error = error
@@ -617,8 +627,91 @@ def read_pool_blob_or_cdn(
     raise PackError(f"failed to fetch verified blob {asset} from {url}: {last_error}")
 
 
+def _fetch_verified_pack_from_cdn(
+    pack_rel_path: str,
+    expected_size: int,
+    expected_sha256: str,
+    public_pool_base: str,
+    dest_path: Path,
+    *,
+    opener: Callable[[str], bytes] | None = None,
+    timeout: float = 120.0,
+    max_attempts: int = 3,
+) -> Path:
+    if not PACK_PATH_RE.fullmatch(pack_rel_path):
+        raise PackError(f"invalid pack path: {pack_rel_path!r}")
+    base = public_pool_base.rstrip("/") + "/"
+    url = base + pack_rel_path
+    last_error: Exception | None = None
+    for attempt in range(1, max(1, max_attempts) + 1):
+        try:
+            if opener is not None:
+                raw = opener(url)
+            else:
+                req = Request(url, headers={"User-Agent": "moenotes-story-pack/1", "Accept": "*/*"})
+                with urlopen(req, timeout=timeout) as resp:  # noqa: S310 - configured public pool base
+                    raw = resp.read()
+            if len(raw) != expected_size:
+                raise PackError(f"pack size mismatch from {url}: got {len(raw)}, expected {expected_size}")
+            digest = hashlib.sha256(raw).hexdigest()
+            if digest != expected_sha256:
+                raise PackError(f"pack SHA-256 mismatch from {url}: got {digest}, expected {expected_sha256}")
+            parse_pack_header(raw, pack_size=expected_size)
+            atomic_write_bytes(dest_path, raw)
+            return dest_path
+        except HTTPError as error:
+            last_error = error
+            if error.code not in (403, 408, 425, 429) and not (500 <= error.code < 600):
+                break
+        except (URLError, TimeoutError, OSError, PackError) as error:
+            last_error = error
+        if attempt < max(1, max_attempts):
+            time.sleep(min(1.0, 0.2 * attempt))
+    raise PackError(f"failed to fetch verified pack {pack_rel_path} from {url}: {last_error}")
+
+
+def _build_existing_pack_index(
+    all_media_maps: Iterable[Mapping[str, Any]],
+) -> dict[str, tuple[str, int, str]]:
+    """Map `assets/*` -> `(pack_rel_path, size, sha256)` from existing media-map pack manifests.
+
+    Prefers smaller reusable pack layers (`shared` -> `template` -> `model` -> `story`) so
+    incremental CI rebuilds can recover pruned loose blobs with minimal pack downloads.
+    """
+    priority = {"shared": 0, "template": 1, "model": 2, "story": 3}
+    chosen: dict[str, tuple[int, str, int, str]] = {}
+    for media_map in all_media_maps:
+        packs = media_map.get("packs") if isinstance(media_map, Mapping) else None
+        items = packs.get("items") if isinstance(packs, Mapping) else None
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, Mapping):
+                continue
+            kind = item.get("kind")
+            path = item.get("path")
+            size = item.get("size")
+            sha256 = item.get("sha256")
+            provides = item.get("provides")
+            if kind not in priority or not isinstance(path, str) or not isinstance(sha256, str):
+                continue
+            match = PACK_PATH_RE.fullmatch(path)
+            if not match or match.group(1) != sha256 or type(size) is not int or size <= 0:
+                continue
+            if not isinstance(provides, list):
+                continue
+            rank = priority[kind]
+            for asset in provides:
+                if not isinstance(asset, str) or not ASSET_PATH_RE.fullmatch(asset) or is_video_asset(asset):
+                    continue
+                prev = chosen.get(asset)
+                if prev is None or rank < prev[0]:
+                    chosen[asset] = (rank, path, size, sha256)
+    return {asset: (path, size, sha) for asset, (_rank, path, size, sha) in chosen.items()}
+
+
 class _BlobResolver:
-    """Resolves pool assets to local `Path` sources, optionally backfilling from CDN with CAS hash checks."""
+    """Resolves pool assets to local `Path` sources, falling back to existing verified `.pack` files and CDN."""
 
     def __init__(
         self,
@@ -627,19 +720,102 @@ class _BlobResolver:
         public_pool_base: str | None = None,
         opener: Callable[[str], bytes] | None = None,
         max_cdn_fetches: int = 2000,
+        existing_pack_index: Mapping[str, tuple[str, int, str]] | None = None,
+        scratch_dir: Path | None = None,
     ) -> None:
         self.story_root = story_root
         self.public_pool_base = public_pool_base
         self.opener = opener
         self.max_cdn_fetches = max_cdn_fetches
+        self.existing_pack_index = dict(existing_pack_index) if existing_pack_index else {}
+        self.scratch_dir = scratch_dir
         self.cdn_fetches = 0
+        self.pack_fetches = 0
         self.missing: set[str] = set()
         self.cache: dict[str, Path | None] = {}
+        self._pack_cache: dict[str, tuple[Path, PackHeader] | None] = {}
+
+    def _open_existing_pack(self, pack_rel_path: str, expected_size: int, expected_sha256: str) -> tuple[Path, PackHeader] | None:
+        if pack_rel_path in self._pack_cache:
+            return self._pack_cache[pack_rel_path]
+        local_candidates = [self.story_root / pack_rel_path]
+        if self.scratch_dir is not None:
+            local_candidates.append(self.scratch_dir / pack_rel_path)
+        for cand in local_candidates:
+            if cand.is_file() and not cand.is_symlink():
+                try:
+                    if cand.stat().st_size == expected_size:
+                        header = parse_pack_header(cand, pack_size=expected_size)
+                        self._pack_cache[pack_rel_path] = (cand, header)
+                        return self._pack_cache[pack_rel_path]
+                except (OSError, PackError):
+                    pass
+        if self.public_pool_base and self.cdn_fetches < self.max_cdn_fetches:
+            dest_root = self.scratch_dir if self.scratch_dir is not None else self.story_root
+            dest_path = dest_root / pack_rel_path
+            try:
+                self.cdn_fetches += 1
+                self.pack_fetches += 1
+                _fetch_verified_pack_from_cdn(
+                    pack_rel_path,
+                    expected_size,
+                    expected_sha256,
+                    self.public_pool_base,
+                    dest_path,
+                    opener=self.opener,
+                )
+                header = parse_pack_header(dest_path, pack_size=expected_size)
+                self._pack_cache[pack_rel_path] = (dest_path, header)
+                return self._pack_cache[pack_rel_path]
+            except (PackError, OSError):
+                pass
+        self._pack_cache[pack_rel_path] = None
+        return None
+
+    def _extract_from_existing_pack(self, asset: str) -> Path | None:
+        entry = self.existing_pack_index.get(asset)
+        if entry is None:
+            return None
+        pack_rel_path, expected_size, expected_sha256 = entry
+        opened = self._open_existing_pack(pack_rel_path, expected_size, expected_sha256)
+        if opened is None:
+            return None
+        pack_path, header = opened
+        if asset not in header.entries:
+            return None
+        try:
+            wire = read_pack_entry(pack_path, asset, header)
+            _verify_cas_wire(asset, wire)
+            dest_root = self.scratch_dir if self.scratch_dir is not None else self.story_root
+            dest_path = dest_root / asset
+            atomic_write_bytes(dest_path, wire)
+            return dest_path
+        except (PackError, StoryPoolError, OSError):
+            return None
 
     def local_size(self, asset: str) -> int | None:
         path = self.story_root / asset
         if path.is_file() and not path.is_symlink():
             return path.stat().st_size
+        if self.scratch_dir is not None:
+            scratch_path = self.scratch_dir / asset
+            if scratch_path.is_file() and not scratch_path.is_symlink():
+                return scratch_path.stat().st_size
+        entry = self.existing_pack_index.get(asset)
+        if entry is not None:
+            pack_rel_path, expected_size, _sha = entry
+            opened = self._pack_cache.get(pack_rel_path)
+            if opened is None:
+                local_pack = self.story_root / pack_rel_path
+                if local_pack.is_file() and not local_pack.is_symlink():
+                    try:
+                        if local_pack.stat().st_size == expected_size:
+                            opened = (local_pack, parse_pack_header(local_pack, pack_size=expected_size))
+                            self._pack_cache[pack_rel_path] = opened
+                    except (OSError, PackError):
+                        opened = None
+            if opened is not None and asset in opened[1].entries:
+                return opened[1].entries[asset][1]
         return None
 
     def path_for(self, asset: str) -> Path | None:
@@ -652,13 +828,24 @@ class _BlobResolver:
         if path.is_file() and not path.is_symlink():
             self.cache[asset] = path
             return path
+        if self.scratch_dir is not None:
+            scratch_path = self.scratch_dir / asset
+            if scratch_path.is_file() and not scratch_path.is_symlink():
+                self.cache[asset] = scratch_path
+                return scratch_path
+        from_pack = self._extract_from_existing_pack(asset)
+        if from_pack is not None and from_pack.is_file():
+            self.cache[asset] = from_pack
+            return from_pack
         if self.public_pool_base and self.cdn_fetches < self.max_cdn_fetches:
+            cache_base = self.scratch_dir if self.scratch_dir is not None else self.story_root
             try:
                 self.cdn_fetches += 1
                 read_pool_blob_or_cdn(
-                    self.story_root, asset, self.public_pool_base, opener=self.opener
+                    self.story_root, asset, self.public_pool_base,
+                    opener=self.opener, cache_root=cache_base,
                 )
-                cached = self.story_root / asset
+                cached = cache_base / asset
                 self.cache[asset] = cached if cached.is_file() else None
                 return self.cache[asset]
             except (PackError, StoryPoolError, OSError):
@@ -1078,81 +1265,90 @@ def _run_backfill(
         if isinstance(doc, dict) and isinstance(doc.get("commonMediaFiles"), dict):
             all_media_maps.append(doc)
     ref_counts = compute_story_ref_counts(all_media_maps)
+    existing_pack_index = _build_existing_pack_index(all_media_maps)
 
-    resolver = _BlobResolver(story_root, public_pool_base=public_pool_base, opener=opener)
+    with tempfile.TemporaryDirectory(prefix="moenotes-pack-scratch-") as tmp_scratch:
+        resolver = _BlobResolver(
+            story_root,
+            public_pool_base=public_pool_base,
+            opener=opener,
+            existing_pack_index=existing_pack_index,
+            scratch_dir=Path(tmp_scratch),
+        )
 
-    shared_artifacts: list[PackResult] = []
-    if "shared" in only_set:
-        shared_candidates = _collect_shared_candidates(story_root, all_media_maps, ref_counts, resolver)
-        shared_artifacts = _build_global_shared_artifacts(story_root, shared_candidates, resolver, soft_limit, hard_limit)
+        shared_artifacts: list[PackResult] = []
+        if "shared" in only_set:
+            shared_candidates = _collect_shared_candidates(story_root, all_media_maps, ref_counts, resolver)
+            shared_artifacts = _build_global_shared_artifacts(story_root, shared_candidates, resolver, soft_limit, hard_limit)
 
-    target_paths = _discover_media_map_files(story_root, region_list, adv_ids, source="preferred")
-    if targets is not None:
-        wanted = set(targets)
-        target_paths = {key: path for key, path in target_paths.items() if key in wanted}
-    if adv_ids is not None:
-        found_ids = {adv_id for (_reg, adv_id) in target_paths}
-        missing_ids = sorted(adv_ids - found_ids)
-        if missing_ids:
-            raise PackError(f"no media maps found locally for requested advIds: {missing_ids}")
+        target_paths = _discover_media_map_files(story_root, region_list, adv_ids, source="preferred")
+        if targets is not None:
+            wanted = set(targets)
+            target_paths = {key: path for key, path in target_paths.items() if key in wanted}
+        if adv_ids is not None:
+            found_ids = {adv_id for (_reg, adv_id) in target_paths}
+            missing_ids = sorted(adv_ids - found_ids)
+            if missing_ids:
+                raise PackError(f"no media maps found locally for requested advIds: {missing_ids}")
 
-    model_cache: dict[str, list[dict[str, Any]]] = {}
-    updated: list[str] = []
+        model_cache: dict[str, list[dict[str, Any]]] = {}
+        updated: list[str] = []
 
-    # First pass: write ALL pack files and collect items before touching any media-map file.
-    pending_updates: list[tuple[Path, dict[str, Any]]] = []
-    story_errors: list[dict[str, str]] = []
-    for (reg, adv_id) in sorted(target_paths):
-        path = target_paths[(reg, adv_id)]
-        try:
-            media_map = _read_json_file(path)
-            if not isinstance(media_map, dict) or media_map.get("format") != MEDIA_MAP_FORMAT:
-                raise PackError(f"{path} is not a {MEDIA_MAP_FORMAT} media map")
-            new_items: list[dict[str, Any]] = []
-            _populate_story_pack_items(
-                story_root, media_map, ref_counts, shared_artifacts, model_cache, resolver,
-                only_set, soft_limit, hard_limit, new_items,
-            )
-        except Exception as error:
-            story_errors.append({"target": f"{reg}/{adv_id}", "error": str(error)[:500]})
-            continue
+        # First pass: write ALL pack files and collect items before touching any media-map file.
+        pending_updates: list[tuple[Path, dict[str, Any]]] = []
+        story_errors: list[dict[str, str]] = []
+        for (reg, adv_id) in sorted(target_paths):
+            path = target_paths[(reg, adv_id)]
+            try:
+                media_map = _read_json_file(path)
+                if not isinstance(media_map, dict) or media_map.get("format") != MEDIA_MAP_FORMAT:
+                    raise PackError(f"{path} is not a {MEDIA_MAP_FORMAT} media map")
+                new_items: list[dict[str, Any]] = []
+                _populate_story_pack_items(
+                    story_root, media_map, ref_counts, shared_artifacts, model_cache, resolver,
+                    only_set, soft_limit, hard_limit, new_items,
+                )
+            except Exception as error:
+                story_errors.append({"target": f"{reg}/{adv_id}", "error": str(error)[:500]})
+                continue
 
-        # Preserve existing pack items of kinds NOT selected by `only`.
-        existing_packs = media_map.get("packs") if isinstance(media_map.get("packs"), dict) else {}
-        preserved = [
-            item for item in (existing_packs.get("items") or [])
-            if isinstance(item, dict) and item.get("kind") in VALID_PACK_KINDS and item.get("kind") not in only_set
-        ]
-        merged = dict(media_map)
-        merged["packs"] = {"version": PACKS_MANIFEST_VERSION, "items": _sorted_pack_items(preserved + new_items)}
-        merged["format"] = MEDIA_MAP_FORMAT  # unchanged media-map format
+            # Preserve existing pack items of kinds NOT selected by `only`.
+            existing_packs = media_map.get("packs") if isinstance(media_map.get("packs"), dict) else {}
+            preserved = [
+                item for item in (existing_packs.get("items") or [])
+                if isinstance(item, dict) and item.get("kind") in VALID_PACK_KINDS and item.get("kind") not in only_set
+            ]
+            merged = dict(media_map)
+            merged["packs"] = {"version": PACKS_MANIFEST_VERSION, "items": _sorted_pack_items(preserved + new_items)}
+            merged["format"] = MEDIA_MAP_FORMAT  # unchanged media-map format
 
-        internal_target = story_root / "internal" / "media-maps" / reg / f"{adv_id}.json"
-        pending_updates.append((internal_target, merged))
-        if sync_meta:
-            public_target = story_root / "meta" / "media-maps" / reg / f"{adv_id}.json"
-            pending_updates.append((public_target, merged))
-        updated.append(f"{reg}/{adv_id}")
+            internal_target = story_root / "internal" / "media-maps" / reg / f"{adv_id}.json"
+            pending_updates.append((internal_target, merged))
+            if sync_meta:
+                public_target = story_root / "meta" / "media-maps" / reg / f"{adv_id}.json"
+                pending_updates.append((public_target, merged))
+            updated.append(f"{reg}/{adv_id}")
 
-    for target_path, merged in pending_updates:
-        atomic_write_json(target_path, merged)
+        for target_path, merged in pending_updates:
+            atomic_write_json(target_path, merged)
 
-    unique_paths: set[str] = set()
-    for _path, merged in pending_updates:
-        for item in merged["packs"]["items"]:
-            unique_paths.add(item["path"])
+        unique_paths: set[str] = set()
+        for _path, merged in pending_updates:
+            for item in merged["packs"]["items"]:
+                unique_paths.add(item["path"])
 
-    return {
-        "storiesUpdated": len(updated),
-        "targets": updated,
-        "storyErrors": story_errors,
-        "packsReferenced": sum(len(merged["packs"]["items"]) for _path, merged in pending_updates),
-        "uniquePacksReferenced": len(unique_paths),
-        "sharedPacks": len(shared_artifacts),
-        "packsDir": str(packs_dir),
-        "cdnFetches": resolver.cdn_fetches,
-        "missingLocalBlobs": len(resolver.missing),
-    }
+        return {
+            "storiesUpdated": len(updated),
+            "targets": updated,
+            "storyErrors": story_errors,
+            "packsReferenced": sum(len(merged["packs"]["items"]) for _path, merged in pending_updates),
+            "uniquePacksReferenced": len(unique_paths),
+            "sharedPacks": len(shared_artifacts),
+            "packsDir": str(packs_dir),
+            "cdnFetches": resolver.cdn_fetches,
+            "packFetches": resolver.pack_fetches,
+            "missingLocalBlobs": len(resolver.missing),
+        }
 
 
 def _populate_story_pack_items(
@@ -1290,10 +1486,13 @@ def verify_story_packs(
     adv_ids: str | Iterable[str] | None = None,
     check_bytes: bool = False,
     require_packs: bool = False,
+    allow_pruned_loose: bool = False,
 ) -> dict[str, Any]:
     """Verify referenced packs exist, match size/SHA-256/MNPK header, and contain valid source bytes.
 
-    Raises `PackError` listing every error if any check fails. Returns a summary dict on success.
+    When `allow_pruned_loose=True`, loose `assets/<sha>` entries that were pruned from disk are
+    verified directly inside the pack against their embedded CAS SHA-256; `models/*.json` must still
+    exist on disk. Raises `PackError` listing every error if any check fails.
     """
     story_root = _resolve_story_pool_root(pool_dir)
     region_list = _parse_csv_list(regions) if regions is not None else None
@@ -1307,6 +1506,7 @@ def verify_story_packs(
     errors: list[str] = []
     header_cache: dict[str, tuple[int, PackHeader]] = {}
     verified_files: set[str] = set()
+    cas_verified_entries: set[tuple[str, str]] = set()
     entries_checked = 0
     stories_with_packs = 0
 
@@ -1353,23 +1553,31 @@ def verify_story_packs(
 
                 if item["kind"] == "model":
                     model_id = item["modelId"]
-                    manifest_key = f"models/{model_id}.json"
                     model_manifest_keys.setdefault(model_id, set()).update(header.entries.keys())
 
                 # Source length / byte equality checks for every packed entry (assets + model manifest).
                 for key in sorted(header.entries.keys()):
                     span = header.entries[key]
                     src = story_root / key
-                    if not src.is_file() or src.stat().st_size != span[1]:
+                    if src.is_file() and not src.is_symlink():
+                        if src.stat().st_size != span[1]:
+                            raise PackError(f"source blob length mismatch for {key} in {rel_path}")
+                        if check_bytes and not _compare_entry_bytes(pack_path, header.data_base, span, src):
+                            raise PackError(f"byte mismatch for {key} in {rel_path} vs {src}")
+                    elif allow_pruned_loose and key.startswith("assets/"):
+                        cache_key = (sha, key)
+                        if cache_key not in cas_verified_entries:
+                            wire = read_pack_entry(pack_path, key, header)
+                            _verify_cas_wire(key, wire)
+                            cas_verified_entries.add(cache_key)
+                    else:
                         raise PackError(f"source blob missing or length mismatch for {key} in {rel_path}")
-                    if check_bytes and not _compare_entry_bytes(pack_path, header.data_base, span, src):
-                        raise PackError(f"byte mismatch for {key} in {rel_path} vs {src}")
                     entries_checked += 1
 
             for model_id, keys in model_manifest_keys.items():
                 if f"models/{model_id}.json" not in keys:
                     raise PackError(f"model {model_id} packs never contain models/{model_id}.json")
-        except PackError as error:
+        except (PackError, StoryPoolError) as error:
             errors.append(f"{reg}/{adv_id}: {error}")
 
     if errors:
@@ -1380,7 +1588,227 @@ def verify_story_packs(
         "storiesWithPacks": stories_with_packs,
         "uniquePackFilesVerified": len(verified_files),
         "entryChecks": entries_checked,
+        "prunedEntriesCasVerified": len(cas_verified_entries),
+        "allowPrunedLoose": bool(allow_pruned_loose),
         "checkBytes": bool(check_bytes),
+    }
+
+
+def _collect_media_map_all_assets(
+    story_root: Path,
+    media_map: Mapping[str, Any],
+    model_assets_cache: dict[str, set[str]],
+) -> tuple[set[str], set[str]]:
+    """Return `(all_referenced_assets, audio_logical_assets)` for one media map across all layers."""
+    referenced: set[str] = set()
+    audio_logical: set[str] = set()
+
+    def add_desc(desc: Any, *, is_audio_key: bool = False) -> None:
+        if not isinstance(desc, dict):
+            return
+        for asset, _s, _st in _safe_blobs(desc):
+            if isinstance(asset, str) and ASSET_PATH_RE.fullmatch(asset):
+                referenced.add(asset)
+                if is_audio_key or is_audio_path(asset):
+                    audio_logical.add(asset)
+
+    base_templates = media_map.get("baseTemplates")
+    if isinstance(base_templates, dict):
+        add_desc(base_templates.get("sceneBase"))
+        add_desc(base_templates.get("uiBase"))
+        fonts = base_templates.get("fontsByLang")
+        if isinstance(fonts, dict):
+            for desc in fonts.values():
+                add_desc(desc)
+    stages = media_map.get("stages")
+    if isinstance(stages, dict):
+        for desc in stages.values():
+            add_desc(desc)
+    overlay = media_map.get("overlay")
+    if isinstance(overlay, dict):
+        add_desc(overlay.get("hostDoc"))
+        for key in ("simpleUiByLang", "simpleFontsByLang"):
+            mapping = overlay.get(key)
+            if isinstance(mapping, dict):
+                for desc in mapping.values():
+                    add_desc(desc)
+    for logical_key, desc in _common_media_files(media_map).items():
+        add_desc(desc, is_audio_key=isinstance(logical_key, str) and logical_key.startswith("audio/"))
+
+    prefabs = media_map.get("modelPrefabs")
+    if isinstance(prefabs, dict):
+        for prefab in prefabs.values():
+            if isinstance(prefab, dict):
+                add_desc(prefab.get("corePrefab"))
+
+    models = media_map.get("models")
+    if isinstance(models, dict):
+        for model_id in models:
+            if not isinstance(model_id, str) or not MODEL_ID_RE.fullmatch(model_id):
+                continue
+            cached = model_assets_cache.get(model_id)
+            if cached is None:
+                cached = set()
+                mpath = story_root / "models" / f"{model_id}.json"
+                if mpath.is_file() and not mpath.is_symlink():
+                    try:
+                        mm = _read_json_file(mpath)
+                    except PackError:
+                        mm = {}
+                    files = mm.get("files") if isinstance(mm, dict) else None
+                    if isinstance(files, dict):
+                        for desc in files.values():
+                            if isinstance(desc, dict):
+                                for asset, _s, _st in _safe_blobs(desc):
+                                    if isinstance(asset, str) and ASSET_PATH_RE.fullmatch(asset):
+                                        cached.add(asset)
+                model_assets_cache[model_id] = cached
+            referenced.update(cached)
+    return referenced, audio_logical
+
+
+def prune_loose_packed_assets(
+    pool_dir: str | Path,
+    *,
+    scope: str = "l2d",
+    keep_audio: bool = True,
+    verify_packs: bool = True,
+    apply: bool = False,
+    allow_unpacked_stories: bool = False,
+    allow_remote_pack_manifests: bool = False,
+    only_assets: Iterable[str] | None = None,
+) -> dict[str, Any]:
+    """Safely prune loose `assets/*` blobs proven 100% covered by verified packs across ALL stories.
+
+    Safety invariants:
+      - NEVER touches `models/*.json`, `packs/`, `meta/`, `internal/`, or video blobs (`.webm`/`.mp4`).
+      - Keeps all loose audio blobs when `keep_audio=True` (default).
+      - Refuses to prune any blob that ANY media-map in the pool still needs as a loose file
+        (`uncovered_anywhere = union(referenced(m) - covered_by_packs(m))`).
+      - Only prunes a blob if at least one locally present, verified pack matching `scope` contains it
+        with matching byte length. Dry-run by default (`apply=False`).
+    """
+    if scope not in ("l2d", "non-audio"):
+        raise PackError(f"invalid prune scope: {scope!r} (expected 'l2d' or 'non-audio')")
+    allowed_kinds = {"model"} if scope == "l2d" else set(VALID_PACK_KINDS)
+
+    story_root = _resolve_story_pool_root(pool_dir)
+    all_paths = _discover_media_map_files(story_root, None, None, source="preferred")
+    if not all_paths:
+        raise PackError(f"no media maps found in {story_root}")
+
+    header_cache: dict[str, PackHeader] = {}
+    model_assets_cache: dict[str, set[str]] = {}
+    uncovered_anywhere: set[str] = set()
+    audio_assets: set[str] = set()
+    eligible_len: dict[str, int] = {}
+    unpacked_stories: list[str] = []
+
+    for (reg, adv_id), path in sorted(all_paths.items()):
+        media_map = _read_json_file(path)
+        if not isinstance(media_map, dict) or media_map.get("format") != MEDIA_MAP_FORMAT:
+            raise PackError(f"invalid media-map {path}")
+        referenced, story_audio = _collect_media_map_all_assets(story_root, media_map, model_assets_cache)
+        audio_assets.update(story_audio)
+
+        packs = media_map.get("packs")
+        if not isinstance(packs, dict) or packs.get("version") != PACKS_MANIFEST_VERSION or not isinstance(packs.get("items"), list):
+            unpacked_stories.append(f"{reg}/{adv_id}")
+            uncovered_anywhere.update(referenced)
+            continue
+
+        covered_by_story: set[str] = set()
+        for item in packs["items"]:
+            sha = _validate_pack_item_manifest(item)
+            rel_path = item["path"]
+            pack_path = story_root / rel_path
+            if pack_path.is_file() and not pack_path.is_symlink():
+                header = header_cache.get(sha)
+                if header is None:
+                    if verify_packs:
+                        header = verify_pack_file(pack_path, expected_size=item["size"], expected_sha256=sha)
+                    else:
+                        if pack_path.stat().st_size != item["size"]:
+                            raise PackError(f"pack size mismatch: {rel_path}")
+                        header = parse_pack_header(pack_path, pack_size=item["size"])
+                    header_cache[sha] = header
+                if header.kind != item["kind"]:
+                    raise PackError(f"pack kind mismatch for {rel_path}: header={header.kind} item={item['kind']}")
+                covered_by_story.update(k for k in header.entries if k.startswith("assets/"))
+                if item["kind"] in allowed_kinds:
+                    for key, span in header.entries.items():
+                        if key.startswith("assets/"):
+                            prev = eligible_len.get(key)
+                            if prev is not None and prev != span[1]:
+                                raise PackError(f"conflicting entry length for {key}: {prev} vs {span[1]}")
+                            eligible_len[key] = span[1]
+            elif allow_remote_pack_manifests:
+                # GHA incremental staging: remote old packs aren't on runner disk; use verified provides
+                # only to track coverage of other stories, never to authorize pruning without a local pack.
+                covered_by_story.update(a for a in (item.get("provides") or []) if isinstance(a, str))
+            else:
+                raise PackError(f"referenced pack missing on disk for {reg}/{adv_id}: {rel_path}")
+
+        uncovered_anywhere.update(referenced - covered_by_story)
+
+    if unpacked_stories and not allow_unpacked_stories:
+        raise PackError(
+            f"refusing to prune while {len(unpacked_stories)} stories lack packs (e.g. {', '.join(unpacked_stories[:5])})"
+        )
+
+    asset_filter = set(only_assets) if only_assets is not None else None
+    candidates: list[tuple[str, Path, int]] = []
+    skipped_missing = 0
+    size_mismatches: list[str] = []
+    protected_audio = 0
+    protected_uncovered = 0
+
+    for asset in sorted(eligible_len):
+        if asset_filter is not None and asset not in asset_filter:
+            continue
+        if is_video_asset(asset):
+            continue
+        if keep_audio and (is_audio_path(asset) or asset in audio_assets):
+            protected_audio += 1
+            continue
+        if asset in uncovered_anywhere:
+            protected_uncovered += 1
+            continue
+        fp = story_root / asset
+        if not fp.is_file() or fp.is_symlink():
+            skipped_missing += 1
+            continue
+        actual_size = fp.stat().st_size
+        if actual_size != eligible_len[asset]:
+            size_mismatches.append(f"{asset}: disk={actual_size} pack={eligible_len[asset]}")
+            continue
+        candidates.append((asset, fp, actual_size))
+
+    if size_mismatches:
+        raise PackError("loose file size mismatch against pack header:\n" + "\n".join(size_mismatches[:20]))
+
+    deleted_files = 0
+    deleted_bytes = 0
+    if apply:
+        for _asset, fp, sz in candidates:
+            fp.unlink()
+            deleted_files += 1
+            deleted_bytes += sz
+
+    return {
+        "scope": scope,
+        "apply": bool(apply),
+        "keepAudio": bool(keep_audio),
+        "mediaMapsScanned": len(all_paths),
+        "unpackedStories": len(unpacked_stories),
+        "verifiedPacks": len(header_cache),
+        "protectedAudio": protected_audio,
+        "protectedUncovered": protected_uncovered,
+        "candidateFiles": len(candidates),
+        "candidateBytes": sum(sz for _a, _fp, sz in candidates),
+        "deletedFiles": deleted_files,
+        "deletedBytes": deleted_bytes,
+        "skippedMissing": skipped_missing,
     }
 
 
@@ -1448,6 +1876,18 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     verify = sub.add_parser("verify", parents=[common], help="Verify pack files and media-map pack references")
     verify.add_argument("--check-bytes", action="store_true", help="Byte-for-byte compare entries against CAS files")
     verify.add_argument("--require-packs", action="store_true", help="Fail if any selected media-map lacks packs")
+    verify.add_argument("--allow-pruned-loose", action="store_true",
+                        help="Verify pruned loose assets/* directly against CAS SHA-256 inside packs")
+
+    prune = sub.add_parser("prune-loose", help="Safely prune verified packed non-audio loose assets/* blobs")
+    prune.add_argument("--pool-dir", required=True, type=Path, help="Pool root containing story-pool/")
+    prune.add_argument("--scope", choices=("l2d", "non-audio"), default="l2d",
+                       help="Which verified packs authorize loose pruning (default: l2d)")
+    prune.add_argument("--skip-pack-sha", action="store_true",
+                       help="Verify pack size and MNPK header without re-hashing full pack SHA-256")
+    prune.add_argument("--allow-unpacked-stories", action="store_true",
+                       help="Still prune assets not referenced by any unpacked story")
+    prune.add_argument("--apply", action="store_true", help="Actually unlink eligible loose files (default is dry-run)")
 
     strip = sub.add_parser("strip-packs", parents=[common], help="Rollback: remove 'packs' from media maps")
     strip.add_argument("--sync-meta", action="store_true", help="Also sync public meta copies")
@@ -1475,6 +1915,16 @@ def main(argv: list[str] | None = None) -> int:
                 adv_ids=args.adv_id,
                 check_bytes=args.check_bytes,
                 require_packs=args.require_packs,
+                allow_pruned_loose=args.allow_pruned_loose,
+            )
+        elif args.command == "prune-loose":
+            summary = prune_loose_packed_assets(
+                args.pool_dir,
+                scope=args.scope,
+                keep_audio=True,
+                verify_packs=not args.skip_pack_sha,
+                apply=args.apply,
+                allow_unpacked_stories=args.allow_unpacked_stories,
             )
         else:
             summary = strip_story_packs(

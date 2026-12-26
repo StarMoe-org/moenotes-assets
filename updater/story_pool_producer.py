@@ -47,6 +47,7 @@ from updater.story_assembly import (  # noqa: E402
 )
 from updater.story_pack import (  # noqa: E402
     pack_stories_incremental,
+    prune_loose_packed_assets,
     read_pool_blob_or_cdn,
 )
 
@@ -161,6 +162,7 @@ def produce_story_pool(
     adv_field_map: dict[str, Any] | None = None,
     pack_stories: bool = True,
     public_pool_base: str | None = None,
+    prune_packed_scope: str | None = None,
 ) -> dict[str, Any]:
     """Incrementally build/ingest changed story specs into the shared content-addressed pool.
 
@@ -192,6 +194,7 @@ def produce_story_pool(
     failures: list[dict[str, Any]] = []
     pack_targets: list[tuple[str, int]] = []
     pack_summary: dict[str, Any] = {"storiesUpdated": 0, "uniquePacksReferenced": 0}
+    prune_summary: dict[str, Any] | None = None
 
     for spec in spec_list:
         if not isinstance(spec, dict):
@@ -257,6 +260,20 @@ def produce_story_pool(
                 public_pool_base=cdn_base,
                 publish_public_meta=publish_public_meta,
             )
+            if (
+                prune_packed_scope
+                and pack_summary.get("storiesUpdated", 0) > 0
+                and not pack_summary.get("storyErrors")
+            ):
+                prune_summary = prune_loose_packed_assets(
+                    pool_dir,
+                    scope=prune_packed_scope,
+                    keep_audio=True,
+                    verify_packs=True,
+                    apply=True,
+                    allow_unpacked_stories=False,
+                    allow_remote_pack_manifests=True,
+                )
         except Exception as pack_error:
             LOGGER.warning("story pre-packing skipped (loose CAS fallback intact): %s", pack_error)
 
@@ -265,7 +282,7 @@ def produce_story_pool(
             write_adv_field_map(pool_dir, adv_field_map, publish_public_meta=True)
         sync_public_story_meta(pool_dir)
 
-    return {
+    out_summary: dict[str, Any] = {
         "region": default_region,
         "attempted": attempted,
         "skipped": skipped,
@@ -277,6 +294,9 @@ def produce_story_pool(
         "failures": failures,
         "storyPacks": pack_summary,
     }
+    if prune_summary is not None:
+        out_summary["prunedLoose"] = prune_summary
+    return out_summary
 
 
 def parse_regions(value: str | Iterable[str]) -> list[str]:
@@ -466,6 +486,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
                         help="Disable additive MNPK/1 pre-packing of newly extracted story media maps")
     parser.add_argument("--public-pool-base", default=None,
                         help="Public pool base URL used to fetch SHA-verified shared blobs missing locally")
+    parser.add_argument("--prune-packed-scope", choices=("l2d", "non-audio"), default=None,
+                        help="After verified packing, prune local loose non-audio assets covered by local packs before push")
     parser.add_argument("--push", action="store_true", help="Push changed pool files via pool-push rsync afterwards")
     parser.add_argument("--host", help="Remote static assets server host for --push")
     parser.add_argument("--user", default="moenotes-assets-deploy")
@@ -510,6 +532,7 @@ def main(argv: list[str] | None = None) -> int:
                     specs, args.pool_dir, args.region, builder=builder_override,
                     extract_media_maps=args.extract_media_maps, adv_field_map=field_map,
                     pack_stories=args.pack_stories, public_pool_base=args.public_pool_base,
+                    prune_packed_scope=args.prune_packed_scope,
                 )
             if build_failures:
                 for item in build_failures:
@@ -530,6 +553,7 @@ def main(argv: list[str] | None = None) -> int:
                 specs, args.pool_dir, args.region, builder=builder_override,
                 extract_media_maps=args.extract_media_maps, adv_field_map=field_map,
                 pack_stories=args.pack_stories, public_pool_base=args.public_pool_base,
+                prune_packed_scope=args.prune_packed_scope,
             )
         if args.sync_meta:
             sync_meta_summary = sync_public_story_meta(args.pool_dir, adv_story_cs=args.adv_story_cs)

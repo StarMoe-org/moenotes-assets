@@ -173,7 +173,7 @@ jobs:
               --assembly CSharp/bin/Release/net10.0/MoenotesAssets.dll \
               --config "$WORK/config.gha.toml" \
               --adv-story-cs CSharp/AdvStory.cs \
-              --extract-media-maps --sync-meta || status=$?
+              --extract-media-maps --sync-meta --prune-packed-scope non-audio || status=$?
             # Only exit 0 or isolated per-story exit 1 continues to sync-meta and push.
             if [ "$status" -ne 0 ] && [ "$status" -ne 1 ]; then exit "$status"; fi
             "$PYTHON" -B -m updater.story_pool sync-meta \
