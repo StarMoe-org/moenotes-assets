@@ -278,9 +278,9 @@ class StepFiveRsyncAndNginxTests(unittest.TestCase):
         self.assertFalse(any(line.strip().startswith("gzip_static") for line in conf.splitlines() if not line.strip().startswith("#")))
         self.assertNotIn("application/gzip", conf)
         blocks = conf.split("location ")[1:]
-        self.assertEqual(len(blocks), 12)
+        self.assertEqual(len(blocks), 13)
         public_blocks = [block for block in blocks if "/internal/" not in block.split("\n", 1)[0]]
-        self.assertEqual(len(public_blocks), 10)
+        self.assertEqual(len(public_blocks), 11)
         for block in public_blocks:
             self.assertIn("add_header", block)
             self.assertIn('add_header Access-Control-Allow-Origin "*" always;', block)
@@ -383,6 +383,14 @@ class PoolInfrastructureTests(unittest.TestCase):
         self.assertNotIn("gzip on;", assets)
         self.assertIn('add_header Cache-Control "public, max-age=31536000, immutable" always;', assets)
 
+        packs = by_location["^~ /moenotes-assets/pool/story-pool/packs/"]
+        self.assertIn("alias /mnt/storage/moenotes-assets/pool/story-pool/packs/;", packs)
+        self.assertIn("gzip off;", packs)
+        self.assertNotIn("gzip on;", packs)
+        self.assertIn("default_type application/octet-stream;", packs)
+        self.assertIn('add_header Cache-Control "public, max-age=31536000, immutable" always;', packs)
+        self.assertIn('add_header Access-Control-Allow-Origin "*" always;', packs)
+
         models = by_location["^~ /moenotes-assets/pool/story-pool/models/"]
         self.assertIn("alias /mnt/storage/moenotes-assets/pool/story-pool/models/;", models)
         self.assertIn("gzip on;", models)
@@ -410,6 +418,7 @@ class PoolInfrastructureTests(unittest.TestCase):
             "= /moenotes-assets/current.json",
             "^~ /moenotes-assets/versions/",
             "^~ /moenotes-assets/pool/story-pool/assets/",
+            "^~ /moenotes-assets/pool/story-pool/packs/",
             "^~ /moenotes-assets/pool/story-pool/models/",
             "^~ /moenotes-assets/pool/story-pool/meta/",
             "^~ /moenotes-assets/pool/music/",
@@ -430,7 +439,7 @@ class PoolInfrastructureTests(unittest.TestCase):
     def test_install_server_creates_public_and_restricted_pool_directories(self):
         script = (self.NGINX_ROOT / "deploy" / "install-server.sh").read_text(encoding="utf-8")
         lines = [line.strip() for line in script.splitlines() if line.strip().startswith("install -d ")]
-        public_dirs = ["$root/pool", "$root/pool/story-pool", "$root/pool/story-pool/assets", "$root/pool/story-pool/models", "$root/pool/story-pool/meta", "$root/pool/music"]
+        public_dirs = ["$root/pool", "$root/pool/story-pool", "$root/pool/story-pool/assets", "$root/pool/story-pool/packs", "$root/pool/story-pool/models", "$root/pool/story-pool/meta", "$root/pool/music"]
         internal_dirs = ["$root/pool/internal", "$root/pool/story-pool/internal"]
         writable = [line for line in lines if '-m 2775' in line and '"$root/pool"' in line]
         self.assertEqual(len(writable), 1)
@@ -471,6 +480,32 @@ class PoolInfrastructureTests(unittest.TestCase):
         self.assertIn("pool-push", raw)
         self.assertIn("secrets.MOENOTES_ASSET_DEPLOY_KEY_B64", raw)
         self.assertIn("secrets.MOENOTES_JP_VERSION_BROKER_TOKEN", raw)
+
+    def test_packs_rsync_ordering_ignore_existing_and_pull_meta_exclusions(self):
+        from updater.story_pool import (
+            POOL_PUSH_SUBDIRS,
+            build_pool_pull_rsync_cmd,
+            build_pool_push_rsync_cmd,
+            build_pool_push_rsync_commands,
+        )
+        self.assertEqual(
+            POOL_PUSH_SUBDIRS,
+            ("story-pool/assets/", "story-pool/packs/", "story-pool/models/", "story-pool/meta/", "story-pool/internal/"),
+        )
+        cmds = build_pool_push_rsync_commands(Path("/srv/pool"), host="109.110.170.39", identity="k", known_hosts="kh")
+        pack_cmds = [c for c in cmds if c[-1].endswith(":./story-pool/packs/")]
+        self.assertEqual(len(pack_cmds), 1)
+        self.assertIn("--ignore-existing", pack_cmds[0])
+        self.assertLess(cmds.index(pack_cmds[0]), next(i for i, c in enumerate(cmds) if c[-1].endswith(":./story-pool/meta/")))
+        single = build_pool_push_rsync_cmd(Path("/srv/pool"), "story-pool/packs/", host="109.110.170.39")
+        self.assertIn("--ignore-existing", single)
+
+        pull = build_pool_pull_rsync_cmd(Path("/srv/pool"), host="109.110.170.39")
+        self.assertIn("--exclude=/story-pool/assets/", pull)
+        self.assertIn("--exclude=/story-pool/packs/", pull)
+        pull_all = build_pool_pull_rsync_cmd(Path("/srv/pool"), host="109.110.170.39", exclude_assets=False)
+        self.assertNotIn("--exclude=/story-pool/assets/", pull_all)
+        self.assertIn("--exclude=/story-pool/packs/", pull_all)
 
     def test_update_current_symlink_tracks_active_site_root_and_rejects_escape(self):
         import os

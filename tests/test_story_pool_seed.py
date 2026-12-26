@@ -452,13 +452,15 @@ class PoolPushRsyncCmdTests(unittest.TestCase):
         all_cmds = build_pool_push_rsync_commands(
             Path("/srv/pool"), host="109.110.170.39", identity="key", known_hosts="kh",
         )
-        self.assertEqual(len(all_cmds), 4)
+        self.assertEqual(len(all_cmds), 5)
         self.assertIn("--ignore-existing", all_cmds[0])
         self.assertTrue(all_cmds[0][-1].endswith(":./story-pool/assets/"))
-        self.assertTrue(all_cmds[1][-1].endswith(":./story-pool/models/"))
-        self.assertTrue(all_cmds[2][-1].endswith(":./story-pool/meta/"))
-        self.assertTrue(all_cmds[3][-1].endswith(":./story-pool/internal/"))
-        for cmd in all_cmds[1:]:
+        self.assertIn("--ignore-existing", all_cmds[1])
+        self.assertTrue(all_cmds[1][-1].endswith(":./story-pool/packs/"))
+        self.assertTrue(all_cmds[2][-1].endswith(":./story-pool/models/"))
+        self.assertTrue(all_cmds[3][-1].endswith(":./story-pool/meta/"))
+        self.assertTrue(all_cmds[4][-1].endswith(":./story-pool/internal/"))
+        for cmd in all_cmds[2:]:
             self.assertNotIn("--ignore-existing", cmd)
         for one in all_cmds:
             self.assertIn("--rsync-path=pool-push", one)
@@ -470,6 +472,7 @@ class PoolPushRsyncCmdTests(unittest.TestCase):
         )
         self.assertIn("--rsync-path=pool-pull", pull)
         self.assertIn("--exclude=/story-pool/assets/", pull)
+        self.assertIn("--exclude=/story-pool/packs/", pull)
         self.assertIn("moenotes-assets-deploy@109.110.170.39:./story-pool", pull)
         self.assertNotIn("--rsync-path=pool-push", pull)
 

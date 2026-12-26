@@ -44,7 +44,7 @@ BLOAT_STORY_JSON_RE = re.compile(r"^story/\d+\.json$")
 
 DEFAULT_POOL_USER = "moenotes-assets-deploy"
 POOL_PUSH_SUBDIRS = (
-    "story-pool/assets/", "story-pool/models/", "story-pool/meta/", "story-pool/internal/",
+    "story-pool/assets/", "story-pool/packs/", "story-pool/models/", "story-pool/meta/", "story-pool/internal/",
 )
 DEFAULT_POOL_PORT = 22
 POOL_RRSYNC_GATE = "pool-push"
@@ -617,12 +617,12 @@ def build_pool_push_rsync_cmd(
 ) -> list[str]:
     """Build one rsync push command through the M6 `pool-push` forced-command SSH gate.
 
-    `story-pool/assets/` uses `--ignore-existing` (content-addressed immutable blobs); `models/` and `internal/`
-    sync normally. Never passes `--delete` (the gate also enforces `-no-del`).
+    `story-pool/assets/` and `story-pool/packs/` use `--ignore-existing` (immutable content-addressed
+    blobs/packs); `models/`, `meta/` and `internal/` sync normally. Never passes `--delete` (gate enforces `-no-del`).
     """
     # Allow either (pool_dir, subdir, host=...) or (pool_dir, host, ...) calling conventions.
     valid_subdirs = (
-        "story-pool/assets/", "story-pool/models/", "story-pool/meta/", "story-pool/internal/",
+        "story-pool/assets/", "story-pool/packs/", "story-pool/models/", "story-pool/meta/", "story-pool/internal/",
     )
     if subdir.strip("/") + "/" not in valid_subdirs and not subdir.startswith("story-pool"):
         if host is None and "/" not in subdir and "\\" not in subdir and subdir not in ("", ".", ".."):
@@ -641,7 +641,7 @@ def build_pool_push_rsync_cmd(
     ssh_parts = _ssh_transport_parts(identity, known_hosts, port, extra_ssh_options)
     local_dir = Path(pool_dir) / Path(normalized)
     flags = ["-rltp", "-z", "--partial", "--info=stats2"]
-    if normalized == "story-pool/assets/":
+    if normalized in ("story-pool/assets/", "story-pool/packs/"):
         flags.append("--ignore-existing")
     local_source = str(local_dir.resolve()).replace("\\", "/").rstrip("/") + "/"
     return [
@@ -665,7 +665,7 @@ def build_pool_push_rsync_commands(
     port: int = DEFAULT_POOL_PORT,
     extra_ssh_options: Iterable[str] = (),
 ) -> list[list[str]]:
-    # Immutable blobs first (with --ignore-existing), then mutable model/meta/internal JSON.
+    # Immutable blobs and packs first (with --ignore-existing), then mutable model/meta/internal JSON.
     return [
         build_pool_push_rsync_cmd(
             pool_dir, subdir, host=host, user=user, identity=identity, known_hosts=known_hosts,
@@ -789,6 +789,8 @@ def build_pool_pull_rsync_cmd(
     ]
     if exclude_assets:
         cmd += ["--exclude=/story-pool/assets/"]
+    # Packs are immutable multi-MiB bundles; pull-meta only fetches lightweight metadata.
+    cmd += ["--exclude=/story-pool/packs/"]
     cmd += [
         "--rsync-path=" + POOL_RRSYNC_PULL_GATE,
         "-e", " ".join(shlex.quote(part) for part in ssh_parts),

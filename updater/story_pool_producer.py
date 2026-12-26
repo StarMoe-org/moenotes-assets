@@ -45,6 +45,16 @@ from updater.story_assembly import (  # noqa: E402
     extract_story_media_map_from_pool,
     write_adv_field_map,
 )
+from updater.story_pack import (  # noqa: E402
+    pack_stories_incremental,
+    read_pool_blob_or_cdn,
+)
+
+__all__ = [
+    "produce_story_pool", "main", "read_pool_blob_or_cdn", "pack_stories_incremental",
+]
+
+DEFAULT_PUBLIC_POOL_BASE = "https://storage-next.bdon.moe/moenotes-assets/pool/story-pool/"
 
 # C# AssetService.PlayerScopes: plan only scopes matching selected story regions by default.
 PLAYER_CATALOG_SCOPES = (
@@ -149,6 +159,8 @@ def produce_story_pool(
     extract_media_maps: bool = False,
     publish_public_meta: bool = True,
     adv_field_map: dict[str, Any] | None = None,
+    pack_stories: bool = True,
+    public_pool_base: str | None = None,
 ) -> dict[str, Any]:
     """Incrementally build/ingest changed story specs into the shared content-addressed pool.
 
@@ -178,6 +190,8 @@ def produce_story_pool(
     skipped = 0
     rebuilt = 0
     failures: list[dict[str, Any]] = []
+    pack_targets: list[tuple[str, int]] = []
+    pack_summary: dict[str, Any] = {"storiesUpdated": 0, "uniquePacksReferenced": 0}
 
     for spec in spec_list:
         if not isinstance(spec, dict):
@@ -222,11 +236,29 @@ def produce_story_pool(
                         pool_dir, spec_region, adv_id, adv_field_map=adv_field_map,
                         publish_public_meta=publish_public_meta,
                     )
+                    pack_targets.append((spec_region, adv_id))
                 except Exception as map_error:  # Stage 1 thin manifest remains playable if Stage 2 extraction fails.
                     LOGGER.warning("media-map extraction skipped for advId=%s region=%s: %s", adv_id, spec_region, map_error)
         except Exception as error:  # Fail closed: keep prior ready stories, manifests and state untouched.
             LOGGER.warning("story pool producer failed for advId=%s region=%s: %s", adv_id, spec_region, error)
             failures.append({"advId": adv_id, "error": str(error)[:500]})
+
+    # Optional Scheme Q incremental packs: strictly additive, fault-isolated so a pack failure
+    # never fails story ingestion (media-maps without 'packs' simply use loose CAS files).
+    if pack_stories and pack_targets:
+        try:
+            cdn_base = (
+                public_pool_base
+                or os.environ.get("MOENOTES_PUBLIC_POOL_BASE")
+                or DEFAULT_PUBLIC_POOL_BASE
+            )
+            pack_summary = pack_stories_incremental(
+                pool_dir, pack_targets,
+                public_pool_base=cdn_base,
+                publish_public_meta=publish_public_meta,
+            )
+        except Exception as pack_error:
+            LOGGER.warning("story pre-packing skipped (loose CAS fallback intact): %s", pack_error)
 
     if publish_public_meta:
         if adv_field_map is not None:
@@ -243,6 +275,7 @@ def produce_story_pool(
         "blobsWritten": pool.blobs_written,
         "blobsSkipped": pool.blobs_skipped,
         "failures": failures,
+        "storyPacks": pack_summary,
     }
 
 
@@ -429,6 +462,10 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--sync-meta", action="store_true",
                         help="Run sync-meta into story-pool/meta/ after producing")
     parser.add_argument("--build-command", help="Optional default build command template ({work_dir}, {advId})")
+    parser.add_argument("--no-pack-stories", dest="pack_stories", action="store_false", default=True,
+                        help="Disable additive MNPK/1 pre-packing of newly extracted story media maps")
+    parser.add_argument("--public-pool-base", default=None,
+                        help="Public pool base URL used to fetch SHA-verified shared blobs missing locally")
     parser.add_argument("--push", action="store_true", help="Push changed pool files via pool-push rsync afterwards")
     parser.add_argument("--host", help="Remote static assets server host for --push")
     parser.add_argument("--user", default="moenotes-assets-deploy")
@@ -472,6 +509,7 @@ def main(argv: list[str] | None = None) -> int:
                 summary = produce_story_pool(
                     specs, args.pool_dir, args.region, builder=builder_override,
                     extract_media_maps=args.extract_media_maps, adv_field_map=field_map,
+                    pack_stories=args.pack_stories, public_pool_base=args.public_pool_base,
                 )
             if build_failures:
                 for item in build_failures:
@@ -491,6 +529,7 @@ def main(argv: list[str] | None = None) -> int:
             summary = produce_story_pool(
                 specs, args.pool_dir, args.region, builder=builder_override,
                 extract_media_maps=args.extract_media_maps, adv_field_map=field_map,
+                pack_stories=args.pack_stories, public_pool_base=args.public_pool_base,
             )
         if args.sync_meta:
             sync_meta_summary = sync_public_story_meta(args.pool_dir, adv_story_cs=args.adv_story_cs)
