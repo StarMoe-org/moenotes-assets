@@ -8,7 +8,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from . import companions, player_site
+from . import chart_pack, companions, player_site
 from .pipeline import SOURCES
 from .publication import (ROOT, IntegrityError, checked_hash, digest, encode, read_version,
                           root_collections, root_pointer)
@@ -621,6 +621,7 @@ def player_inputs_fingerprint(catalog_snapshots, master_root, apk_data, *, skip_
         "apk": _apk_inputs(apk_data),
         "skip_stories": skip_stories,
         "assembly_sha256": assembly,
+        "chart_pack_recipe": chart_pack.CHART_PACK_RECIPE_VERSION,
     }
     return digest(encode(document))
 
@@ -636,6 +637,7 @@ def base_player_inputs_fingerprint(catalog_snapshots, master_root, apk_data, *, 
         "master": _base_master_inputs(master_root),
         "apk": _apk_inputs(apk_data),
         "player_commit": player_commit.strip(),
+        "chart_pack_recipe": chart_pack.CHART_PACK_RECIPE_VERSION,
     }
     return digest(encode(document))
 
@@ -780,6 +782,7 @@ def build(source, store, apk_data, player_source, player_commit, *, skip_stories
                                 for name in ("stories.json", "stories", "story"))):
         raise PlayerBuildError("C# produced story output in a non-story build")
     _copy_player_pages(root, player_source, player_commit, skip_stories=player_skip_stories)
+    chart_pack.build_chart_packs(root)
 
     files, counts = player_site.verify(root)
     if counts.get("charts", 0) <= 0 or counts.get("models", 0) <= 0 or counts.get("apk_data", 0) <= 0:

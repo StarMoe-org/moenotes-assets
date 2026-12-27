@@ -278,9 +278,9 @@ class StepFiveRsyncAndNginxTests(unittest.TestCase):
         self.assertFalse(any(line.strip().startswith("gzip_static") for line in conf.splitlines() if not line.strip().startswith("#")))
         self.assertNotIn("application/gzip", conf)
         blocks = conf.split("location ")[1:]
-        self.assertEqual(len(blocks), 13)
+        self.assertEqual(len(blocks), 14)
         public_blocks = [block for block in blocks if "/internal/" not in block.split("\n", 1)[0]]
-        self.assertEqual(len(public_blocks), 11)
+        self.assertEqual(len(public_blocks), 12)
         for block in public_blocks:
             self.assertIn("add_header", block)
             self.assertIn('add_header Access-Control-Allow-Origin "*" always;', block)
@@ -288,9 +288,16 @@ class StepFiveRsyncAndNginxTests(unittest.TestCase):
             self.assertIn("autoindex off;", block)
             self.assertNotIn("Content-Encoding", block)
         current_blocks = [b for b in blocks if b.startswith("^~ /moenotes-assets/current/")]
-        self.assertEqual(len(current_blocks), 4)
+        self.assertEqual(len(current_blocks), 5)
         self.assertTrue(any(b.startswith("^~ /moenotes-assets/current/assets/") and "gzip off;" in b and "immutable" in b for b in current_blocks))
         self.assertTrue(any(b.startswith("^~ /moenotes-assets/current/chart-site/assets/") and "gzip off;" in b and "immutable" in b for b in current_blocks))
+        self.assertTrue(any(
+            b.startswith("^~ /moenotes-assets/current/chart-site/packs/")
+            and "gzip off;" in b and "immutable" in b
+            and "default_type application/octet-stream;" in b
+            and "application/gzip" not in b
+            for b in current_blocks
+        ))
         self.assertTrue(any(b.startswith("^~ /moenotes-assets/current/music/shared/") and "immutable" in b for b in current_blocks))
         self.assertTrue(any(b.startswith("^~ /moenotes-assets/current/ {") and '"no-cache"' in b for b in current_blocks))
 

@@ -21,7 +21,11 @@ def read_file(directory, name):
 
 
 def verify(directory):
-    hashes, counts = _verify(lambda name: read_file(directory, name), lambda name: (directory / name).exists())
+    hashes, counts = _verify(
+        lambda name: read_file(directory, name),
+        lambda name: (directory / name).exists(),
+        directory=directory,
+    )
     root = directory / "apk-data"
     if root.exists():
         _reject_links(root)
@@ -342,7 +346,7 @@ def _apk_data_files(read, exists, hashes, prefix):
         raise IntegrityError("Invalid APK-derived data manifest") from error
 
 
-def _verify(read, exists):
+def _verify(read, exists, directory=None):
     hashes = {}
     seen_assets = {}
     counts = {}
@@ -456,4 +460,17 @@ def _verify(read, exists):
         counts["apk_data"] = apk_files
     if not any(counts.values()):
         raise IntegrityError("No player charts, models, or APK-derived data")
+    if exists("packs.json"):
+        from . import chart_pack
+        wire_sizes = {
+            name: (stored if stored is not None else size)
+            for name, (size, stored) in seen_assets.items()
+        }
+        try:
+            pack_hashes, _pack_summary = chart_pack.verify_chart_packs(
+                read, exists, directory=directory, verified_assets=wire_sizes
+            )
+        except chart_pack.PackError as error:
+            raise IntegrityError(f"Invalid chart-site packs: {error}") from error
+        hashes.update(pack_hashes)
     return hashes, counts
