@@ -1813,6 +1813,9 @@ def _check_models_for_map(
     items: Any,
     by_rel: dict[str, tuple[Path, PackHeader]],
     errors: list[str],
+    *,
+    disk_model_cache: dict[str, tuple[bytes, dict[str, Any]]] | None = None,
+    inpack_model_cache: dict[tuple[str, str], bytes] | None = None,
 ) -> int:
     """Check referenced disk `models/<id>.json` descriptors + byte equality with model packs."""
     checked = 0
@@ -1833,18 +1836,23 @@ def _check_models_for_map(
     for model_id in all_model_ids:
         manifest_rel = f"models/{model_id}.json"
         manifest_path = story_root / manifest_rel
-        if not manifest_path.is_file() or manifest_path.is_symlink():
-            errors.append(f"{label}: model manifest missing on disk: {manifest_rel}")
-            continue
-        try:
-            disk_bytes = manifest_path.read_bytes()
-            mdoc = json.loads(disk_bytes.decode("utf-8"))
-        except (OSError, UnicodeDecodeError, ValueError) as error:
-            errors.append(f"{label}: cannot read model manifest {manifest_rel}: {error}")
-            continue
-        if not isinstance(mdoc, dict) or not isinstance(mdoc.get("files"), dict):
-            errors.append(f"{label}: invalid model manifest {manifest_rel} (expected files object)")
-            continue
+        if disk_model_cache is not None and model_id in disk_model_cache:
+            disk_bytes, mdoc = disk_model_cache[model_id]
+        else:
+            if not manifest_path.is_file() or manifest_path.is_symlink():
+                errors.append(f"{label}: model manifest missing on disk: {manifest_rel}")
+                continue
+            try:
+                disk_bytes = manifest_path.read_bytes()
+                mdoc = json.loads(disk_bytes.decode("utf-8"))
+            except (OSError, UnicodeDecodeError, ValueError) as error:
+                errors.append(f"{label}: cannot read model manifest {manifest_rel}: {error}")
+                continue
+            if not isinstance(mdoc, dict) or not isinstance(mdoc.get("files"), dict):
+                errors.append(f"{label}: invalid model manifest {manifest_rel} (expected files object)")
+                continue
+            if disk_model_cache is not None:
+                disk_model_cache[model_id] = (disk_bytes, mdoc)
         checked += _check_wire_size_invariants(
             f"{manifest_rel}", [(str(k), v) for k, v in mdoc["files"].items()], story_root, mapping, errors
         )
@@ -1860,7 +1868,13 @@ def _check_models_for_map(
             pack_items = [item]
             pack_mapping = _wire_locs_from_pack_items(story_root, pack_items, by_rel)
             if manifest_rel in header.entries:
-                in_pack = read_pack_entry(pack_path, manifest_rel, header)
+                cache_k = (rel, manifest_rel)
+                if inpack_model_cache is not None and cache_k in inpack_model_cache:
+                    in_pack = inpack_model_cache[cache_k]
+                else:
+                    in_pack = read_pack_entry(pack_path, manifest_rel, header)
+                    if inpack_model_cache is not None:
+                        inpack_model_cache[cache_k] = in_pack
                 if in_pack != disk_bytes:
                     errors.append(
                         f"{label}: in-pack {manifest_rel} differs byte-for-byte from disk {manifest_rel} in {rel}"
@@ -1913,6 +1927,8 @@ def verify_story_packs(
     errors: list[str] = []
     header_cache: dict[str, tuple[int, PackHeader]] = {}
     by_rel: dict[str, tuple[Path, PackHeader]] = {}
+    disk_model_cache: dict[str, tuple[bytes, dict[str, Any]]] = {}
+    inpack_model_cache: dict[tuple[str, str], bytes] = {}
     verified_files: set[str] = set()
     cas_verified_entries: set[tuple[str, str]] = set()
     entries_checked = 0
@@ -1949,11 +1965,17 @@ def verify_story_packs(
                         if not pack_path.is_file() or pack_path.stat().st_size != item["size"]:
                             raise PackError(f"pack missing or size mismatch: {rel_path}")
                 else:
-                    if not pack_path.is_file() or pack_path.is_symlink() or pack_path.stat().st_size != item["size"]:
-                        raise PackError(f"pack missing or size mismatch: {rel_path}")
-                    header = parse_pack_header(pack_path, pack_size=item["size"])
-                    if header.kind != item["kind"]:
-                        raise PackError(f"pack kind mismatch for {rel_path}")
+                    if sha in header_cache:
+                        cached_size, header = header_cache[sha]
+                        if cached_size != item["size"] or header.kind != item["kind"]:
+                            raise PackError(f"pack size/kind mismatch for {rel_path}")
+                    else:
+                        if not pack_path.is_file() or pack_path.is_symlink() or pack_path.stat().st_size != item["size"]:
+                            raise PackError(f"pack missing or size mismatch: {rel_path}")
+                        header = parse_pack_header(pack_path, pack_size=item["size"])
+                        if header.kind != item["kind"]:
+                            raise PackError(f"pack kind mismatch for {rel_path}")
+                        header_cache[sha] = (item["size"], header)
                 local_by_rel[rel_path] = (pack_path, header)
                 by_rel[rel_path] = (pack_path, header)
 
@@ -1995,7 +2017,15 @@ def verify_story_packs(
             label, _iter_media_map_descriptors(media_map), story_root, mapping, map_errors
         )
         descriptors_checked_local += _check_models_for_map(
-            label, media_map, story_root, mapping, local_items, local_by_rel, map_errors
+            label,
+            media_map,
+            story_root,
+            mapping,
+            local_items,
+            local_by_rel,
+            map_errors,
+            disk_model_cache=disk_model_cache,
+            inpack_model_cache=inpack_model_cache,
         )
         return descriptors_checked_local, map_errors
 
