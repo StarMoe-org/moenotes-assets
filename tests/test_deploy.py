@@ -434,7 +434,9 @@ class PoolInfrastructureTests(unittest.TestCase):
             with self.subTest(location=selector):
                 block = by_location[selector]
                 self.assertIn("autoindex off;", block)
-                self.assertIn("limit_except GET HEAD { deny all; }", block)
+                self.assertIn("limit_except GET HEAD OPTIONS { deny all; }", block)
+                self.assertIn("if ($request_method = OPTIONS) {", block)
+                self.assertIn("return 204;", block)
                 self.assertIn('add_header Access-Control-Allow-Origin "*" always;', block)
                 self.assertIn('add_header Access-Control-Expose-Headers "Content-Length, Content-Range, Accept-Ranges, ETag" always;', block)
                 self.assertIn('add_header X-Content-Type-Options "nosniff" always;', block)
