@@ -531,7 +531,8 @@ def main(argv: list[str] | None = None) -> int:
                 summary = produce_story_pool(
                     specs, args.pool_dir, args.region, builder=builder_override,
                     extract_media_maps=args.extract_media_maps, adv_field_map=field_map,
-                    pack_stories=args.pack_stories, public_pool_base=args.public_pool_base,
+                    pack_stories=args.pack_stories,
+                    public_pool_base=(args.public_pool_base or os.environ.get("MOENOTES_PUBLIC_POOL_BASE") or DEFAULT_PUBLIC_POOL_BASE),
                     prune_packed_scope=args.prune_packed_scope,
                 )
             if build_failures:
@@ -552,7 +553,8 @@ def main(argv: list[str] | None = None) -> int:
             summary = produce_story_pool(
                 specs, args.pool_dir, args.region, builder=builder_override,
                 extract_media_maps=args.extract_media_maps, adv_field_map=field_map,
-                pack_stories=args.pack_stories, public_pool_base=args.public_pool_base,
+                pack_stories=args.pack_stories,
+                public_pool_base=(args.public_pool_base or os.environ.get("MOENOTES_PUBLIC_POOL_BASE") or DEFAULT_PUBLIC_POOL_BASE),
                 prune_packed_scope=args.prune_packed_scope,
             )
         if args.sync_meta:

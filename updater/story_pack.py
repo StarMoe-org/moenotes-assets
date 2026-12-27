@@ -17,6 +17,7 @@ video, unpacked textures/fonts, and `models/*.json`.
 CLI:
   python -B -m updater.story_pack backfill --pool-dir <pool> [--regions tw,jp] [--adv-id 10000] [--sync-meta]
   python -B -m updater.story_pack verify --pool-dir <pool> [--check-bytes] [--allow-pruned-loose]
+  python -B -m updater.story_pack repair-stored --pool-dir <pool> [--regions tw,jp] [--apply] [--sync-meta]
   python -B -m updater.story_pack prune-loose --pool-dir <pool> [--scope l2d|non-audio] [--apply]
   python -B -m updater.story_pack strip-packs --pool-dir <pool> [--sync-meta]
 """
@@ -24,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+import copy
 from dataclasses import dataclass
 import hashlib
 import json
@@ -50,6 +52,8 @@ from updater.story_pool import (  # noqa: E402
     atomic_write_bytes,
     atomic_write_json,
     iter_descriptor_blobs as _iter_descriptor_blobs,
+    reconcile_descriptor_stored,
+    reconcile_files_stored,
     validate_region,
 )
 
@@ -794,6 +798,27 @@ class _BlobResolver:
             return None
 
     def local_size(self, asset: str) -> int | None:
+        # Assets already published in an existing immutable pack have canonical wire bytes there;
+        # prefer their span length over a freshly re-gzipped local loose file of different length.
+        entry = self.existing_pack_index.get(asset)
+        if entry is not None:
+            pack_rel_path, expected_size, _sha = entry
+            opened = self._pack_cache.get(pack_rel_path)
+            if opened is None:
+                local_candidates = [self.story_root / pack_rel_path]
+                if self.scratch_dir is not None:
+                    local_candidates.append(self.scratch_dir / pack_rel_path)
+                for local_pack in local_candidates:
+                    if local_pack.is_file() and not local_pack.is_symlink():
+                        try:
+                            if local_pack.stat().st_size == expected_size:
+                                opened = (local_pack, parse_pack_header(local_pack, pack_size=expected_size))
+                                self._pack_cache[pack_rel_path] = opened
+                                break
+                        except (OSError, PackError):
+                            opened = None
+            if opened is not None and asset in opened[1].entries:
+                return opened[1].entries[asset][1]
         path = self.story_root / asset
         if path.is_file() and not path.is_symlink():
             return path.stat().st_size
@@ -801,21 +826,6 @@ class _BlobResolver:
             scratch_path = self.scratch_dir / asset
             if scratch_path.is_file() and not scratch_path.is_symlink():
                 return scratch_path.stat().st_size
-        entry = self.existing_pack_index.get(asset)
-        if entry is not None:
-            pack_rel_path, expected_size, _sha = entry
-            opened = self._pack_cache.get(pack_rel_path)
-            if opened is None:
-                local_pack = self.story_root / pack_rel_path
-                if local_pack.is_file() and not local_pack.is_symlink():
-                    try:
-                        if local_pack.stat().st_size == expected_size:
-                            opened = (local_pack, parse_pack_header(local_pack, pack_size=expected_size))
-                            self._pack_cache[pack_rel_path] = opened
-                    except (OSError, PackError):
-                        opened = None
-            if opened is not None and asset in opened[1].entries:
-                return opened[1].entries[asset][1]
         return None
 
     def path_for(self, asset: str) -> Path | None:
@@ -824,6 +834,14 @@ class _BlobResolver:
         if not ASSET_PATH_RE.fullmatch(asset) or is_video_asset(asset):
             self.cache[asset] = None
             return None
+        # Canonical existing pack bytes win over a locally rebuilt gzip stream of the same CAS
+        # uncompressed content: old immutable packs never change on the server, so reconciling to
+        # them is safe against `rsync --ignore-existing` and against shared model manifest reuse.
+        if asset in self.existing_pack_index:
+            from_pack = self._extract_from_existing_pack(asset)
+            if from_pack is not None and from_pack.is_file():
+                self.cache[asset] = from_pack
+                return from_pack
         path = self.story_root / asset
         if path.is_file() and not path.is_symlink():
             self.cache[asset] = path
@@ -1225,6 +1243,74 @@ def _sorted_pack_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return sorted(items, key=lambda item: (order.get(item.get("kind"), 99), item.get("path", ""), str(item.get("modelId", ""))))
 
 
+def _compact_json_bytes(value: Any) -> bytes:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def _iter_media_map_descriptors(media_map: Mapping[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    """Yield `(label, descriptor)` for every runtime descriptor location in a story media map."""
+    found: list[tuple[str, dict[str, Any]]] = []
+
+    def add(label: str, value: Any) -> None:
+        if isinstance(value, dict) and ("asset" in value or "parts" in value):
+            found.append((label, value))
+
+    def add_map(label: str, value: Any) -> None:
+        if isinstance(value, dict):
+            for key in sorted(value):
+                add(f"{label}.{key}", value[key])
+
+    add_map("commonMediaFiles", media_map.get("commonMediaFiles"))
+    add_map("stages", media_map.get("stages"))
+    base = media_map.get("baseTemplates")
+    if isinstance(base, dict):
+        add("baseTemplates.sceneBase", base.get("sceneBase"))
+        add("baseTemplates.uiBase", base.get("uiBase"))
+        add_map("baseTemplates.fontsByLang", base.get("fontsByLang"))
+    overlay = media_map.get("overlay")
+    if isinstance(overlay, dict):
+        add("overlay.hostDoc", overlay.get("hostDoc"))
+        add_map("overlay.simpleUiByLang", overlay.get("simpleUiByLang"))
+        add_map("overlay.simpleFontsByLang", overlay.get("simpleFontsByLang"))
+    prefabs = media_map.get("modelPrefabs")
+    if isinstance(prefabs, dict):
+        for key in sorted(prefabs):
+            prefab = prefabs[key]
+            if isinstance(prefab, dict):
+                add(f"modelPrefabs.{key}.corePrefab", prefab.get("corePrefab"))
+    return found
+
+
+def _reconcile_descs_collect(
+    pairs: Iterable[tuple[str, dict[str, Any]]],
+    wire_sizes: Mapping[str, int],
+    *,
+    fill_missing: bool = False,
+) -> tuple[int, dict[str, int | None], int]:
+    """Reconcile descriptors in place; returns `(changed_desc_count, changed_assets, changed_blobs)`."""
+    changed_descs = 0
+    changed_assets: dict[str, int | None] = {}
+    changed_blobs = 0
+    for _label, desc in pairs:
+        before = iter_descriptor_blobs(desc)
+        if not reconcile_descriptor_stored(desc, wire_sizes, fill_missing=fill_missing):
+            continue
+        after = iter_descriptor_blobs(desc)
+        changed_descs += 1
+        for (asset, _size0, stored0), (_a1, _s1, stored1) in zip(before, after):
+            if stored0 != stored1 and stored1 is not None:
+                changed_blobs += 1
+                changed_assets.setdefault(asset, next((sz for a, sz, _st in after if a == asset), None))
+    return changed_descs, changed_assets, changed_blobs
+
+
+def _deep_verify_cas_wire(asset: str, size: int | None, wire: bytes) -> None:
+    try:
+        StoryPoolIngester._decode_and_verify(wire, asset, size, check_wire=False, stored=None)
+    except StoryPoolError as error:
+        raise PackError(f"canonical wire verification failed for {asset}: {error}") from error
+
+
 def _run_backfill(
     pool_dir: str | Path,
     *,
@@ -1292,7 +1378,51 @@ def _run_backfill(
                 raise PackError(f"no media maps found locally for requested advIds: {missing_ids}")
 
         model_cache: dict[str, list[dict[str, Any]]] = {}
+        models_reconciled_done: set[str] = set()
         updated: list[str] = []
+        stored_descriptors_reconciled = 0
+        model_manifests_reconciled = 0
+        thin_manifests_reconciled = 0
+
+        def canonical_wire_sizes_for(assets: Iterable[str]) -> tuple[dict[str, int], dict[str, Path]]:
+            sizes: dict[str, int] = {}
+            paths: dict[str, Path] = {}
+            for asset in sorted(set(assets)):
+                # Only `.gz` descriptors carry `stored`. For packed `.gz` assets resolve the
+                # canonical existing pack slice (pack URL fetch only). For loose-only `.gz`
+                # assets use local pool bytes when present without probing loose CDN URLs.
+                if not isinstance(asset, str) or not asset.endswith(".gz") or not ASSET_PATH_RE.fullmatch(asset):
+                    continue
+                resolved: Path | None = None
+                if asset in resolver.existing_pack_index or asset in resolver.cache:
+                    resolved = resolver.path_for(asset)
+                else:
+                    local_cands = [story_root / asset]
+                    if resolver.scratch_dir is not None:
+                        local_cands.append(resolver.scratch_dir / asset)
+                    for cand in local_cands:
+                        if cand.is_file() and not cand.is_symlink():
+                            resolved = cand
+                            break
+                if resolved is not None and resolved.is_file():
+                    try:
+                        sizes[asset] = resolved.stat().st_size
+                        paths[asset] = resolved
+                    except OSError:
+                        continue
+            return sizes, paths
+
+        def verify_repaired_assets(
+            changed_assets: Mapping[str, int | None], paths: Mapping[str, Path],
+            verified: set[str],
+        ) -> None:
+            for asset, size in changed_assets.items():
+                if asset in verified:
+                    continue
+                if asset not in paths:
+                    raise PackError(f"cannot canonicalize stored for missing asset {asset}")
+                _deep_verify_cas_wire(asset, size, paths[asset].read_bytes())
+                verified.add(asset)
 
         # First pass: write ALL pack files and collect items before touching any media-map file.
         pending_updates: list[tuple[Path, dict[str, Any]]] = []
@@ -1300,9 +1430,89 @@ def _run_backfill(
         for (reg, adv_id) in sorted(target_paths):
             path = target_paths[(reg, adv_id)]
             try:
-                media_map = _read_json_file(path)
-                if not isinstance(media_map, dict) or media_map.get("format") != MEDIA_MAP_FORMAT:
+                raw_mm = _read_json_file(path)
+                if not isinstance(raw_mm, dict) or raw_mm.get("format") != MEDIA_MAP_FORMAT:
                     raise PackError(f"{path} is not a {MEDIA_MAP_FORMAT} media map")
+                media_map = copy.deepcopy(raw_mm)
+
+                # Canonicalize `.gz` stored hints BEFORE building packs or model manifest entries.
+                # Existing immutable pack entries are canonical (resolver is pack-first); loose
+                # pool blobs are canonical for assets never packed. CAS sha256 + uncompressed size
+                # are verified for every repaired asset before any JSON/pack is persisted.
+                referenced_assets, _ = _collect_media_map_all_assets(story_root, media_map, {})
+                thin_pairs: list[tuple[Path, dict[str, Any]]] = []
+                for manifest_sub in ("internal", "meta"):
+                    tpath = story_root / manifest_sub / "manifests" / reg / f"{adv_id}.json"
+                    if tpath.is_file() and not tpath.is_symlink():
+                        tdoc = _read_json_file(tpath)
+                        if isinstance(tdoc, dict):
+                            thin_pairs.append((tpath, tdoc))
+                            for files_map in [tdoc.get("files"), *[
+                                (g or {}).get("files") for g in (tdoc.get("languages") or {}).values()
+                                if isinstance(g, dict)
+                            ]]:
+                                if isinstance(files_map, dict):
+                                    for tdesc in files_map.values():
+                                        for ta, _ts, _tst in _safe_blobs(tdesc):
+                                            referenced_assets.add(ta)
+                wire_sizes, wire_paths = canonical_wire_sizes_for(referenced_assets)
+                verified_assets: set[str] = set()
+
+                mm_c, mm_assets, _b = _reconcile_descs_collect(
+                    _iter_media_map_descriptors(media_map), wire_sizes
+                )
+                verify_repaired_assets(mm_assets, wire_paths, verified_assets)
+                stored_descriptors_reconciled += mm_c
+
+                models_map = media_map.get("models") if isinstance(media_map.get("models"), dict) else {}
+                for model_id in sorted(models_map):
+                    if not MODEL_ID_RE.fullmatch(model_id) or model_id in models_reconciled_done:
+                        continue
+                    mpath = story_root / "models" / f"{model_id}.json"
+                    if not mpath.is_file() or mpath.is_symlink():
+                        continue
+                    mdoc = _read_json_file(mpath)
+                    if not isinstance(mdoc, dict):
+                        continue
+                    # Ensure model file blobs not in commonMediaFiles also have canonical sizes.
+                    model_assets = {
+                        asset for desc in (mdoc.get("files") or {}).values()
+                        if isinstance(desc, dict)
+                        for asset, _s, _st in _safe_blobs(desc)
+                    }
+                    extra_sizes, extra_paths = canonical_wire_sizes_for(model_assets)
+                    merged_sizes = {**extra_sizes, **wire_sizes}
+                    merged_paths = {**extra_paths, **wire_paths}
+                    m_files = mdoc.get("files") if isinstance(mdoc.get("files"), dict) else {}
+                    mc, m_assets, _mb = _reconcile_descs_collect(
+                        [(str(k), v) for k, v in m_files.items() if isinstance(v, dict)], merged_sizes
+                    )
+                    verify_repaired_assets(m_assets, merged_paths, verified_assets)
+                    if mc:
+                        atomic_write_bytes(mpath, _compact_json_bytes(mdoc))
+                        model_manifests_reconciled += 1
+                        stored_descriptors_reconciled += mc
+                    models_reconciled_done.add(model_id)
+
+                for tpath, tdoc in thin_pairs:
+                    tfiles = tdoc.get("files") if isinstance(tdoc.get("files"), dict) else {}
+                    tgroups = tdoc.get("languages") if isinstance(tdoc.get("languages"), dict) else {}
+                    tpairs: list[tuple[str, dict[str, Any]]] = [
+                        (str(k), v) for k, v in tfiles.items() if isinstance(v, dict)
+                    ]
+                    for gname in sorted(tgroups):
+                        group = tgroups[gname]
+                        if isinstance(group, dict) and isinstance(group.get("files"), dict):
+                            tpairs.extend(
+                                (f"{gname}.{k}", v) for k, v in group["files"].items() if isinstance(v, dict)
+                            )
+                    tc, t_assets, _tb = _reconcile_descs_collect(tpairs, wire_sizes)
+                    if tc:
+                        verify_repaired_assets(t_assets, wire_paths, verified_assets)
+                        atomic_write_bytes(tpath, _compact_json_bytes(tdoc))
+                        thin_manifests_reconciled += 1
+                        stored_descriptors_reconciled += tc
+
                 new_items: list[dict[str, Any]] = []
                 _populate_story_pack_items(
                     story_root, media_map, ref_counts, shared_artifacts, model_cache, resolver,
@@ -1348,6 +1558,9 @@ def _run_backfill(
             "cdnFetches": resolver.cdn_fetches,
             "packFetches": resolver.pack_fetches,
             "missingLocalBlobs": len(resolver.missing),
+            "storedDescriptorsReconciled": stored_descriptors_reconciled,
+            "modelManifestsReconciled": model_manifests_reconciled,
+            "thinManifestsReconciled": thin_manifests_reconciled,
         }
 
 
@@ -1479,6 +1692,193 @@ def _validate_pack_item_manifest(item: Any) -> str:
     return match.group(1)
 
 
+_PACK_FETCH_PRIORITY = {"shared": 1, "template": 2, "story": 3, "model": 4}
+# WireLoc = (actual_wire_byte_length, pack_path_or_None_for_loose, pack_header_or_None)
+WireLoc = tuple[int, Path | None, PackHeader | None]
+
+
+def _loose_wire_loc(story_root: Path, key: str) -> WireLoc | None:
+    path = story_root / key
+    if path.is_file() and not path.is_symlink():
+        try:
+            return (path.stat().st_size, None, None)
+        except OSError:
+            return None
+    return None
+
+
+def _wire_locs_from_pack_items(
+    story_root: Path,
+    items: Any,
+    by_rel: dict[str, tuple[Path, PackHeader]],
+    byte_loc_overrides: Mapping[str, WireLoc] | None = None,
+) -> dict[str, WireLoc]:
+    """Map pool asset keys to wire locations using the browser's pack-fetch priority rules.
+
+    Mirrors `createStoryPackFetch` in `pack.ts`: items are applied in array order with
+    `model (4) > story (3) > template (2) > shared (1)` and ties replaced (`>=`). Model packs
+    also map every header entry (registered once a model pack is loaded) and their manifest.
+    """
+    mapping: dict[str, WireLoc] = {}
+    priorities: dict[str, int] = {}
+    if not isinstance(items, list):
+        return mapping
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        kind = item.get("kind")
+        prio = _PACK_FETCH_PRIORITY.get(kind)
+        rel = item.get("path")
+        if prio is None or not isinstance(rel, str) or rel not in by_rel:
+            continue
+        pack_path, header = by_rel[rel]
+        if kind == "model":
+            keys = sorted(header.entries.keys())
+        else:
+            keys = [k for k in (item.get("provides") or []) if isinstance(k, str)]
+        for key in keys:
+            if key not in header.entries:
+                continue
+            prev_prio = priorities.get(key)
+            if prev_prio is None or prio >= prev_prio:
+                length = header.entries[key][1]
+                if byte_loc_overrides and key in byte_loc_overrides:
+                    ov = byte_loc_overrides[key]
+                    mapping[key] = (length, ov[1], ov[2])
+                else:
+                    mapping[key] = (length, pack_path, header)
+                priorities[key] = prio
+    return mapping
+
+
+def _read_wire_at_loc(story_root: Path, asset: str, loc: WireLoc) -> bytes:
+    length, pack_path, header = loc
+    if pack_path is not None:
+        if header is None:
+            header = parse_pack_header(pack_path)
+        wire = read_pack_entry(pack_path, asset, header)
+    else:
+        try:
+            wire = (story_root / asset).read_bytes()
+        except OSError as error:
+            raise PackError(f"cannot read loose wire blob {asset}: {error}") from error
+    if len(wire) != length:
+        raise PackError(f"wire byte length changed for {asset}: read {len(wire)}, expected {length}")
+    return wire
+
+
+def _check_wire_size_invariants(
+    label: str,
+    descriptors: Iterable[tuple[str, dict[str, Any]]],
+    story_root: Path,
+    mapping: Mapping[str, WireLoc],
+    errors: list[str],
+    extra_fallback: Mapping[str, list[WireLoc]] | None = None,
+) -> int:
+    """Assert `.gz` stored and non-`.gz` size equal actual pack/loose wire byte lengths."""
+    checked = 0
+    for sublabel, desc in descriptors:
+        try:
+            blobs = iter_descriptor_blobs(desc)
+        except StoryPoolError as error:
+            errors.append(f"{label} {sublabel}: invalid descriptor: {error}")
+            continue
+        for asset, size, stored in blobs:
+            loc = mapping.get(asset) or _loose_wire_loc(story_root, asset)
+            if loc is None and extra_fallback is not None and asset in extra_fallback:
+                loc = extra_fallback[asset][0]
+            if loc is None:
+                # Unpacked loose-only assets may be intentionally absent on a metadata-only GHA
+                # staging runner (served from server loose CAS). Pack entries and loose files
+                # present locally are always checked against `stored` / `size` above/below.
+                continue
+            actual = loc[0]
+            if asset.endswith(".gz") and stored is not None and actual != stored:
+                errors.append(
+                    f"{label} {sublabel}: {asset}: stored mismatch (manifest stored={stored}, actual wire bytes={actual})"
+                )
+            elif not asset.endswith(".gz") and size is not None and actual != size:
+                errors.append(
+                    f"{label} {sublabel}: {asset}: uncompressed asset size mismatch (manifest size={size}, actual wire bytes={actual})"
+                )
+            checked += 1
+    return checked
+
+
+def _check_models_for_map(
+    label: str,
+    media_map: Mapping[str, Any],
+    story_root: Path,
+    mapping: Mapping[str, WireLoc],
+    items: Any,
+    by_rel: dict[str, tuple[Path, PackHeader]],
+    errors: list[str],
+) -> int:
+    """Check referenced disk `models/<id>.json` descriptors + byte equality with model packs."""
+    checked = 0
+    raw_models = media_map.get("models")
+    model_ids: list[str] = []
+    if isinstance(raw_models, dict):
+        model_ids = [m for m in sorted(raw_models) if isinstance(m, str) and MODEL_ID_RE.fullmatch(m)]
+    elif isinstance(raw_models, list):
+        model_ids = [m for m in sorted(raw_models) if isinstance(m, str) and MODEL_ID_RE.fullmatch(m)]
+
+    model_items_by_id: dict[str, list[dict[str, Any]]] = {}
+    if isinstance(items, list):
+        for item in items:
+            if isinstance(item, dict) and item.get("kind") == "model" and isinstance(item.get("modelId"), str):
+                model_items_by_id.setdefault(item["modelId"], []).append(item)
+
+    all_model_ids = list(dict.fromkeys([*model_ids, *sorted(model_items_by_id.keys())]))
+    for model_id in all_model_ids:
+        manifest_rel = f"models/{model_id}.json"
+        manifest_path = story_root / manifest_rel
+        if not manifest_path.is_file() or manifest_path.is_symlink():
+            errors.append(f"{label}: model manifest missing on disk: {manifest_rel}")
+            continue
+        try:
+            disk_bytes = manifest_path.read_bytes()
+            mdoc = json.loads(disk_bytes.decode("utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError) as error:
+            errors.append(f"{label}: cannot read model manifest {manifest_rel}: {error}")
+            continue
+        if not isinstance(mdoc, dict) or not isinstance(mdoc.get("files"), dict):
+            errors.append(f"{label}: invalid model manifest {manifest_rel} (expected files object)")
+            continue
+        checked += _check_wire_size_invariants(
+            f"{manifest_rel}", [(str(k), v) for k, v in mdoc["files"].items()], story_root, mapping, errors
+        )
+
+        # Also verify every model pack in this map holding this manifest agrees byte-for-byte
+        # with disk and that its in-pack descriptors match the pack wire lengths.
+        for item in model_items_by_id.get(model_id, []):
+            rel = item.get("path")
+            if not isinstance(rel, str) or rel not in by_rel:
+                errors.append(f"{label}: model pack {rel} for {model_id} missing locally")
+                continue
+            pack_path, header = by_rel[rel]
+            pack_items = [item]
+            pack_mapping = _wire_locs_from_pack_items(story_root, pack_items, by_rel)
+            if manifest_rel in header.entries:
+                in_pack = read_pack_entry(pack_path, manifest_rel, header)
+                if in_pack != disk_bytes:
+                    errors.append(
+                        f"{label}: in-pack {manifest_rel} differs byte-for-byte from disk {manifest_rel} in {rel}"
+                    )
+                try:
+                    pdoc = json.loads(in_pack.decode("utf-8"))
+                    pfiles = pdoc.get("files") if isinstance(pdoc, dict) else None
+                    if isinstance(pfiles, dict):
+                        checked += _check_wire_size_invariants(
+                            f"{rel}:{manifest_rel}",
+                            [(str(k), v) for k, v in pfiles.items()],
+                            story_root, {**mapping, **pack_mapping}, errors,
+                        )
+                except (UnicodeDecodeError, ValueError) as error:
+                    errors.append(f"{label}: invalid in-pack JSON {manifest_rel} in {rel}: {error}")
+    return checked
+
+
 def verify_story_packs(
     pool_dir: str | Path,
     *,
@@ -1488,11 +1888,18 @@ def verify_story_packs(
     require_packs: bool = False,
     allow_pruned_loose: bool = False,
 ) -> dict[str, Any]:
-    """Verify referenced packs exist, match size/SHA-256/MNPK header, and contain valid source bytes.
+    """Verify referenced packs, descriptor `stored`/`size` invariants, and model manifest parity.
+
+    Invariants enforced for every checked story and every `meta/media-maps` copy:
+      - `.gz` descriptors with `stored is not None` MUST have `stored == actual wire bytes`
+        (pack slice length for pack-mapped assets, loose file size otherwise).
+      - non-`.gz` descriptors with `size is not None` MUST have `size == actual wire bytes`.
+      - `models/<id>.json` inside model packs MUST byte-for-byte equal disk `models/<id>.json`,
+        and all model `files` descriptors must satisfy the same wire invariants.
 
     When `allow_pruned_loose=True`, loose `assets/<sha>` entries that were pruned from disk are
     verified directly inside the pack against their embedded CAS SHA-256; `models/*.json` must still
-    exist on disk. Raises `PackError` listing every error if any check fails.
+    exist on disk. Raises `PackError` listing errors if any check fails.
     """
     story_root = _resolve_story_pool_root(pool_dir)
     region_list = _parse_csv_list(regions) if regions is not None else None
@@ -1505,47 +1912,50 @@ def verify_story_packs(
 
     errors: list[str] = []
     header_cache: dict[str, tuple[int, PackHeader]] = {}
+    by_rel: dict[str, tuple[Path, PackHeader]] = {}
     verified_files: set[str] = set()
     cas_verified_entries: set[tuple[str, str]] = set()
     entries_checked = 0
+    descriptors_checked = 0
     stories_with_packs = 0
 
-    for (reg, adv_id), path in sorted(paths.items()):
-        try:
-            media_map = _read_json_file(path)
-        except PackError as error:
-            errors.append(str(error))
-            continue
+    def verify_items_for_map(media_map: Mapping[str, Any], label: str, *, full_check: bool) -> None:
+        nonlocal entries_checked
         packs = media_map.get("packs") if isinstance(media_map, dict) else None
-        if packs is None:
-            if require_packs:
-                errors.append(f"{reg}/{adv_id}: media-map has no 'packs' field")
-            continue
-        try:
+        local_items: list = []
+        local_by_rel: dict[str, tuple[Path, PackHeader]] = dict(by_rel)
+        local_model_keys: dict[str, set[str]] = {}
+        if packs is not None:
             if not isinstance(packs, dict) or packs.get("version") != PACKS_MANIFEST_VERSION:
-                raise PackError("packs.version must be 1")
+                raise PackError(f"{label}: packs.version must be 1")
             items = packs.get("items")
             if not isinstance(items, list) or len(items) > 256:
-                raise PackError("packs.items must be a list of <= 256 items")
-            stories_with_packs += 1
-
-            model_manifest_keys: dict[str, set[str]] = {}
+                raise PackError(f"{label}: packs.items must be a list of <= 256 items")
+            local_items = items
             for item in items:
                 sha = _validate_pack_item_manifest(item)
                 rel_path = item["path"]
                 pack_path = story_root / rel_path
-                if sha not in header_cache:
-                    verify_pack_file(pack_path, expected_size=item["size"], expected_sha256=sha)
-                    header = parse_pack_header(pack_path)
-                    header_cache[sha] = (item["size"], header)
-                    verified_files.add(rel_path)
+                if full_check:
+                    if sha not in header_cache:
+                        verify_pack_file(pack_path, expected_size=item["size"], expected_sha256=sha)
+                        header = parse_pack_header(pack_path)
+                        header_cache[sha] = (item["size"], header)
+                        verified_files.add(rel_path)
+                    else:
+                        _size, header = header_cache[sha]
+                        if header.kind != item["kind"]:
+                            raise PackError(f"pack kind mismatch for {rel_path}: header={header.kind} item={item['kind']}")
+                        if not pack_path.is_file() or pack_path.stat().st_size != item["size"]:
+                            raise PackError(f"pack missing or size mismatch: {rel_path}")
                 else:
-                    _size, header = header_cache[sha]
-                    if header.kind != item["kind"]:
-                        raise PackError(f"pack kind mismatch for {rel_path}: header={header.kind} item={item['kind']}")
-                    # Still verify size/sha cheaply on cached header metadata via file stat.
-                    if not pack_path.is_file() or pack_path.stat().st_size != item["size"]:
+                    if not pack_path.is_file() or pack_path.is_symlink() or pack_path.stat().st_size != item["size"]:
                         raise PackError(f"pack missing or size mismatch: {rel_path}")
+                    header = parse_pack_header(pack_path, pack_size=item["size"])
+                    if header.kind != item["kind"]:
+                        raise PackError(f"pack kind mismatch for {rel_path}")
+                local_by_rel[rel_path] = (pack_path, header)
+                by_rel[rel_path] = (pack_path, header)
 
                 for asset in item.get("provides") or []:
                     if asset not in header.entries:
@@ -1553,9 +1963,10 @@ def verify_story_packs(
 
                 if item["kind"] == "model":
                     model_id = item["modelId"]
-                    model_manifest_keys.setdefault(model_id, set()).update(header.entries.keys())
+                    local_model_keys.setdefault(model_id, set()).update(header.entries.keys())
 
-                # Source length / byte equality checks for every packed entry (assets + model manifest).
+                if not full_check:
+                    continue
                 for key in sorted(header.entries.keys()):
                     span = header.entries[key]
                     src = story_root / key
@@ -1574,20 +1985,68 @@ def verify_story_packs(
                         raise PackError(f"source blob missing or length mismatch for {key} in {rel_path}")
                     entries_checked += 1
 
-            for model_id, keys in model_manifest_keys.items():
+            for model_id, keys in local_model_keys.items():
                 if f"models/{model_id}.json" not in keys:
                     raise PackError(f"model {model_id} packs never contain models/{model_id}.json")
+
+        mapping = _wire_locs_from_pack_items(story_root, local_items, local_by_rel)
+        map_errors: list[str] = []
+        descriptors_checked_local = _check_wire_size_invariants(
+            label, _iter_media_map_descriptors(media_map), story_root, mapping, map_errors
+        )
+        descriptors_checked_local += _check_models_for_map(
+            label, media_map, story_root, mapping, local_items, local_by_rel, map_errors
+        )
+        return descriptors_checked_local, map_errors
+
+    for (reg, adv_id), path in sorted(paths.items()):
+        label = f"{reg}/{adv_id}"
+        try:
+            media_map = _read_json_file(path)
+        except PackError as error:
+            errors.append(str(error))
+            continue
+        packs = media_map.get("packs") if isinstance(media_map, dict) else None
+        if packs is None and require_packs:
+            errors.append(f"{label}: media-map has no 'packs' field")
+        if packs is not None:
+            stories_with_packs += 1
+        try:
+            dc, map_errors = verify_items_for_map(media_map, label, full_check=True)
+            descriptors_checked += dc
+            errors.extend(map_errors)
         except (PackError, StoryPoolError) as error:
-            errors.append(f"{reg}/{adv_id}: {error}")
+            errors.append(f"{label}: {error}")
+
+    # Explicitly verify `meta/media-maps/` copies too when an internal copy shadowed them above.
+    meta_paths = _discover_media_map_files(story_root, region_list, adv_set, source="meta")
+    meta_checked = 0
+    for (reg, adv_id), meta_path in sorted(meta_paths.items()):
+        preferred = paths.get((reg, adv_id))
+        if preferred is not None and preferred == meta_path:
+            continue
+        label = f"meta {reg}/{adv_id}"
+        try:
+            mdoc = _read_json_file(meta_path)
+            if not isinstance(mdoc, dict):
+                raise PackError(f"{label}: media map is not a JSON object")
+            dc, map_errors = verify_items_for_map(mdoc, label, full_check=False)
+            descriptors_checked += dc
+            meta_checked += 1
+            errors.extend(map_errors)
+        except (PackError, StoryPoolError) as error:
+            errors.append(f"{label}: {error}")
 
     if errors:
         raise PackError("story pack verification failed:\n" + "\n".join(errors[:50]))
     return {
         "ok": True,
         "mediaMapsChecked": len(paths),
+        "metaMediaMapsChecked": meta_checked,
         "storiesWithPacks": stories_with_packs,
         "uniquePackFilesVerified": len(verified_files),
         "entryChecks": entries_checked,
+        "descriptorsChecked": descriptors_checked,
         "prunedEntriesCasVerified": len(cas_verified_entries),
         "allowPrunedLoose": bool(allow_pruned_loose),
         "checkBytes": bool(check_bytes),
@@ -1812,6 +2271,403 @@ def prune_loose_packed_assets(
     }
 
 
+def _scan_local_pack_headers(
+    story_root: Path,
+) -> tuple[dict[str, tuple[Path, PackHeader]], dict[str, list[WireLoc]]]:
+    """Linear header-only scan of local `packs/*.pack` (never reads pack bodies here)."""
+    by_rel: dict[str, tuple[Path, PackHeader]] = {}
+    global_locs: dict[str, list[WireLoc]] = {}
+    packs_dir = story_root / "packs"
+    if packs_dir.is_dir():
+        for pack_file in sorted(packs_dir.glob("*.pack")):
+            if not pack_file.is_file() or pack_file.is_symlink():
+                continue
+            rel = f"packs/{pack_file.name}"
+            if not PACK_PATH_RE.fullmatch(rel):
+                continue
+            header = parse_pack_header(pack_file)
+            by_rel[rel] = (pack_file, header)
+            for key, span in header.entries.items():
+                global_locs.setdefault(key, []).append((span[1], pack_file, header))
+    return by_rel, global_locs
+
+
+def _model_expected_wire_hints(mdoc: Mapping[str, Any]) -> dict[str, int]:
+    hints: dict[str, int] = {}
+    files = mdoc.get("files") if isinstance(mdoc.get("files"), dict) else {}
+    for desc in files.values():
+        for asset, size, stored in _safe_blobs(desc):
+            expected = stored if (asset.endswith(".gz") and stored is not None) else size
+            if expected is not None:
+                hints[asset] = expected
+    return hints
+
+
+def repair_stored_lengths(
+    pool_dir: str | Path,
+    *,
+    regions: str | Iterable[str] | None = None,
+    apply: bool = False,
+    sync_meta: bool = False,
+    check_gzip: bool = True,
+) -> dict[str, Any]:
+    """Idempotently repair `.gz` `stored` drift between descriptors and canonical pack/loose wires.
+
+    Dry-run by default (`apply=False`): performs the full analysis and CAS/uncompressed-size
+    verification without writing models, media maps, or `.pack` files. With `apply=True`:
+      1. Rebuilds ONLY model pack files whose in-pack manifest or asset spans diverge, sourcing
+         unchanged model blobs from existing `.pack` slices (works with pruned loose assets).
+         New immutable packs are written atomically (0644); superseded old packs are kept on disk.
+      2. Atomically rewrites changed `models/<id>.json` (0644) with canonical `stored` values.
+      3. Updates `internal`/`meta` `media-maps` descriptors and `packs.items` references to the
+         rebuilt model packs (deterministic path/size/sha256/provides). `sync_meta=True` also
+         mirrors repaired internal media maps to `meta/media-maps/`.
+
+    `regions=None` (default) repairs ALL regions; pass `"tw,jp"` or an iterable to restrict.
+    `missingAssets` in the summary is a count (with `missingAssetPaths` listing the paths).
+    Summary counts (`modelsRepaired`, `descriptorsRepaired`, `modelPacksRebuilt`) describe the
+    detected repairs in both dry-run and apply modes; `applied` tells whether writes happened.
+    """
+    story_root = _resolve_story_pool_root(pool_dir)
+    if regions is None or (isinstance(regions, str) and regions.strip().lower() in ("", "all", "*")):
+        region_filter: set[str] | None = None
+    else:
+        region_list = [validate_region(r) for r in _parse_csv_list(regions)]
+        region_filter = set(region_list) if region_list else None
+
+    by_rel, global_locs = _scan_local_pack_headers(story_root)
+
+    # Load every media map (all regions) so a model pack shared across regions is never left
+    # pointing at stale in-pack manifest bytes after its disk model manifest is repaired.
+    all_records: list[dict[str, Any]] = []
+    for sub in ("internal", "meta"):
+        for reg, adv_id, mpath in _iter_map_paths(story_root, sub, None, None):
+            doc = _read_json_file(mpath)
+            if not isinstance(doc, dict):
+                raise PackError(f"media map is not a JSON object: {mpath}")
+            all_records.append({"sub": sub, "reg": reg, "adv_id": adv_id, "path": mpath, "doc": doc})
+
+    pack_ref_counts: Counter[str] = Counter()
+    model_pack_map: dict[str, dict[str, tuple[Path, PackHeader]]] = {}
+    for rec in all_records:
+        packs = rec["doc"].get("packs")
+        items = packs.get("items") if isinstance(packs, dict) and isinstance(packs.get("items"), list) else []
+        for item in items:
+            if not isinstance(item, dict) or item.get("kind") != "model":
+                continue
+            mid = item.get("modelId")
+            rel = item.get("path")
+            if not isinstance(mid, str) or not isinstance(rel, str):
+                continue
+            pack_ref_counts[rel] += 1
+            if rel in by_rel:
+                model_pack_map.setdefault(mid, {})[rel] = by_rel[rel]
+
+    model_files: dict[str, Path] = {}
+    models_dir = story_root / "models"
+    if models_dir.is_dir():
+        for mp in sorted(models_dir.glob("*.json")):
+            if mp.is_file() and not mp.is_symlink() and MODEL_ID_RE.fullmatch(mp.stem):
+                model_files[mp.stem] = mp
+
+    models_scanned = 0
+    models_repaired = 0
+    model_info: dict[str, dict[str, Any]] = {}
+    canon_loc_by_model: dict[str, dict[str, WireLoc]] = {}
+    verified_gzip_assets: set[str] = set()
+    missing_assets: set[str] = set()
+
+    def verify_changed_gzip(changed: Mapping[str, int | None], locs: Mapping[str, WireLoc]) -> None:
+        if not check_gzip:
+            return
+        for asset, size in changed.items():
+            if asset in verified_gzip_assets or asset not in locs:
+                continue
+            wire = _read_wire_at_loc(story_root, asset, locs[asset])
+            _deep_verify_cas_wire(asset, size, wire)
+            verified_gzip_assets.add(asset)
+
+    for mid, mpath in sorted(model_files.items()):
+        orig_bytes = mpath.read_bytes()
+        mdoc = json.loads(orig_bytes.decode("utf-8"))
+        if not isinstance(mdoc, dict) or not isinstance(mdoc.get("files"), dict):
+            raise PackError(f"model manifest {mpath} must be an object with a files object")
+        models_scanned += 1
+
+        # Canonical source priority per asset: most-referenced existing model pack slices for
+        # this model, then canonical loose pool blob, then any local pack slice of the asset.
+        pack_rels = sorted(
+            model_pack_map.get(mid, {}).keys(),
+            key=lambda r: (-pack_ref_counts.get(r, 0), r),
+        )
+        model_assets: set[str] = {
+            asset for desc in mdoc["files"].values() if isinstance(desc, dict)
+            for asset, _s, _st in _safe_blobs(desc)
+        }
+        for r in pack_rels:
+            hdr = by_rel[r][1]
+            model_assets.update(k for k in hdr.entries if k.startswith("assets/"))
+
+        locs: dict[str, WireLoc] = {}
+        for asset in sorted(model_assets):
+            chosen: WireLoc | None = None
+            for r in pack_rels:
+                _pp, hdr = by_rel[r]
+                if asset in hdr.entries:
+                    chosen = (hdr.entries[asset][1], _pp, hdr)
+                    break
+            if chosen is None:
+                chosen = _loose_wire_loc(story_root, asset)
+            if chosen is None and asset in global_locs and global_locs[asset]:
+                chosen = global_locs[asset][0]
+            if chosen is not None:
+                locs[asset] = chosen
+
+        fdescs = [(str(k), v) for k, v in mdoc["files"].items() if isinstance(v, dict)]
+        for asset, _size, _st in [b for _l, d in fdescs for b in _safe_blobs(d)]:
+            if asset not in locs:
+                missing_assets.add(asset)
+        wire_sizes = {a: loc[0] for a, loc in locs.items()}
+        mc, m_changed_assets, _mblobs = _reconcile_descs_collect(fdescs, wire_sizes, fill_missing=True)
+        verify_changed_gzip(m_changed_assets, locs)
+        new_mbytes = _compact_json_bytes(mdoc) if mc else orig_bytes
+        if mc:
+            models_repaired += 1
+        model_info[mid] = {
+            "path": mpath,
+            "orig_bytes": orig_bytes,
+            "bytes": new_mbytes,
+            "desc_changed": bool(mc),
+            "wire_hints": _model_expected_wire_hints(mdoc),
+        }
+        canon_loc_by_model[mid] = locs
+
+    # Determine exactly which existing model pack files need rebuilding.
+    packs_to_rebuild: dict[str, str] = {}  # old_rel -> model_id
+    for mid, rel_map in sorted(model_pack_map.items()):
+        if mid not in model_info:
+            continue
+        hints = model_info[mid]["wire_hints"]
+        manifest_rel = f"models/{mid}.json"
+        for rel in sorted(rel_map):
+            old_path, old_header = by_rel[rel]
+            rebuild = False
+            if manifest_rel in old_header.entries:
+                in_pack = read_pack_entry(old_path, manifest_rel, old_header)
+                if in_pack != model_info[mid]["bytes"]:
+                    rebuild = True
+            if not rebuild:
+                for key, span in old_header.entries.items():
+                    if key.startswith("assets/") and key in hints and span[1] != hints[key]:
+                        rebuild = True
+                        break
+            if rebuild:
+                packs_to_rebuild[rel] = mid
+
+    model_pack_replacement: dict[str, dict[str, Any]] = {}
+    model_byte_overrides: dict[str, WireLoc] = {}
+    superseded_paths: dict[str, int] = {}
+    model_packs_rebuilt = 0
+
+    for old_rel, mid in sorted(packs_to_rebuild.items()):
+        old_path, old_header = by_rel[old_rel]
+        info = model_info[mid]
+        locs = canon_loc_by_model[mid]
+        new_sources: dict[str, PackSource] = {}
+        for key in old_header.entries:
+            if key.startswith("models/"):
+                new_sources[key] = info["bytes"]
+            elif key in locs:
+                new_sources[key] = _read_wire_at_loc(story_root, key, locs[key])
+            else:
+                new_sources[key] = read_pack_entry(old_path, key, old_header)
+
+        preview_bytes = write_pack_bytes(new_sources, old_header.kind)
+        new_sha = hashlib.sha256(preview_bytes).hexdigest()
+        new_rel = f"packs/{new_sha}.pack"
+        preview_header = parse_pack_header(preview_bytes)
+        result = PackResult(
+            kind=old_header.kind,
+            path=new_rel,
+            abs_path=story_root / new_rel,
+            size=len(preview_bytes),
+            sha256=new_sha,
+            entries={k: list(v) for k, v in preview_header.entries.items()},
+        )
+        if apply:
+            written = write_pack_file(new_sources, old_header.kind, story_root / "packs")
+            if written.path != new_rel or written.size != result.size:
+                raise PackError(f"deterministic pack preview mismatch for {old_rel}: {written.path} vs {new_rel}")
+            by_rel[new_rel] = (written.abs_path, parse_pack_header(written.abs_path))
+        else:
+            # Keep preview header available for dry-run mapping; override read locations below.
+            by_rel[new_rel] = (result.abs_path, preview_header)
+
+        model_item = _make_pack_item(result, model_id=mid, include_provides=True)
+        model_pack_replacement[old_rel] = model_item
+        for key, loc in locs.items():
+            if key in result.entries:
+                model_byte_overrides[key] = loc
+        if new_rel != old_rel:
+            model_packs_rebuilt += 1
+            old_size = old_path.stat().st_size
+            superseded_paths[old_rel] = old_size
+
+    # Update media maps (descriptor repair for selected regions; model pack item replacement
+    # wherever rebuilt model packs are referenced, across all regions for global consistency).
+    media_maps_scanned = 0
+    repaired_story_keys: set[tuple[str, int]] = set()
+    media_map_files_planned = 0
+    model_desc_counts: dict[str, int] = {}
+
+    # Recompute exact per-model descriptor counts cleanly from canonical wire sizes.
+    for mid, info in model_info.items():
+        if not info["desc_changed"]:
+            model_desc_counts[mid] = 0
+            continue
+        fresh = json.loads(info["orig_bytes"].decode("utf-8"))
+        locs = canon_loc_by_model[mid]
+        c, _a, _b = _reconcile_descs_collect(
+            [(str(k), v) for k, v in fresh["files"].items() if isinstance(v, dict)],
+            {a: loc[0] for a, loc in locs.items()},
+            fill_missing=True,
+        )
+        model_desc_counts[mid] = c
+    descriptors_repaired = sum(model_desc_counts.values())
+
+    writes: list[tuple[Path, bytes]] = []
+    for rec in all_records:
+        is_selected = region_filter is None or rec["reg"] in region_filter
+        doc = rec["doc"]
+        packs = doc.get("packs") if isinstance(doc.get("packs"), dict) else None
+        old_items = packs.get("items") if isinstance(packs, dict) and isinstance(packs.get("items"), list) else None
+        new_items = None
+        items_changed = False
+        if old_items is not None:
+            replaced_items: list[Any] = []
+            seen_replacements: set[str] = set()
+            for item in old_items:
+                if isinstance(item, dict) and item.get("kind") == "model" and item.get("path") in model_pack_replacement:
+                    repl = model_pack_replacement[item["path"]]
+                    marker = json.dumps(repl, sort_keys=True, separators=(",", ":"))
+                    if marker not in seen_replacements:
+                        seen_replacements.add(marker)
+                        replaced_items.append(repl)
+                else:
+                    replaced_items.append(item)
+            new_items = _sorted_pack_items(replaced_items) if replaced_items != old_items else old_items
+            items_changed = new_items != old_items
+
+        if not is_selected and not items_changed:
+            continue
+        if is_selected:
+            media_maps_scanned += 1
+
+        new_doc = copy.deepcopy(doc)
+        if new_items is not None and isinstance(new_doc.get("packs"), dict):
+            new_doc["packs"]["items"] = new_items
+
+        desc_changed = 0
+        if is_selected:
+            mapping = _wire_locs_from_pack_items(
+                story_root, new_items or [], by_rel, byte_loc_overrides=model_byte_overrides
+            )
+            loc_map: dict[str, WireLoc] = {}
+            for _label, desc in _iter_media_map_descriptors(new_doc):
+                for asset, _s, _st in _safe_blobs(desc):
+                    loc = mapping.get(asset) or _loose_wire_loc(story_root, asset)
+                    if loc is None and global_locs.get(asset):
+                        loc = global_locs[asset][0]
+                    if loc is not None:
+                        loc_map[asset] = loc
+                    else:
+                        missing_assets.add(asset)
+            wire_sizes = {a: loc[0] for a, loc in loc_map.items()}
+            dc, d_assets, _db = _reconcile_descs_collect(
+                _iter_media_map_descriptors(new_doc), wire_sizes, fill_missing=True
+            )
+            verify_changed_gzip(d_assets, loc_map)
+            desc_changed = dc
+            descriptors_repaired += dc
+
+        serialized = _compact_json_bytes(new_doc)
+        try:
+            on_disk = rec["path"].read_bytes()
+        except OSError:
+            on_disk = b""
+        if serialized != on_disk:
+            media_map_files_planned += 1
+            writes.append((rec["path"], serialized))
+            if is_selected:
+                repaired_story_keys.add((rec["reg"], rec["adv_id"]))
+
+    # Optional explicit mirror of repaired internal maps to public meta (selected regions only).
+    if sync_meta:
+        write_map = dict(writes)
+        for rec in all_records:
+            if rec["sub"] != "internal" or (region_filter is not None and rec["reg"] not in region_filter):
+                continue
+            internal_bytes = write_map.get(rec["path"])
+            if internal_bytes is None:
+                internal_bytes = rec["path"].read_bytes()
+            meta_target = story_root / "meta" / "media-maps" / rec["reg"] / f"{rec['adv_id']}.json"
+            existing_meta = meta_target.read_bytes() if meta_target.is_file() else None
+            if existing_meta != internal_bytes and meta_target not in write_map:
+                write_map[meta_target] = internal_bytes
+                repaired_story_keys.add((rec["reg"], rec["adv_id"]))
+        writes = [(wp, write_map[wp]) for wp in sorted(write_map, key=str)]
+
+    # Deduplicate any target paths so each file is written at most once.
+    dedup_writes = {wp: wb for wp, wb in writes}
+    writes = [(wp, dedup_writes[wp]) for wp in sorted(dedup_writes, key=str)]
+    media_map_files_planned = len(writes)
+    media_map_files_written = 0
+
+    if apply:
+        # Immutable new packs were already written above. Publish model manifests before media
+        # maps so media maps never point at a new pack while loose manifests are still old.
+        for mid, info in sorted(model_info.items()):
+            if info["bytes"] != info["orig_bytes"]:
+                atomic_write_bytes(info["path"], info["bytes"])
+        for wp, wb in writes:
+            atomic_write_bytes(wp, wb)
+        media_map_files_written = len(writes)
+
+    post_verify: dict[str, Any] | None = None
+    if apply and not missing_assets:
+        post_verify = verify_story_packs(
+            pool_dir,
+            regions=sorted(region_filter) if region_filter is not None else None,
+            allow_pruned_loose=True,
+        )
+
+    superseded_sorted = sorted(superseded_paths.items())
+    summary: dict[str, Any] = {
+        "applied": bool(apply),
+        "syncMeta": bool(sync_meta),
+        "checkGzip": bool(check_gzip),
+        "regions": sorted(region_filter) if region_filter is not None else "all",
+        "modelsScanned": models_scanned,
+        "modelsRepaired": models_repaired,
+        "mediaMapsScanned": media_maps_scanned,
+        "mediaMapsRepaired": len(repaired_story_keys),
+        "mediaMapFilesPlanned": media_map_files_planned,
+        "mediaMapFilesWritten": media_map_files_written,
+        "descriptorsRepaired": descriptors_repaired,
+        "modelPacksRebuilt": model_packs_rebuilt,
+        "missingAssets": len(missing_assets),
+        "missingAssetPaths": sorted(missing_assets),
+        "gzipAssetsVerified": len(verified_gzip_assets),
+        "oldSupersededPackFiles": len(superseded_sorted),
+        "oldSupersededPackBytes": sum(size for _rel, size in superseded_sorted),
+        "supersededPackPaths": [rel for rel, _size in superseded_sorted],
+        "verified": post_verify is not None and bool(post_verify.get("ok")),
+    }
+    if post_verify is not None:
+        summary["verifySummary"] = post_verify
+    return summary
+
+
 def strip_story_packs(
     pool_dir: str | Path,
     *,
@@ -1873,6 +2729,17 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     backfill.add_argument("--max-pack-bytes", type=int, default=None, help="Override hard pack byte limit")
     backfill.add_argument("--public-pool-base", default=None, help="Public pool base URL for missing shared blobs")
 
+    repair = sub.add_parser("repair-stored", help="Repair .gz descriptor stored lengths against canonical pack/loose wire bytes")
+    repair.add_argument("--pool-dir", required=True, type=Path, help="Pool root containing story-pool/")
+    repair.add_argument("--regions", default=None, help="Comma-separated regions (default: all regions)")
+    repair.add_argument("--apply", action="store_true", help="Apply repairs and rebuild affected model packs (default: dry-run)")
+    repair.add_argument("--sync-meta", action="store_true",
+                        help="Mirror repaired internal media-maps into public meta/media-maps/")
+    repair.add_argument("--check-gzip", dest="check_gzip", action="store_true", default=True,
+                        help="Deep-verify CAS SHA-256 + uncompressed size of changed assets (default: True)")
+    repair.add_argument("--no-check-gzip", dest="check_gzip", action="store_false",
+                        help="Skip deep CAS SHA-256 + uncompressed size verification of repaired assets")
+
     verify = sub.add_parser("verify", parents=[common], help="Verify pack files and media-map pack references")
     verify.add_argument("--check-bytes", action="store_true", help="Byte-for-byte compare entries against CAS files")
     verify.add_argument("--require-packs", action="store_true", help="Fail if any selected media-map lacks packs")
@@ -1916,6 +2783,14 @@ def main(argv: list[str] | None = None) -> int:
                 check_bytes=args.check_bytes,
                 require_packs=args.require_packs,
                 allow_pruned_loose=args.allow_pruned_loose,
+            )
+        elif args.command == "repair-stored":
+            summary = repair_stored_lengths(
+                args.pool_dir,
+                regions=args.regions,
+                apply=args.apply,
+                sync_meta=args.sync_meta,
+                check_gzip=args.check_gzip,
             )
         elif args.command == "prune-loose":
             summary = prune_loose_packed_assets(

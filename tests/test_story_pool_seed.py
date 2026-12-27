@@ -729,5 +729,114 @@ class StoryPoolExitAndScopeTests(unittest.TestCase):
         self.assertIn('if [ "$status" -ne 0 ] && [ "$status" -ne 1 ]; then exit "$status"; fi', raw)
 
 
+
+from updater.story_pool import StoryPoolIngester as StoryPoolIngester  # noqa: E402
+
+
+class CanonicalGzipStoredTests(unittest.TestCase):
+    def test_existing_local_gz_blob_wins_and_manifests_reconciled(self):
+        import gzip as gz_mod
+        raw = b'{"canonical":"wire"}' * 800
+        w1 = gz_mod.compress(raw, compresslevel=9, mtime=0)
+        w2 = gz_mod.compress(raw, compresslevel=1, mtime=0)
+        self.assertNotEqual(len(w1), len(w2))
+        asset = f"assets/{hashlib.sha256(raw).hexdigest()}.json.gz"
+        moc_raw = b"moc3-uncompressed-payload" * 300
+        m_w1 = gz_mod.compress(moc_raw, compresslevel=9, mtime=0)
+        m_w2 = gz_mod.compress(moc_raw, compresslevel=1, mtime=0)
+        m_asset = f"assets/{hashlib.sha256(moc_raw).hexdigest()}.moc3.gz"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            site = tmp_path / "site"
+            pool = tmp_path / "pool"
+            # Server already has canonical W1 loose blobs (rsync --ignore-existing).
+            for a, w in ((asset, w1), (m_asset, m_w1)):
+                p = pool / "story-pool" / a
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(w)
+            # Builder produces different valid gzip streams W2 and manifest `stored` = len(W2).
+            for a, w in ((asset, w2), (m_asset, m_w2)):
+                p = site / a
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(w)
+            model_doc = {
+                "name": "m_canon",
+                "files": {"model.moc3": {"asset": m_asset, "size": len(moc_raw), "stored": len(m_w2)}},
+            }
+            (site / "models").mkdir(parents=True, exist_ok=True)
+            (site / "models/m_canon.json").write_text(json.dumps(model_doc), encoding="utf-8")
+            manifest = {
+                "format": "ournotes.story-manifest/2", "advId": 33001, "asset": "adv_33001", "playbackMode": 0,
+                "models": {"m_canon": "models/m_canon.json"},
+                "files": {"story.json": {"asset": asset, "size": len(raw), "stored": len(w2)}},
+                "languages": {},
+            }
+            (site / "stories").mkdir(parents=True, exist_ok=True)
+            (site / "stories/33001.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+            ingester = StoryPoolIngester(pool)
+            res = ingester.ingest_story(site, "tw", 33001)
+            thin = res["thinManifest"]
+            self.assertEqual(thin["files"]["story.json"]["stored"], len(w1))
+            saved_model = json.loads((pool / "story-pool/models/m_canon.json").read_bytes())
+            self.assertEqual(saved_model["files"]["model.moc3"]["stored"], len(m_w1))
+            self.assertEqual((pool / "story-pool" / asset).read_bytes(), w1)
+            self.assertEqual((pool / "story-pool" / m_asset).read_bytes(), m_w1)
+
+    def test_missing_local_gz_adopts_verified_remote_canonical_before_source(self):
+        import gzip as gz_mod
+        from urllib.error import HTTPError
+
+        raw = b'{"shared":"font-or-json"}' * 600
+        w_remote = gz_mod.compress(raw, compresslevel=9, mtime=0)
+        w_src = gz_mod.compress(raw, compresslevel=1, mtime=0)
+        self.assertNotEqual(len(w_remote), len(w_src))
+        asset = f"assets/{hashlib.sha256(raw).hexdigest()}.json.gz"
+
+        new_raw = b'{"brand":"new"}' * 400
+        w_new = gz_mod.compress(new_raw, compresslevel=9, mtime=0)
+        new_asset = f"assets/{hashlib.sha256(new_raw).hexdigest()}.json.gz"
+
+        cdn_base = "https://cdn.example/story-pool/"
+
+        def opener(url: str) -> bytes:
+            if url.startswith(cdn_base):
+                rel = url[len(cdn_base):]
+                if rel == asset:
+                    return w_remote
+                raise HTTPError(url, 404, "Not Found", {}, None)
+            if url.endswith(asset):
+                return w_src
+            if url.endswith(new_asset):
+                return w_new
+            raise HTTPError(url, 404, "Not Found", {}, None)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pool = Path(tmp) / "pool"
+            site = Path(tmp) / "site"
+            for a, w in ((asset, w_src), (new_asset, w_new)):
+                p = site / a
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(w)
+            manifest = {
+                "format": "ournotes.story-manifest/2", "advId": 33002, "asset": "adv_33002", "playbackMode": 0,
+                "models": {},
+                "files": {
+                    "ui/fonts.json": {"asset": asset, "size": len(raw), "stored": len(w_src)},
+                    "ui/new.json": {"asset": new_asset, "size": len(new_raw), "stored": len(w_new)},
+                },
+                "languages": {},
+            }
+            (site / "stories").mkdir(parents=True, exist_ok=True)
+            (site / "stories/33002.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+            ingester = StoryPoolIngester(pool, canonical_remote_base=cdn_base, opener=opener)
+            res = ingester.ingest_story(site, "tw", 33002)
+            self.assertEqual(res["thinManifest"]["files"]["ui/fonts.json"]["stored"], len(w_remote))
+            self.assertEqual(res["thinManifest"]["files"]["ui/new.json"]["stored"], len(w_new))
+            self.assertEqual((pool / "story-pool" / asset).read_bytes(), w_remote)
+            self.assertEqual((pool / "story-pool" / new_asset).read_bytes(), w_new)
+
 if __name__ == "__main__":
     unittest.main()

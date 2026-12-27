@@ -26,7 +26,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Mapping
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -158,6 +158,59 @@ def iter_descriptor_blobs(entry: Any) -> list[tuple[str, int | None, int | None]
     return out
 
 
+def reconcile_descriptor_stored(
+    descriptor: Any, wire_sizes: Mapping[str, int], *, fill_missing: bool = False
+) -> int:
+    """Reconcile `.gz` `stored` hints in place to canonical wire byte lengths.
+
+    By default only descriptors that already carry a non-None `stored` (or explicit null slot)
+    are updated so callers do not gain new fields unexpectedly; `fill_missing=True` (used by
+    `repair-stored`) also fills absent `stored` fields / 2- and 3-tuple part slots where the
+    player would otherwise compare compressed wire length against uncompressed `size`.
+    `wire_sizes` must come from verified canonical wire bytes. Returns 1 when changed.
+    """
+    if not isinstance(descriptor, dict):
+        return 0
+    changed = False
+    asset = descriptor.get("asset")
+    if isinstance(asset, str) and asset.endswith(".gz") and asset in wire_sizes:
+        actual = int(wire_sizes[asset])
+        current = descriptor.get("stored")
+        if current != actual and (fill_missing or current is not None or "stored" in descriptor):
+            descriptor["stored"] = actual
+            changed = True
+    parts = descriptor.get("parts")
+    if isinstance(parts, list):
+        for part in parts:
+            if not isinstance(part, list) or len(part) < 2:
+                continue
+            p_asset = part[1]
+            if not isinstance(p_asset, str) or not p_asset.endswith(".gz") or p_asset not in wire_sizes:
+                continue
+            actual = int(wire_sizes[p_asset])
+            if len(part) < 4:
+                if fill_missing:
+                    part.extend([None] * (4 - len(part)))
+                    part[3] = actual
+                    changed = True
+            elif part[3] != actual and (fill_missing or part[3] is not None):
+                part[3] = actual
+                changed = True
+    return 1 if changed else 0
+
+
+def reconcile_files_stored(
+    files: Any, wire_sizes: Mapping[str, int], *, fill_missing: bool = False
+) -> int:
+    """Reconcile every descriptor in a logical-path -> descriptor map; returns changed count."""
+    if not isinstance(files, dict):
+        return 0
+    return sum(
+        reconcile_descriptor_stored(desc, wire_sizes, fill_missing=fill_missing)
+        for desc in files.values()
+    )
+
+
 def sanitize_files(files: Any) -> dict[str, dict[str, Any]]:
     if files is None:
         return {}
@@ -248,6 +301,7 @@ class StoryPoolIngester:
         retry_backoff: float = 0.2,
         opener: Callable[[str], bytes] | None = None,
         publish_public_meta: bool = True,
+        canonical_remote_base: str | None = None,
     ) -> None:
         self.pool_dir = Path(pool_dir)
         self.story_pool_dir = self.pool_dir / "story-pool"
@@ -260,8 +314,13 @@ class StoryPoolIngester:
         self.max_attempts = max(1, max_attempts)
         self.retry_backoff = retry_backoff
         self.opener = opener
+        # Optional canonical pool base (e.g. production CDN) used when a local loose blob is absent
+        # on an incremental runner: remote rsync --ignore-existing keeps the older gzip stream, so
+        # adopting the verified remote wire keeps local pool, manifests, and server loose bytes aligned.
+        self.canonical_remote_base = canonical_remote_base.rstrip("/") + "/" if canonical_remote_base else None
         self.blobs_written = 0
         self.blobs_skipped = 0
+        self.canonical_wire_sizes: dict[str, int] = {}
         self._counter_lock = threading.Lock()
 
     def get_source_bytes(self, source_root: str | Path, rel_path: str) -> bytes:
@@ -335,18 +394,42 @@ class StoryPoolIngester:
         if target.is_file() and not target.is_symlink():
             try:
                 existing = target.read_bytes()
-                self._decode_and_verify(existing, asset, size, check_wire=True, stored=stored)
+                # CAS identity is the UNCOMPRESSED sha256 + size. Another OS/zlib may produce a
+                # different valid gzip stream length than `stored`; the on-disk wire is canonical
+                # because pool assets are pushed with rsync --ignore-existing.
+                self._decode_and_verify(existing, asset, size, check_wire=False, stored=None)
                 with self._counter_lock:
+                    self.canonical_wire_sizes[asset] = len(existing)
                     self.blobs_skipped += 1
                 return "skipped"
             except (OSError, StoryPoolError):
                 # Corrupt local blob: fall through to fetch a verified replacement and atomically replace it.
                 pass
 
+        if self.canonical_remote_base is not None and asset.endswith(".gz"):
+            remote_wire: bytes | None = None
+            try:
+                remote_wire = self._get(self.canonical_remote_base, asset)
+            except StoryPoolError:
+                # Brand-new asset (404) or unreachable remote: fall back to builder source below.
+                remote_wire = None
+            if remote_wire is not None:
+                try:
+                    self._decode_and_verify(remote_wire, asset, size, check_wire=False, stored=None)
+                except StoryPoolError:
+                    remote_wire = None
+                if remote_wire is not None:
+                    atomic_write_bytes(target, remote_wire)
+                    with self._counter_lock:
+                        self.canonical_wire_sizes[asset] = len(remote_wire)
+                        self.blobs_written += 1
+                    return "written"
+
         wire = self._get(source_root, asset)
         self._decode_and_verify(wire, asset, size, check_wire=True, stored=stored)
         atomic_write_bytes(target, wire)
         with self._counter_lock:
+            self.canonical_wire_sizes[asset] = len(wire)
             self.blobs_written += 1
         return "written"
 
@@ -425,13 +508,15 @@ class StoryPoolIngester:
         if not isinstance(raw_models, dict):
             raise StoryPoolError(f"story manifest {adv_id} models must be an object")
         models_map: dict[str, str] = {}
+        model_docs: dict[str, dict[str, Any]] = {}
         model_blobs: set[tuple[str, int | None, int | None]] = set()
         for model_id, model_path in sorted(raw_models.items()):
             if not isinstance(model_id, str) or not MODEL_ID_RE.fullmatch(model_id):
                 raise StoryPoolError(f"invalid model id in story {adv_id}: {model_id!r}")
             if not isinstance(model_path, str) or not MODEL_PATH_RE.fullmatch(model_path):
                 raise StoryPoolError(f"invalid model path in story {adv_id}: {model_path!r}")
-            _, blobs = self.ingest_model_manifest(source_root, model_path)
+            model_doc, blobs = self.ingest_model_manifest(source_root, model_path)
+            model_docs[model_path] = model_doc
             model_blobs.update(blobs)
             models_map[model_id] = model_path
 
@@ -451,6 +536,20 @@ class StoryPoolIngester:
         for asset in sorted(unique_blobs):
             size, stored = unique_blobs[asset]
             self.ensure_blob(asset, size, stored, source_root)
+
+        with self._counter_lock:
+            canonical_sizes = {
+                asset: self.canonical_wire_sizes[asset]
+                for asset in unique_blobs if asset in self.canonical_wire_sizes
+            }
+        reconcile_files_stored(common_files, canonical_sizes)
+        for group in languages.values():
+            reconcile_files_stored(group["files"], canonical_sizes)
+        for model_path, model_doc in sorted(model_docs.items()):
+            reconcile_files_stored(model_doc.get("files"), canonical_sizes)
+            # Rewrite model manifest with canonical on-disk wire `stored` so models/*.json never
+            # claims the incoming builder's gzip length while rsync keeps a different existing wire.
+            atomic_write_json(self.story_pool_dir / model_path, model_doc)
 
         asset_name = next(
             (value for value in (manifest.get("asset"), story_facts.get("asset"), entry.get("asset"))

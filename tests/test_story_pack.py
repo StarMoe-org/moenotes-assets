@@ -238,10 +238,12 @@ class SchemeQBackfillTests(unittest.TestCase):
         self.story_root.mkdir(parents=True)
 
         # Shared blobs (referenced by >= 2 stories).
-        self.shader_assets = [
-            put_blob(self.story_root, f"void main() {{ gl_FragColor = vec4({i}.0); }}".encode() * 4, "glsl")[0]
+        _shader_pairs = [
+            put_blob(self.story_root, f"void main() {{ gl_FragColor = vec4({i}.0); }}".encode() * 4, "glsl")
             for i in range(20)
         ]
+        self.shader_assets = [pair[0] for pair in _shader_pairs]
+        self.shader_descs = [pair[1] for pair in _shader_pairs]
         self.bgm_asset, self.bgm_desc = put_blob(self.story_root, b"SHARED-BGM-AUDIO".ljust(2000, b"b"), "m4a")
         self.shared_png_asset, self.shared_png_desc = put_blob(self.story_root, b"\x89PNG" + b"p" * 300_000, "png")
 
@@ -326,8 +328,8 @@ class SchemeQBackfillTests(unittest.TestCase):
             f"audio/voice/{adv_id}_02.m4a": voice_desc,
             "audio/bgm/shared_bgm.m4a": self.bgm_desc,
             "audio/cues/shared.cues.json": cue_desc,
-            "shaders/glsl/fs_main.glsl": {"asset": self.shader_assets[0], "size": 60},
-            "shaders/glsl/fs_sub.glsl": {"asset": self.shader_assets[1], "size": 60},
+            "shaders/glsl/fs_main.glsl": dict(self.shader_descs[0]),
+            "shaders/glsl/fs_sub.glsl": dict(self.shader_descs[1]),
             "textures/shared_bg.png": self.shared_png_desc,
             "movie/op.webm": self.video_desc,
         }
@@ -869,7 +871,7 @@ class PruneLooseAndPackRecoveryTests(SchemeQBackfillTests):
             new_mm["asset"] = "adv_10099"
             new_mm["commonMediaFiles"] = {
                 "audio/voice/10099_01.m4a": new_voice_desc,
-                "shaders/glsl/fs_main.glsl": {"asset": self.shader_assets[0], "size": 60},
+                "shaders/glsl/fs_main.glsl": dict(self.shader_descs[0]),
                 "textures/shared_bg.png": self.shared_png_desc,
             }
             (gha_root / "internal/media-maps/tw/10099.json").write_bytes(json.dumps(new_mm).encode("utf-8"))
@@ -905,6 +907,373 @@ class PruneLooseAndPackRecoveryTests(SchemeQBackfillTests):
             self.assertEqual({i["kind"] for i in mm_10099["packs"]["items"]}, {"template", "model", "story", "shared"})
             verify_story_packs(gha_pool, regions="tw", adv_ids="10099", allow_pruned_loose=True, require_packs=True)
 
+
+
+def _bump_int_same_len(n: int) -> int:
+    s = str(n)
+    for i in range(len(s) - 1, -1, -1):
+        if s[i] != "9":
+            return int(s[:i] + str(int(s[i]) + 1) + s[i + 1:])
+    return int(s) - 1
+
+
+class StoredInvariantAndRepairTests(unittest.TestCase):
+    def setUp(self):
+        import gzip
+        self.gzip = gzip
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.pool_dir = Path(self.tmp.name) / "pool"
+        self.root = self.pool_dir / "story-pool"
+        self.root.mkdir(parents=True)
+
+        self.moc_raw = b"MOC3-STORED-INVARIANT-" * 900
+        self.tex_raw = b'{"textures":[1,2,3],"name":"shared"}' * 120
+        self.font_a_raw = b'{"font":"ja-a","glyphs":' + b"1," * 200 + b"0}"
+        self.font_b_raw = b'{"font":"ja-b","glyphs":' + b"2," * 180 + b"0}"
+        self.voice_raw = b"OggS-voice-audio-payload" * 50
+
+        self.moc_asset, self.moc_desc = self._put_gz(self.moc_raw, "moc3")
+        self.tex_asset, self.tex_desc = self._put_gz(self.tex_raw, "json")
+        self.fa_asset, self.fa_desc = self._put_gz(self.font_a_raw, "json")
+        self.fb_asset, self.fb_desc = self._put_gz(self.font_b_raw, "json")
+        self.voice_asset, self.voice_desc = self._put_plain(self.voice_raw, "m4a")
+
+        self.moc_parts = {
+            "parts": [
+                ["0", self.moc_asset, self.moc_desc["size"], self.moc_desc["stored"]],
+                ["1", self.tex_asset, self.tex_desc["size"], self.tex_desc["stored"]],
+            ]
+        }
+        self.font_parts = {
+            "parts": [
+                ["0", self.fa_asset, self.fa_desc["size"], self.fa_desc["stored"]],
+                ["1", self.fb_asset, self.fb_desc["size"], self.fb_desc["stored"]],
+            ]
+        }
+        mm = {
+            "name": "m_stored",
+            "files": {
+                "model.moc3": self.moc_desc,
+                "tex/parts.json": self.moc_parts,
+            },
+        }
+        mpath = self.root / "models/m_stored.json"
+        mpath.parent.mkdir(parents=True, exist_ok=True)
+        mpath.write_bytes(json.dumps(mm).encode("utf-8"))
+
+        for reg, adv, mode in (("tw", 11014, 1), ("jp", 11015, 0)):
+            media = {
+                "format": "moenotes.story-media-map/1",
+                "advId": adv,
+                "asset": f"adv_{adv}",
+                "playbackMode": mode,
+                "models": {"m_stored": "models/m_stored.json"},
+                "commonMediaFiles": {
+                    "moc/alias.moc3": dict(self.moc_desc),
+                    "tex/more.json": dict(self.tex_desc),
+                    "audio/voice/v.m4a": dict(self.voice_desc),
+                    "font/parts.json": json.loads(json.dumps(self.font_parts)),
+                },
+                "stages": {"stage0": dict(self.tex_desc)},
+                "baseTemplates": {
+                    "sceneBase": dict(self.tex_desc),
+                    "uiBase": dict(self.moc_desc),
+                    "fontsByLang": {"ja": json.loads(json.dumps(self.font_parts))},
+                },
+            }
+            if mode == 1:
+                media["overlay"] = {
+                    "hostKind": "afterlive",
+                    "hostDoc": dict(self.tex_desc),
+                    "simpleUiByLang": {"ja": dict(self.moc_desc)},
+                    "simpleFontsByLang": {"ja": json.loads(json.dumps(self.font_parts))},
+                }
+            for sub in ("internal", "meta"):
+                mp = self.root / sub / "media-maps" / reg / f"{adv}.json"
+                mp.parent.mkdir(parents=True, exist_ok=True)
+                mp.write_bytes(json.dumps(media).encode("utf-8"))
+
+        backfill_story_packs(self.pool_dir, regions="tw,jp", sync_meta=True)
+        verify_story_packs(self.pool_dir, check_bytes=True)
+
+    def _put_gz(self, raw: bytes, ext: str, level: int = 9):
+        wire = self.gzip.compress(raw, compresslevel=level, mtime=0)
+        asset = f"assets/{hashlib.sha256(raw).hexdigest()}.{ext}.gz"
+        p = self.root / asset
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(wire)
+        return asset, {"asset": asset, "size": len(raw), "stored": len(wire)}
+
+    def _put_plain(self, raw: bytes, ext: str):
+        asset = f"assets/{hashlib.sha256(raw).hexdigest()}.{ext}"
+        p = self.root / asset
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(raw)
+        return asset, {"asset": asset, "size": len(raw)}
+
+    def _mm_path(self, reg="tw", adv=11014, sub="internal") -> Path:
+        return self.root / sub / "media-maps" / reg / f"{adv}.json"
+
+    def _snapshot_tree(self) -> dict[str, bytes]:
+        return {
+            str(p.relative_to(self.root)): p.read_bytes()
+            for p in sorted(self.root.rglob("*")) if p.is_file()
+        }
+
+    def test_verify_fails_on_model_and_media_map_stored_and_non_gz_size(self):
+        # Media map single `.gz` stored mismatch (same digit length so only invariant catches it).
+        p = self._mm_path()
+        doc = json.loads(p.read_bytes())
+        doc["commonMediaFiles"]["moc/alias.moc3"]["stored"] = _bump_int_same_len(self.moc_desc["stored"])
+        p.write_bytes(json.dumps(doc).encode())
+        with self.assertRaises(PackError) as ctx:
+            verify_story_packs(self.pool_dir, regions="tw", adv_ids="11014")
+        self.assertIn("stored mismatch", str(ctx.exception))
+
+        # 4-tuple parts in overlay / stages and non-gz `size` invariant are also enforced.
+        for sub, adv, reg in (("internal", 11014, "tw"), ("meta", 11014, "tw")):
+            self._mm_path("tw", 11014, sub).write_bytes(self._orig_clean_mm(reg, adv).encode())
+        clean = self._orig_clean_mm("tw", 11014)
+        d2 = json.loads(clean)
+        d2["overlay"]["simpleFontsByLang"]["ja"]["parts"][1][3] = _bump_int_same_len(self.fb_desc["stored"])
+        p.write_bytes(json.dumps(d2).encode())
+        with self.assertRaises(PackError) as ctx2:
+            verify_story_packs(self.pool_dir, regions="tw", adv_ids="11014")
+        self.assertIn("stored mismatch", str(ctx2.exception))
+
+        # Non-gz `size` mismatch in media map.
+        p.write_bytes(clean.encode())
+        d3 = json.loads(clean)
+        d3["commonMediaFiles"]["audio/voice/v.m4a"]["size"] = _bump_int_same_len(self.voice_desc["size"])
+        p.write_bytes(json.dumps(d3).encode())
+        with self.assertRaises(PackError) as ctx3:
+            verify_story_packs(self.pool_dir, regions="tw", adv_ids="11014")
+        self.assertIn("size mismatch", str(ctx3.exception))
+
+        # Model manifest descriptor `stored` mismatch when pack manifest matches disk byte-for-byte:
+        # write a custom model pack from the bad manifest and point media map at it.
+        p.write_bytes(clean.encode())
+        bad_mm = json.loads(clean)
+        mpath = self.root / "models/m_stored.json"
+        bad_model = json.loads(mpath.read_bytes())
+        bad_model["files"]["model.moc3"]["stored"] = _bump_int_same_len(self.moc_desc["stored"])
+        bad_bytes = json.dumps(bad_model).encode()
+        mpath.write_bytes(bad_bytes)
+        pack_res = write_pack_file(
+            {
+                "models/m_stored.json": bad_bytes,
+                self.moc_asset: (self.root / self.moc_asset).read_bytes(),
+                self.tex_asset: (self.root / self.tex_asset).read_bytes(),
+            },
+            "model",
+            self.root / "packs",
+        )
+        item = {
+            "kind": "model", "path": pack_res.path, "size": pack_res.size, "sha256": pack_res.sha256,
+            "modelId": "m_stored",
+            "provides": sorted(k for k in pack_res.entries if k.startswith("assets/")),
+        }
+        bad_mm["packs"]["items"] = [
+            i for i in bad_mm["packs"]["items"] if not (i.get("kind") == "model")
+        ] + [item]
+        p.write_bytes(json.dumps(bad_mm).encode())
+        with self.assertRaises(PackError) as ctx4:
+            verify_story_packs(self.pool_dir, regions="tw", adv_ids="11014", allow_pruned_loose=False)
+        self.assertIn("stored mismatch", str(ctx4.exception))
+
+    def _orig_clean_mm(self, reg: str, adv: int) -> str:
+        # Reconstruct clean map from the jp internal copy (advId differs only in advId/asset).
+        jp = json.loads(self._mm_path("jp", 11015, "internal").read_bytes())
+        jp["advId"] = adv
+        jp["asset"] = f"adv_{adv}"
+        jp["playbackMode"] = 1
+        jp["overlay"] = {
+            "hostKind": "afterlive",
+            "hostDoc": dict(self.tex_desc),
+            "simpleUiByLang": {"ja": dict(self.moc_desc)},
+            "simpleFontsByLang": {"ja": json.loads(json.dumps(self.font_parts))},
+        }
+        return json.dumps(jp)
+
+    def test_verify_fails_when_in_pack_model_manifest_differs_from_disk(self):
+        mpath = self.root / "models/m_stored.json"
+        # Same JSON semantics and descriptor values, only whitespace differs.
+        mpath.write_bytes(json.dumps(json.loads(mpath.read_bytes()), indent=2).encode("utf-8"))
+        with self.assertRaises(PackError) as ctx:
+            verify_story_packs(self.pool_dir, regions="tw", adv_ids="11014", check_bytes=False)
+        self.assertIn("differs byte-for-byte from disk", str(ctx.exception))
+
+        # Meta-only divergence is also caught even when internal copy is clean.
+        mpath.write_bytes(json.dumps(json.loads(mpath.read_bytes())).encode())
+        # Restore exact original compact bytes by repairing (or rebuild from jp? use repair).
+        repair_stored_lengths(self.pool_dir, apply=True, sync_meta=True)
+        verify_story_packs(self.pool_dir)
+
+    def test_repair_dry_run_apply_with_pruned_loose_and_idempotent(self):
+        from updater.story_pack import repair_stored_lengths
+
+        pruned = prune_loose_packed_assets(self.pool_dir, scope="non-audio", apply=True)
+        self.assertGreater(pruned["deletedFiles"], 0)
+        self.assertFalse((self.root / self.moc_asset).exists())
+        verify_story_packs(self.pool_dir, allow_pruned_loose=True)
+
+        # Simulate server-side overwrite of mutable JSONs from a differently compressed build.
+        mpath = self.root / "models/m_stored.json"
+        mm = json.loads(mpath.read_bytes())
+        mm["files"]["model.moc3"]["stored"] = _bump_int_same_len(mm["files"]["model.moc3"]["stored"])
+        mm["files"]["tex/parts.json"]["parts"][0][3] = _bump_int_same_len(mm["files"]["tex/parts.json"]["parts"][0][3])
+        mpath.write_bytes(json.dumps(mm).encode())
+
+        for reg, adv in (("tw", 11014), ("jp", 11015)):
+            for sub in ("internal", "meta"):
+                p = self._mm_path(reg, adv, sub)
+                doc = json.loads(p.read_bytes())
+                doc["commonMediaFiles"]["moc/alias.moc3"]["stored"] += 101
+                doc["commonMediaFiles"]["font/parts.json"]["parts"][1][3] += 202
+                doc["stages"]["stage0"]["stored"] += 7
+                doc["baseTemplates"]["fontsByLang"]["ja"]["parts"][0][3] += 11
+                if "overlay" in doc:
+                    doc["overlay"]["hostDoc"]["stored"] += 13
+                    doc["overlay"]["simpleUiByLang"]["ja"]["stored"] += 17
+                    doc["overlay"]["simpleFontsByLang"]["ja"]["parts"][1][3] += 19
+                # Drop `stored` on one `.gz` descriptor as well: player would compare wire vs `size`.
+                del doc["commonMediaFiles"]["tex/more.json"]["stored"]
+                p.write_bytes(json.dumps(doc).encode())
+
+        before = self._snapshot_tree()
+        dry = repair_stored_lengths(self.pool_dir, apply=False, sync_meta=True)
+        self.assertFalse(dry["applied"])
+        self.assertEqual(dry["modelsRepaired"], 1)
+        self.assertGreaterEqual(dry["mediaMapsRepaired"], 2)
+        self.assertGreater(dry["descriptorsRepaired"], 10)
+        self.assertGreaterEqual(dry["modelPacksRebuilt"], 1)
+        self.assertEqual(dry["missingAssets"], 0)
+        self.assertGreater(dry["gzipAssetsVerified"], 0)
+        self.assertEqual(self._snapshot_tree(), before)  # zero filesystem mutations in dry-run
+
+        # Region-scoped apply only repairs tw media maps (shared model packs refs updated everywhere).
+        tw_only = repair_stored_lengths(self.pool_dir, regions="tw", apply=False)
+        self.assertEqual(tw_only["regions"], ["tw"])
+        self.assertGreater(tw_only["descriptorsRepaired"], 0)
+        self.assertEqual(self._snapshot_tree(), before)
+
+        out = io.StringIO()
+        from contextlib import redirect_stdout
+        with redirect_stdout(out):
+            rc = story_pack_main([
+                "repair-stored", "--pool-dir", str(self.pool_dir), "--apply", "--sync-meta",
+            ])
+        self.assertEqual(rc, 0)
+        cli_summary = json.loads(out.getvalue().strip().splitlines()[-1])
+        self.assertTrue(cli_summary["ok"] and cli_summary["applied"] and cli_summary["verified"])
+        self.assertGreaterEqual(cli_summary["oldSupersededPackFiles"], 1)
+        self.assertGreater(cli_summary["oldSupersededPackBytes"], 0)
+        for old_rel in cli_summary["supersededPackPaths"]:
+            self.assertTrue((self.root / old_rel).is_file())  # old packs retained
+
+        v = verify_story_packs(self.pool_dir, allow_pruned_loose=True, check_bytes=True)
+        self.assertTrue(v["ok"])
+        self.assertFalse((self.root / self.moc_asset).exists())  # loose blobs NOT re-materialized
+
+        # Check model pack wire bytes for repaired `stored` and exact manifest parity.
+        model_doc = json.loads(mpath.read_bytes())
+        for mm_file in (self._mm_path("tw", 11014), self._mm_path("jp", 11015)):
+            map_doc = json.loads(mm_file.read_bytes())
+            for item in map_doc["packs"]["items"]:
+                if item.get("kind") == "model":
+                    hdr = parse_pack_header(self.root / item["path"])
+                    self.assertEqual(read_pack_entry(self.root / item["path"], "models/m_stored.json", hdr), mpath.read_bytes())
+                    for asset in item.get("provides", []):
+                        self.assertIn(asset, hdr.entries)
+
+        after_apply = self._snapshot_tree()
+        second = repair_stored_lengths(self.pool_dir, apply=True, sync_meta=True)
+        self.assertEqual(second["modelsRepaired"], 0)
+        self.assertEqual(second["mediaMapsRepaired"], 0)
+        self.assertEqual(second["descriptorsRepaired"], 0)
+        self.assertEqual(second["modelPacksRebuilt"], 0)
+        self.assertEqual(self._snapshot_tree(), after_apply)
+        self.assertIn("files", model_doc)
+
+    def test_repair_check_gzip_deep_verification_blocks_bad_uncompressed_size(self):
+        from updater.story_pack import repair_stored_lengths
+
+        mpath = self.root / "models/m_stored.json"
+        mm = json.loads(mpath.read_bytes())
+        mm["files"]["model.moc3"]["size"] = len(self.moc_raw) + 123
+        mm["files"]["model.moc3"]["stored"] = mm["files"]["model.moc3"]["stored"] + 999
+        mpath.write_bytes(json.dumps(mm).encode())
+        with self.assertRaises(PackError):
+            repair_stored_lengths(self.pool_dir, apply=False, check_gzip=True)
+        # Explicit opt-out skips deep gzip check (length-only reconciliation).
+        skipped = repair_stored_lengths(self.pool_dir, apply=False, check_gzip=False)
+        self.assertEqual(skipped["gzipAssetsVerified"], 0)
+        self.assertGreater(skipped["descriptorsRepaired"], 0)
+
+    def test_pack_stories_incremental_reconciles_stored_from_existing_pack_blob(self):
+        from urllib.error import HTTPError
+        from updater.story_pack import pack_stories_incremental
+
+        # Canonical existing pack already holds level-9 gzip wire (self.moc_asset).
+        canon_wire = (self.root / self.moc_asset).read_bytes()
+        alt_wire = self.gzip.compress(self.moc_raw, compresslevel=1, mtime=0)
+        if len(alt_wire) == len(canon_wire):
+            alt_wire = self.gzip.compress(self.moc_raw, compresslevel=6, mtime=0)
+        self.assertNotEqual(len(alt_wire), len(canon_wire))
+
+        # GHA runner state after pull-meta + ingest: models/ and internal/meta media maps updated
+        # with alt_wire length; local assets/ has alt_wire loose; remote packs/ & old manifests exist.
+        mpath = self.root / "models/m_stored.json"
+        gha_mm = json.loads(mpath.read_bytes())
+        gha_mm["files"]["model.moc3"]["stored"] = len(alt_wire)
+        mpath.write_bytes(json.dumps(gha_mm).encode())
+        (self.root / self.moc_asset).write_bytes(alt_wire)
+
+        gha_media_path = self.root / "internal/media-maps/tw/11099.json"
+        new_media = json.loads(self._mm_path("tw", 11014).read_bytes())
+        new_media.pop("packs", None)
+        new_media["advId"] = 11099
+        new_media["asset"] = "adv_11099"
+        new_media["commonMediaFiles"] = {
+            "moc/alias.moc3": {"asset": self.moc_asset, "size": len(self.moc_raw), "stored": len(alt_wire)}
+        }
+        gha_media_path.parent.mkdir(parents=True, exist_ok=True)
+        gha_media_path.write_bytes(json.dumps(new_media).encode())
+
+        remote_packs = {
+            f"https://cdn.example/pool/packs/{p.name}": p.read_bytes()
+            for p in (self.root / "packs").glob("*.pack")
+        }
+
+        def opener(url: str) -> bytes:
+            if url in remote_packs:
+                return remote_packs[url]
+            raise HTTPError(url, 404, "Not Found", {}, None)
+
+        res = pack_stories_incremental(
+            self.pool_dir, [("tw", 11099)],
+            public_pool_base="https://cdn.example/pool/",
+            opener=opener, publish_public_meta=True,
+        )
+        self.assertEqual(res["storiesUpdated"], 1)
+        self.assertGreaterEqual(res["storedDescriptorsReconciled"], 2)
+
+        out_mm = json.loads(self._mm_path("tw", 11099, "meta").read_bytes())
+        self.assertEqual(out_mm["commonMediaFiles"]["moc/alias.moc3"]["stored"], len(canon_wire))
+        self.assertEqual(json.loads(mpath.read_bytes())["files"]["model.moc3"]["stored"], len(canon_wire))
+        # Original story's media map stored remains canonical L1 (no churn).
+        self.assertEqual(
+            json.loads(self._mm_path("tw", 11014).read_bytes())["commonMediaFiles"]["moc/alias.moc3"]["stored"],
+            len(canon_wire),
+        )
+        # Simulate GHA loose-asset prune before push so local loose length drift doesn't mask pack verify.
+        (self.root / self.moc_asset).unlink()
+        verify_story_packs(self.pool_dir, regions="tw", adv_ids="11099", allow_pruned_loose=True, check_bytes=True)
+
+
+from updater.story_pack import repair_stored_lengths  # noqa: E402
+import io  # noqa: E402
 
 if __name__ == "__main__":
     unittest.main()
