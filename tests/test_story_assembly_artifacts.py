@@ -216,6 +216,7 @@ class StoryMediaMapTests(unittest.TestCase):
             self.assertTrue(result["audio"])
             self.assertEqual(result["audioFormat"], "aac")
 
+            self.assertEqual(result["episodeFile"], _desc("1"))
             for dynamic in ("episode.json", "story.json", "scene.json", "ui/ui.json", "ui/languages.json"):
                 self.assertNotIn(dynamic, result["commonMediaFiles"])
             self.assertIn("audio/voice/v_001.m4a", result["commonMediaFiles"])

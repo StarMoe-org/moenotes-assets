@@ -19,6 +19,7 @@ CLI:
   python -B -m updater.story_pack verify --pool-dir <pool> [--check-bytes] [--allow-pruned-loose]
   python -B -m updater.story_pack repair-stored --pool-dir <pool> [--regions tw,jp] [--apply] [--sync-meta]
   python -B -m updater.story_pack backfill-lang-files --pool-dir <pool> [--regions tw,jp] [--apply] [--sync-meta]
+  python -B -m updater.story_pack backfill-episode-files --pool-dir <pool> [--regions tw,jp] [--apply] [--sync-meta]
   python -B -m updater.story_pack prune-loose --pool-dir <pool> [--scope l2d|non-audio] [--apply]
   python -B -m updater.story_pack strip-packs --pool-dir <pool> [--sync-meta]
 """
@@ -27,6 +28,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 import copy
+import gzip
 import hashlib
 import json
 import os
@@ -831,6 +833,7 @@ def _iter_media_map_descriptors(media_map: Mapping[str, Any]) -> list[tuple[str,
                 add(f"{label}.{key}", value[key])
 
     add_map("commonMediaFiles", media_map.get("commonMediaFiles"))
+    add("episodeFile", media_map.get("episodeFile"))
     lang_files_by_lang = media_map.get("languageFilesByLang")
     if isinstance(lang_files_by_lang, dict):
         for lang in sorted(lang_files_by_lang):
@@ -1682,6 +1685,7 @@ def _collect_media_map_all_assets(
     if isinstance(base_templates, dict):
         add_desc(base_templates.get("sceneBase"))
         add_desc(base_templates.get("uiBase"))
+        add_desc(media_map.get("episodeFile"))
         fonts = base_templates.get("fontsByLang")
         if isinstance(fonts, dict):
             for desc in fonts.values():
@@ -2506,6 +2510,121 @@ def backfill_language_files(
     }
 
 
+def backfill_episode_files(
+    pool_dir: str | Path,
+    *,
+    regions: str | Iterable[str] | None = ("tw", "jp"),
+    adv_ids: str | Iterable[str] | None = None,
+    apply: bool = False,
+    sync_meta: bool = False,
+    check_gzip: bool = True,
+) -> dict[str, Any]:
+    """Restore frozen Stage 1 `episodeFile` descriptors into media maps without rebuilding `.pack` files.
+
+    Idempotent and dry-run by default. The frozen `episode.json` text table is the exact snapshot subsetted into
+    `fontsByLang`, unlike mutable `releaseRoot` script tables. Existing `packs` objects are never modified.
+    """
+    story_root = _resolve_story_pool_root(pool_dir)
+    region_list = [validate_region(r) for r in _parse_csv_list(regions)] or None if regions is not None else None
+    adv_set = _parse_adv_ids(adv_ids)
+    map_paths = _discover_media_map_files(story_root, region_list, adv_set, source="internal")
+    by_rel_cache: dict[str, tuple[Path, PackHeader]] = {}
+    pending_writes: dict[Path, bytes] = {}
+    verified_wire_assets: set[str] = set()
+    missing_assets: set[str] = set()
+    media_maps_scanned = 0
+    media_maps_updated = 0
+    missing_manifests = 0
+
+    for (reg, adv_id), mm_path in sorted(map_paths.items()):
+        manifest_path = story_root / "internal" / "manifests" / reg / f"{adv_id}.json"
+        if not manifest_path.is_file() or manifest_path.is_symlink():
+            fallback = story_root / "meta" / "manifests" / reg / f"{adv_id}.json"
+            if fallback.is_file() and not fallback.is_symlink():
+                manifest_path = fallback
+            else:
+                missing_manifests += 1
+                continue
+        media_map = _read_json_file(mm_path)
+        if not isinstance(media_map, dict) or media_map.get("format") != MEDIA_MAP_FORMAT:
+            raise PackError(f"invalid media map: {mm_path}")
+        manifest = _read_json_file(manifest_path)
+        files = manifest.get("files") if isinstance(manifest, dict) and isinstance(manifest.get("files"), dict) else {}
+        ep_desc = files.get("episode.json")
+        if not isinstance(ep_desc, dict) or ("asset" not in ep_desc and "parts" not in ep_desc):
+            missing_manifests += 1
+            continue
+        media_maps_scanned += 1
+
+        clean_desc = copy.deepcopy(ep_desc)
+        pairs = [("episodeFile", clean_desc)]
+        needed_assets = {asset for _lbl, d in pairs for asset, _s, _st in _safe_blobs(d)}
+        packs = media_map.get("packs") if isinstance(media_map.get("packs"), dict) else {}
+        locs = _language_file_wire_locs(story_root, needed_assets, packs.get("items"), by_rel_cache)
+        story_missing = needed_assets - set(locs)
+        for asset in story_missing:
+            missing_assets.add(asset)
+        if story_missing:
+            continue
+
+        wire_sizes = {asset: locs[asset][0] for asset in needed_assets}
+        _reconcile_descs_collect(pairs, wire_sizes, fill_missing=True)
+        if check_gzip:
+            part_values: dict[str, Any] = {}
+            for asset in sorted(needed_assets):
+                wire = _read_wire_at_loc(story_root, asset, locs[asset])
+                size_hint = next((sz for a, sz, _st in iter_descriptor_blobs(clean_desc) if a == asset and sz is not None), None)
+                try:
+                    if asset not in verified_wire_assets:
+                        _deep_verify_cas_wire(asset, size_hint, wire)
+                        verified_wire_assets.add(asset)
+                    decoded = gzip.decompress(wire) if wire[:2] == b"\x1f\x8b" else wire
+                    value = json.loads(decoded.decode("utf-8"))
+                    if "asset" not in clean_desc:
+                        part_key = next(str(part[0]) for part in clean_desc.get("parts") or [] if len(part) >= 2 and part[1] == asset)
+                        part_values[part_key] = value
+                    else:
+                        part_values["__root__"] = value
+                except (PackError, ValueError, OSError) as error:
+                    raise PackError(f"{reg}/{adv_id}: episode.json verification failed: {error}") from error
+            assembled = part_values.get("__root__") if "asset" in clean_desc else part_values
+            if not isinstance(assembled, dict):
+                raise PackError(f"{reg}/{adv_id}: reassembled episode.json root is not an object")
+
+        new_doc = media_map if media_map.get("episodeFile") == clean_desc else {**media_map, "episodeFile": clean_desc}
+        serialized = _compact_json_bytes(new_doc)
+        internal_bytes = serialized if new_doc != media_map else mm_path.read_bytes()
+        if new_doc != media_map:
+            media_maps_updated += 1
+            pending_writes[mm_path] = internal_bytes
+        if sync_meta:
+            meta_target = story_root / "meta" / "media-maps" / reg / f"{adv_id}.json"
+            existing_meta = meta_target.read_bytes() if meta_target.is_file() and not meta_target.is_symlink() else None
+            if existing_meta != internal_bytes:
+                pending_writes[meta_target] = internal_bytes
+
+    media_map_files_written = 0
+    if apply:
+        for target in sorted(pending_writes, key=str):
+            atomic_write_bytes(target, pending_writes[target])
+            media_map_files_written += 1
+
+    return {
+        "applied": bool(apply),
+        "syncMeta": bool(sync_meta),
+        "checkGzip": bool(check_gzip),
+        "regions": region_list if region_list is not None else "all",
+        "mediaMapsScanned": media_maps_scanned,
+        "mediaMapsUpdated": media_maps_updated,
+        "mediaMapFilesPlanned": len(pending_writes),
+        "mediaMapFilesWritten": media_map_files_written,
+        "wireAssetsVerified": len(verified_wire_assets),
+        "missingAssets": len(missing_assets),
+        "missingAssetPaths": sorted(missing_assets)[:20],
+        "missingManifests": missing_manifests,
+    }
+
+
 def strip_story_packs(
     pool_dir: str | Path,
     *,
@@ -2603,6 +2722,15 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     backfill_lang.add_argument("--no-check-gzip", dest="check_gzip", action="store_false", default=True,
                               help="Skip deep CAS SHA-256 + uncompressed size check on changed blobs")
 
+    backfill_ep = sub.add_parser(
+        "backfill-episode-files", parents=[common],
+        help="Restore frozen episodeFile descriptors from thin manifests without rebuilding .pack files",
+    )
+    backfill_ep.add_argument("--apply", action="store_true", help="Write media maps (default: dry-run)")
+    backfill_ep.add_argument("--sync-meta", action="store_true", help="Also mirror to public meta/media-maps/")
+    backfill_ep.add_argument("--no-check-gzip", dest="check_gzip", action="store_false", default=True,
+                             help="Skip deep CAS SHA-256 + uncompressed size check on episode blobs")
+
     strip = sub.add_parser("strip-packs", parents=[common], help="Rollback: remove 'packs' from media maps")
     strip.add_argument("--sync-meta", action="store_true", help="Also sync public meta copies")
 
@@ -2635,6 +2763,15 @@ def main(argv: list[str] | None = None) -> int:
             summary = repair_stored_lengths(
                 args.pool_dir,
                 regions=args.regions,
+                apply=args.apply,
+                sync_meta=args.sync_meta,
+                check_gzip=args.check_gzip,
+            )
+        elif args.command == "backfill-episode-files":
+            summary = backfill_episode_files(
+                args.pool_dir,
+                regions=args.regions,
+                adv_ids=args.adv_id,
                 apply=args.apply,
                 sync_meta=args.sync_meta,
                 check_gzip=args.check_gzip,

@@ -17,6 +17,7 @@ from updater.story_pack import (
     PACK_FORMAT,
     PACK_MAGIC,
     PackError,
+    backfill_episode_files,
     backfill_language_files,
     backfill_story_packs,
     compute_story_ref_counts,
@@ -1435,6 +1436,76 @@ class LanguageFilesBackfillTests(unittest.TestCase):
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             rc = story_pack_main(["backfill-lang-files", "--pool-dir", str(self.pool_dir), "--regions", "tw", "--apply", "--sync-meta"])
+        self.assertEqual(rc, 0)
+        self.assertTrue(json.loads(buf.getvalue())["ok"])
+
+    def test_backfill_episode_files_dry_run_apply_sync_meta_and_cli(self):
+        import contextlib
+        import io
+
+        mm_path = self.story_root / "internal" / "media-maps" / "tw" / "10000.json"
+        meta_path = self.story_root / "meta" / "media-maps" / "tw" / "10000.json"
+        thin_path = self.story_root / "internal" / "manifests" / "tw" / "10000.json"
+
+        # Use a dedicated gzipped episode JSON blob rather than the shared scene fixture descriptor.
+        payload = json.dumps({"advId": 10000, "commands": [], "text": {}}, sort_keys=True).encode("utf-8")
+        ep_asset, ep_wire, ep_desc = make_asset(payload, "json", compress=True)
+        ep_wire_path = self.story_root / ep_asset
+        ep_wire_path.parent.mkdir(parents=True, exist_ok=True)
+        ep_wire_path.write_bytes(ep_wire)
+        thin = json.loads(thin_path.read_bytes())
+        thin["files"]["episode.json"] = ep_desc
+        thin_path.write_text(json.dumps(thin), encoding="utf-8")
+
+        # Second story uses a split (`parts`) episode descriptor as production's writer emits for large episodes.
+        p1_raw = b'10109'
+        p2_raw = b'[[0,2]]'
+        p1_a, p1_desc = put_blob(self.story_root, p1_raw, "json")
+        p2_a, p2_desc = put_blob(self.story_root, p2_raw, "json")
+        rebuilt = b'{"advId":' + p1_raw + b',"commands":' + p2_raw + b'}'
+        parts_desc = {
+            "parts": [
+                ["advId", p1_a, p1_desc["size"]],
+                ["commands", p2_a, p2_desc["size"]],
+            ],
+            "size": len(rebuilt),
+        }
+        thin2_path = self.story_root / "internal" / "manifests" / "tw" / "10109.json"
+        thin2 = json.loads(thin2_path.read_bytes())
+        thin2["files"]["episode.json"] = parts_desc
+        thin2_path.write_text(json.dumps(thin2), encoding="utf-8")
+
+        packs_before = json.loads(mm_path.read_bytes())["packs"]
+        pack_files_before = {p.name: p.read_bytes() for p in (self.story_root / "packs").glob("*.pack")}
+        meta_before = meta_path.read_bytes()
+
+        dry = backfill_episode_files(self.pool_dir, regions="tw", adv_ids="10000,10109", apply=False, sync_meta=True)
+        self.assertFalse(dry["applied"])
+        self.assertEqual(dry["mediaMapsScanned"], 2)
+        self.assertEqual(dry["mediaMapsUpdated"], 2)
+        self.assertEqual(dry["mediaMapFilesWritten"], 0)
+        self.assertEqual(meta_path.read_bytes(), meta_before)
+
+        applied = backfill_episode_files(self.pool_dir, regions="tw", adv_ids="10000,10109", apply=True, sync_meta=True)
+        self.assertTrue(applied["applied"])
+        self.assertEqual(applied["missingAssets"], 0)
+        mm = json.loads(mm_path.read_bytes())
+        self.assertEqual(mm["packs"], packs_before)
+        self.assertEqual(mm["episodeFile"]["asset"], ep_asset)
+        self.assertEqual(mm["episodeFile"]["stored"], len(ep_wire))
+        self.assertEqual(json.loads(meta_path.read_bytes()), mm)
+        self.assertEqual({p.name: p.read_bytes() for p in (self.story_root / "packs").glob("*.pack")}, pack_files_before)
+
+        second = backfill_episode_files(self.pool_dir, regions="tw", adv_ids="10000", apply=True, sync_meta=True)
+        self.assertEqual(second["mediaMapsUpdated"], 0)
+        self.assertEqual(second["mediaMapFilesWritten"], 0)
+        mm2 = json.loads((self.story_root / "internal" / "media-maps" / "tw" / "10109.json").read_bytes())
+        self.assertEqual(mm2["episodeFile"]["parts"], parts_desc["parts"])
+        self.assertTrue(verify_story_packs(self.pool_dir, regions="tw", allow_pruned_loose=True)["ok"])
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = story_pack_main(["backfill-episode-files", "--pool-dir", str(self.pool_dir), "--regions", "tw", "--adv-id", "10000", "--apply", "--sync-meta"])
         self.assertEqual(rc, 0)
         self.assertTrue(json.loads(buf.getvalue())["ok"])
 

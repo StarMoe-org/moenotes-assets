@@ -724,6 +724,13 @@ def build_story_media_map(
     if overlay is not None:
         media_map["overlay"] = overlay
 
+    # Frozen Stage 1 episode descriptor: its text table is the exact snapshot subsetted into `fontsByLang`.
+    # Stage 2 must prefer this immutable pool copy over mutable `releaseRoot` script tables so text additions
+    # after pool ingestion (e.g. speaker label edits introducing new CJK glyphs) cannot outrun font subsets.
+    episode_file_desc = (manifest.get("files") or {}).get("episode.json") if isinstance(manifest.get("files"), dict) else None
+    if episode_file_desc is not None:
+        media_map["episodeFile"] = _clean_descriptor(episode_file_desc, "episodeFile")
+
     language_files_by_lang = extract_language_files_by_lang(lang_files, common_media_files)
     if language_files_by_lang:
         media_map["languageFilesByLang"] = language_files_by_lang
