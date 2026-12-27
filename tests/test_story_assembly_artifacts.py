@@ -9,6 +9,8 @@ import unittest
 from updater.story_assembly import (
     ADV_FIELD_MAP_FORMAT,
     STORY_MEDIA_MAP_FORMAT,
+    assemble_story_documents,
+    assemble_story_manifest,
     build_adv_field_map,
     build_story_media_map,
     enrich_commands_reference,
@@ -282,6 +284,78 @@ class StoryMediaMapTests(unittest.TestCase):
                     / "10001.json"
                 ).is_file()
             )
+
+
+class LanguageFilesByLangTests(unittest.TestCase):
+    def _manifest_with_lang_extras(self, playback_mode: int = 0) -> dict:
+        import hashlib
+
+        def hdesc(tag: str, ext: str, size: int) -> dict:
+            return {"asset": f"assets/{hashlib.sha256(tag.encode()).hexdigest()}.{ext}", "size": size}
+
+        manifest = _manifest(playback_mode)
+        shared_simple_png = hdesc("shared_simple_png", "png", 2048)
+        manifest["files"]["ui/simple/shared_atlas.png"] = shared_simple_png
+        for idx, lang in enumerate(("ja", "en", "zh-Hant", "zh-Hans", "ko")):
+            files = manifest["languages"][lang]["files"]
+            files[f"ui/fonts/font_Noto_Sans_CJK_{lang}_SDF__0.png"] = hdesc(f"cjk-{lang}", "png", 4096 + idx)
+            files["ui/fonts/VibeMOPro-Medium_SDF__0.png"] = hdesc("vibe-font", "png", 8192)
+            files[f"ui/simple/fonts/font_{lang}_0.png"] = hdesc(f"simple-font-{lang}", "png", 1024 + idx)
+            files["text.json"] = hdesc(f"text-{lang}", "json", 512 + idx)
+            files["ui/simple/shared_atlas.png"] = dict(shared_simple_png)
+        return manifest
+
+    def test_build_story_media_map_preserves_per_language_fonts_and_text(self):
+        manifest = self._manifest_with_lang_extras(0)
+        result = build_story_media_map(
+            manifest, _episode_doc(0), _story_doc(0), _scene_doc(), _ui_doc(),
+            write=False, region="tw",
+        )
+        by_lang = result["languageFilesByLang"]
+        self.assertEqual(set(by_lang), {"ja", "en", "zh-Hant", "zh-Hans", "ko"})
+        for idx, lang in enumerate(("ja", "en", "zh-Hant", "zh-Hans", "ko")):
+            files = by_lang[lang]
+            self.assertIn(f"ui/fonts/font_Noto_Sans_CJK_{lang}_SDF__0.png", files)
+            self.assertIn("ui/fonts/VibeMOPro-Medium_SDF__0.png", files)
+            self.assertIn(f"ui/simple/fonts/font_{lang}_0.png", files)
+            self.assertEqual(files["text.json"]["size"], 512 + idx)
+            # Templated / dynamic keys are never duplicated here.
+            for templated in ("ui/fonts.json", "ui/simple/ui.json", "ui/simple/fonts.json", "ui/ui.json", "ui/languages.json"):
+                self.assertNotIn(templated, files)
+            # Identical descriptor already in commonMediaFiles is deduplicated.
+            self.assertNotIn("ui/simple/shared_atlas.png", files)
+        self.assertIn("ui/simple/shared_atlas.png", result["commonMediaFiles"])
+
+        # No languageFilesByLang key emitted when nothing extra remains.
+        bare = build_story_media_map(
+            _manifest(0), _episode_doc(0), _story_doc(0), _scene_doc(), _ui_doc(),
+            write=False, region="tw",
+        )
+        self.assertNotIn("languageFilesByLang", bare)
+
+    def test_python_assembler_restores_language_files_for_adv_and_overlay(self):
+        for mode in (0, 1):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                manifest = self._manifest_with_lang_extras(mode)
+                mm = build_story_media_map(
+                    manifest, _episode_doc(mode), _story_doc(mode), _scene_doc(), _ui_doc(),
+                    pool_dir=tmp, region="tw",
+                )
+                rebuilt = assemble_story_manifest(mm, languages=["ja", "ko"])
+                self.assertEqual(set(rebuilt["languages"]), {"ja", "ko"})
+                for lang in ("ja", "ko"):
+                    lf = rebuilt["languages"][lang]["files"]
+                    self.assertEqual(lf["text.json"], manifest["languages"][lang]["files"]["text.json"])
+                    self.assertIn(f"ui/fonts/font_Noto_Sans_CJK_{lang}_SDF__0.png", lf)
+                    self.assertIn(f"ui/simple/fonts/font_{lang}_0.png", lf)
+                    # Templated entries win after the languageFilesByLang merge.
+                    self.assertEqual(lf["ui/fonts.json"], mm["baseTemplates"]["fontsByLang"][lang])
+                    self.assertEqual(lf["ui/ui.json"], mm["baseTemplates"]["uiBase"])
+                    if mode == 1:
+                        self.assertEqual(lf["ui/simple/ui.json"], mm["overlay"]["simpleUiByLang"][lang])
+                        self.assertEqual(lf["ui/simple/fonts.json"], mm["overlay"]["simpleFontsByLang"][lang])
+                docs_ja = assemble_story_documents(mm, "ja")
+                self.assertEqual(docs_ja, rebuilt["languages"]["ja"]["files"])
 
 
 class PoolMediaMapExtractionTests(unittest.TestCase):

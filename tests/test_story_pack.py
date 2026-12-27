@@ -17,6 +17,7 @@ from updater.story_pack import (
     PACK_FORMAT,
     PACK_MAGIC,
     PackError,
+    backfill_language_files,
     backfill_story_packs,
     compute_story_ref_counts,
     iter_descriptor_blobs,
@@ -1274,6 +1275,183 @@ class StoredInvariantAndRepairTests(unittest.TestCase):
 
 from updater.story_pack import repair_stored_lengths  # noqa: E402
 import io  # noqa: E402
+
+class LanguageFilesBackfillTests(unittest.TestCase):
+    LANGS = ("ja", "en", "zh-Hant", "zh-Hans", "ko")
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.pool_dir = Path(self.tmp.name) / "pool"
+        self.story_root = self.pool_dir / "story-pool"
+        self.story_root.mkdir(parents=True)
+
+        self.scene_desc = put_blob(self.story_root, b'{"scene":true}', "json")[1]
+        self.ui_desc = put_blob(self.story_root, b'{"ui":true}', "json")[1]
+        self.fonts_json_desc = put_blob(self.story_root, b'{"fonts":1}', "json")[1]
+        base_templates = {
+            "sceneBase": self.scene_desc,
+            "uiBase": self.ui_desc,
+            "fontsByLang": {lang: self.fonts_json_desc for lang in self.LANGS},
+        }
+
+        # Model pack blob that also appears in languageFilesByLang (loose file later deleted).
+        self.model_tex_asset, self.model_tex_desc = put_blob(self.story_root, b"\x89PNG" + b"m" * 4000, "png")
+        model_doc = {"id": "m_lang", "files": {"tex/0.png": self.model_tex_desc}}
+        (self.story_root / "models").mkdir(parents=True, exist_ok=True)
+        (self.story_root / "models" / "m_lang.json").write_text(json.dumps(model_doc), encoding="utf-8")
+
+        # Story A packed PNGs: one also referenced by story B's languageFilesByLang.
+        self.shared_bg_asset, self.shared_bg_desc = put_blob(self.story_root, b"\x89PNG" + b"s" * 3000, "png")
+        self.packed_only_asset, self.packed_only_desc = put_blob(self.story_root, b"\x89PNG" + b"p" * 3500, "png")
+
+        self.text_assets: dict[tuple[int, str], str] = {}
+        self.font_atlas_assets: list[str] = []
+        for adv_id in (10000, 10109):
+            files_common = {"audio/voice/v.m4a": put_blob(self.story_root, f"voice-{adv_id}".encode() * 100, "m4a")[1]}
+            if adv_id == 10000:
+                files_common["textures/shared_bg.png"] = self.shared_bg_desc
+                files_common["textures/packed_only.png"] = self.packed_only_desc
+            mm = {
+                "format": "moenotes.story-media-map/1",
+                "advId": adv_id,
+                "asset": f"adv_{adv_id}",
+                "playbackMode": 0,
+                "models": {"m_lang": "models/m_lang.json"},
+                "stages": {},
+                "baseTemplates": base_templates,
+                "commonMediaFiles": files_common,
+            }
+            mm_dir = self.story_root / "internal" / "media-maps" / "tw"
+            mm_dir.mkdir(parents=True, exist_ok=True)
+            (mm_dir / f"{adv_id}.json").write_text(json.dumps(mm), encoding="utf-8")
+
+            languages = {}
+            for idx, lang in enumerate(self.LANGS):
+                atlas_asset, atlas_desc = put_blob(
+                    self.story_root, f"atlas-{adv_id}-{lang}".encode() * 500, "png"
+                )
+                self.font_atlas_assets.append(atlas_asset)
+                payload = json.dumps({"lang": lang, "adv": adv_id}, sort_keys=True).encode("utf-8")
+                text_asset, wire, text_desc = make_asset(payload, "json", compress=True)
+                wire_path = self.story_root / text_asset
+                wire_path.parent.mkdir(parents=True, exist_ok=True)
+                wire_path.write_bytes(wire)
+                self.text_assets[(adv_id, lang)] = text_asset
+                bad_desc = dict(text_desc, stored=text_desc["stored"] + 13)
+                lang_files = {
+                    f"ui/fonts/font_Noto_Sans_CJK_{lang}_SDF__0.png": atlas_desc,
+                    f"ui/simple/fonts/atlas_{lang}_0.png": atlas_desc,
+                    "text.json": bad_desc,
+                    "ui/fonts.json": self.fonts_json_desc,
+                    "ui/languages.json": self.fonts_json_desc,
+                    "ui/ui.json": self.ui_desc,
+                }
+                if adv_id == 10000 and lang == "ja":
+                    lang_files["ui/fonts/model_tex_copy.png"] = self.model_tex_desc
+                if adv_id == 10109 and lang == "en":
+                    lang_files["ui/fonts/shared_bg_lang.png"] = self.shared_bg_desc
+                languages[lang] = {"files": lang_files}
+
+            manifest = {
+                "format": "ournotes.story-manifest/2",
+                "advId": adv_id,
+                "files": {"episode.json": self.scene_desc},
+                "languages": languages,
+            }
+            m_dir = self.story_root / "internal" / "manifests" / "tw"
+            m_dir.mkdir(parents=True, exist_ok=True)
+            (m_dir / f"{adv_id}.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+        backfill_story_packs(self.pool_dir, regions="tw", sync_meta=True)
+        # Prune one model texture from loose disk to prove in-pack wire-size resolution works.
+        (self.story_root / self.model_tex_asset).unlink()
+
+    def test_backfill_language_files_dry_run_apply_sync_meta_and_verify(self):
+        mm_internal_path = self.story_root / "internal" / "media-maps" / "tw" / "10000.json"
+        meta_path = self.story_root / "meta" / "media-maps" / "tw" / "10000.json"
+        packs_before = {
+            adv: json.loads((self.story_root / "internal" / "media-maps" / "tw" / f"{adv}.json").read_bytes())["packs"]
+            for adv in (10000, 10109)
+        }
+        pack_files_before = {p.name: p.read_bytes() for p in (self.story_root / "packs").glob("*.pack")}
+        meta_before = meta_path.read_bytes()
+
+        dry = backfill_language_files(self.pool_dir, regions="tw,jp", apply=False, sync_meta=True)
+        self.assertFalse(dry["applied"])
+        self.assertEqual(dry["mediaMapsScanned"], 2)
+        self.assertEqual(dry["mediaMapsUpdated"], 2)
+        self.assertEqual(dry["mediaMapFilesWritten"], 0)
+        self.assertNotIn("languageFilesByLang", json.loads(mm_internal_path.read_bytes()))
+        self.assertEqual(meta_path.read_bytes(), meta_before)
+
+        applied = backfill_language_files(self.pool_dir, regions="tw,jp", apply=True, sync_meta=True)
+        self.assertTrue(applied["applied"])
+        self.assertEqual(applied["mediaMapsUpdated"], 2)
+        self.assertEqual(applied["missingAssets"], 0, applied["missingAssetPaths"])
+
+        for adv_id in (10000, 10109):
+            mm = json.loads((self.story_root / "internal" / "media-maps" / "tw" / f"{adv_id}.json").read_bytes())
+            self.assertEqual(mm["packs"], packs_before[adv_id])
+            by_lang = mm["languageFilesByLang"]
+            self.assertEqual(set(by_lang), set(self.LANGS))
+            for lang in self.LANGS:
+                self.assertIn(f"ui/fonts/font_Noto_Sans_CJK_{lang}_SDF__0.png", by_lang[lang])
+                self.assertIn(f"ui/simple/fonts/atlas_{lang}_0.png", by_lang[lang])
+                self.assertIn("text.json", by_lang[lang])
+                self.assertNotIn("ui/fonts.json", by_lang[lang])
+                self.assertNotIn("ui/languages.json", by_lang[lang])
+                self.assertNotIn("ui/ui.json", by_lang[lang])
+                text_desc = by_lang[lang]["text.json"]
+                text_asset = self.text_assets[(adv_id, lang)]
+                self.assertEqual(text_desc["stored"], (self.story_root / text_asset).stat().st_size)
+            meta_mm = json.loads((self.story_root / "meta" / "media-maps" / "tw" / f"{adv_id}.json").read_bytes())
+            self.assertEqual(meta_mm, mm)
+            if os.name == "posix":
+                self.assertEqual(stat.S_IMODE((self.story_root / "internal" / "media-maps" / "tw" / f"{adv_id}.json").stat().st_mode), 0o644)
+
+        self.assertIn(
+            "ui/fonts/model_tex_copy.png",
+            json.loads(mm_internal_path.read_bytes())["languageFilesByLang"]["ja"],
+        )
+        self.assertFalse((self.story_root / self.model_tex_asset).exists())
+        pack_files_after = {p.name: p.read_bytes() for p in (self.story_root / "packs").glob("*.pack")}
+        self.assertEqual(set(pack_files_before), set(pack_files_after))
+        for name in pack_files_before:
+            self.assertEqual(pack_files_before[name], pack_files_after[name])
+
+        verified = verify_story_packs(self.pool_dir, regions="tw", allow_pruned_loose=True)
+        self.assertTrue(verified["ok"])
+
+        # Second apply is a complete no-op (idempotent).
+        second = backfill_language_files(self.pool_dir, regions="tw,jp", apply=True, sync_meta=True)
+        self.assertEqual(second["mediaMapsUpdated"], 0)
+        self.assertEqual(second["mediaMapFilesWritten"], 0)
+        self.assertEqual(second["descriptorsReconciled"], 0)
+
+        # CLI entry point.
+        import contextlib
+        import io
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = story_pack_main(["backfill-lang-files", "--pool-dir", str(self.pool_dir), "--regions", "tw", "--apply", "--sync-meta"])
+        self.assertEqual(rc, 0)
+        self.assertTrue(json.loads(buf.getvalue())["ok"])
+
+    def test_prune_loose_protects_uncovered_language_files_assets(self):
+        res = backfill_language_files(self.pool_dir, regions="tw", apply=True, sync_meta=True)
+        self.assertEqual(res["missingAssets"], 0, res["missingAssetPaths"])
+
+        # Re-create the model tex loose file only to ensure non-language loose files are not special-cased;
+        # shared_bg is referenced ONLY by story B's languageFilesByLang (plus A's packed commonMediaFiles).
+        prune = prune_loose_packed_assets(
+            self.pool_dir, scope="non-audio", keep_audio=False, verify_packs=True, apply=True,
+        )
+        self.assertTrue(prune["candidateFiles"] >= 1)
+        self.assertFalse((self.story_root / self.packed_only_asset).exists(), "packed-only blob should be pruned")
+        self.assertTrue((self.story_root / self.shared_bg_asset).exists(), "languageFilesByLang loose blob must be protected")
+        verify_story_packs(self.pool_dir, regions="tw", allow_pruned_loose=True)
+
 
 if __name__ == "__main__":
     unittest.main()

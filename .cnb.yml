@@ -240,7 +240,13 @@ main:
                 export MOENOTES_PLAYER_SOURCE="$PRODUCERS/player"
                 export MOENOTES_PLAYER_COMMIT="$("$MOENOTES_UPDATER_PYTHON" -B -c 'import json,sys; print(json.load(open(sys.argv[1]))["player_commit"])' "$CACHE/producers.json")"
                 export MOENOTES_UPDATER_DEBUG=1 MOENOTES_ASSET_WORKERS=16
+                SLIDEPUZZLE="$CACHE/slidepuzzle-$CNB_BUILD_ID"
+                "$MOENOTES_UPDATER_PYTHON" -B -m deploy.prepare_slidepuzzle \
+                  --repository "$MOENOTES_SLIDEPUZZLE_REPOSITORY" \
+                  --ref "$MOENOTES_SLIDEPUZZLE_REF" \
+                  --output "$SLIDEPUZZLE" > "$CACHE/slidepuzzle.json"
                 "$MOENOTES_UPDATER_PYTHON" -B -m updater --scope all --replay --verify --skip-stories \
+                  --companions-source "$SLIDEPUZZLE" \
                   --config config.runner.toml --store "$STORE" --master-root "$MASTER" > "$CACHE/updater-report.json"
                 "$MOENOTES_UPDATER_PYTHON" -B -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["player_revision"])' \
                   "$CACHE/updater-report.json" > "$CACHE/player-revision"

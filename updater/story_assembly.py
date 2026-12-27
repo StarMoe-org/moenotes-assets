@@ -18,7 +18,7 @@ import json
 from pathlib import Path
 import re
 import sys
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Mapping
 
 if __package__ in (None, ""):  # Direct script invocation support.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -93,6 +93,23 @@ COMMAND_ID_KEY_RE = re.compile(r"^[A-Z][A-Za-z0-9]*$")
 
 DYNAMIC_ASSEMBLED_FILES = frozenset(
     {"episode.json", "story.json", "scene.json", "ui/ui.json", "ui/languages.json"}
+)
+# Logical keys in `manifest.languages[lang].files` that are already emitted by other Stage 2
+# media-map fields (dynamic assembled docs, baseTemplates, or overlay templates). Everything else
+# per language (font atlas PNGs under `ui/fonts/`, `ui/simple/` font atlases, `text.json`, localized
+# assets, ...) MUST be preserved in `languageFilesByLang`.
+DYNAMIC_LANGUAGE_FILE_KEYS = frozenset(
+    {
+        "episode.json",
+        "story.json",
+        "scene.json",
+        "ui/ui.json",
+        "ui/languages.json",
+        "ui/fonts.json",
+        "ui/simple/ui.json",
+        "ui/simple/fonts.json",
+        "host/host.json",
+    }
 )
 MEDIA_PATH_FIELDS = (
     "frames",
@@ -375,6 +392,35 @@ def _lang_group_files(manifest: dict[str, Any], extra_languages: dict[str, Any] 
             if isinstance(group, dict) and isinstance(group.get("files"), dict):
                 files_by_lang.setdefault(lang, {}).update(group["files"])
     return files_by_lang
+
+
+def extract_language_files_by_lang(
+    lang_files: Mapping[str, Any],
+    common_media_files: Mapping[str, Any] | None = None,
+) -> dict[str, dict[str, dict[str, Any]]]:
+    """Extract non-dynamic, non-duplicated per-language descriptors for `languageFilesByLang`.
+
+    Shared single source of truth for `build_story_media_map` and `story_pack.backfill_language_files`.
+    """
+    common = common_media_files if isinstance(common_media_files, Mapping) else {}
+    out: dict[str, dict[str, dict[str, Any]]] = {}
+    for lang in sorted(key for key in lang_files if isinstance(key, str) and key):
+        raw_files = lang_files.get(lang)
+        if not isinstance(raw_files, Mapping):
+            continue
+        kept: dict[str, dict[str, Any]] = {}
+        for logical_key in sorted(raw_files):
+            if not isinstance(logical_key, str) or logical_key in DYNAMIC_LANGUAGE_FILE_KEYS:
+                continue
+            if is_bloat_logical_path(logical_key):
+                continue
+            cleaned = _clean_descriptor(raw_files[logical_key], f"languages[{lang}].files[{logical_key}]")
+            if logical_key in common and common[logical_key] == cleaned:
+                continue
+            kept[logical_key] = cleaned
+        if kept:
+            out[lang] = kept
+    return out
 
 
 def _resolve_commands_for_base(
@@ -678,6 +724,10 @@ def build_story_media_map(
     if overlay is not None:
         media_map["overlay"] = overlay
 
+    language_files_by_lang = extract_language_files_by_lang(lang_files, common_media_files)
+    if language_files_by_lang:
+        media_map["languageFilesByLang"] = language_files_by_lang
+
     if write and pool_dir is not None:
         pool_root = Path(pool_dir) / "story-pool"
         target = pool_root / "internal" / "media-maps" / region / f"{adv_id}.json"
@@ -766,6 +816,83 @@ def extract_story_media_map_from_pool(
         write=True,
         publish_public_meta=publish_public_meta,
     )
+
+
+def assemble_story_documents(
+    media_map: Mapping[str, Any],
+    lang: str,
+    *,
+    languages_templates: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Python reference assembler for one language's runtime `files` map from a media-map.
+
+    Per-language extras from `languageFilesByLang[lang]` are merged BEFORE the templated
+    `ui/ui.json`, `ui/languages.json`, `ui/fonts.json` and Overlay `ui/simple/*.json` descriptors
+    so template entries always win over colliding static names.
+    """
+    files: dict[str, Any] = {}
+    common = media_map.get("commonMediaFiles")
+    if isinstance(common, Mapping):
+        for key, desc in sorted(common.items()):
+            files[key] = deepcopy(desc)
+
+    lang_extra = media_map.get("languageFilesByLang")
+    if isinstance(lang_extra, Mapping) and isinstance(lang_extra.get(lang), Mapping):
+        for key, desc in sorted(lang_extra[lang].items()):
+            files[key] = deepcopy(desc)
+
+    base = media_map.get("baseTemplates") if isinstance(media_map.get("baseTemplates"), Mapping) else {}
+    if isinstance(base.get("uiBase"), dict):
+        files["ui/ui.json"] = deepcopy(base["uiBase"])
+
+    languages_source = languages_templates if isinstance(languages_templates, Mapping) else base.get("languagesByLang")
+    if isinstance(languages_source, Mapping) and isinstance(languages_source.get(lang), dict):
+        files["ui/languages.json"] = deepcopy(languages_source[lang])
+
+    fonts = base.get("fontsByLang") if isinstance(base.get("fontsByLang"), Mapping) else {}
+    if isinstance(fonts.get(lang), dict):
+        files["ui/fonts.json"] = deepcopy(fonts[lang])
+
+    overlay = media_map.get("overlay")
+    if isinstance(overlay, Mapping):
+        if isinstance(overlay.get("hostDoc"), dict):
+            files["host/host.json"] = deepcopy(overlay["hostDoc"])
+        simple_ui = overlay.get("simpleUiByLang") if isinstance(overlay.get("simpleUiByLang"), Mapping) else {}
+        simple_fonts = (
+            overlay.get("simpleFontsByLang") if isinstance(overlay.get("simpleFontsByLang"), Mapping) else {}
+        )
+        if isinstance(simple_ui.get(lang), dict):
+            files["ui/simple/ui.json"] = deepcopy(simple_ui[lang])
+        if isinstance(simple_fonts.get(lang), dict):
+            files["ui/simple/fonts.json"] = deepcopy(simple_fonts[lang])
+
+    return files
+
+
+def assemble_story_manifest(
+    media_map: Mapping[str, Any],
+    languages: Iterable[str] | None = None,
+) -> dict[str, Any]:
+    """Reconstruct a thin-manifest-shaped document with `languages[lang].files` from a media-map."""
+    lang_names = list(languages) if languages is not None else list(STORY_LANGUAGES)
+    common = deepcopy(dict(media_map.get("commonMediaFiles") or {}))
+    base = media_map.get("baseTemplates") if isinstance(media_map.get("baseTemplates"), Mapping) else {}
+    if isinstance(base.get("uiBase"), dict):
+        common["ui/ui.json"] = deepcopy(base["uiBase"])
+    manifest: dict[str, Any] = {
+        "format": "ournotes.story-manifest/2",
+        "advId": media_map.get("advId"),
+        "asset": media_map.get("asset"),
+        "playbackMode": media_map.get("playbackMode", 0),
+        "models": deepcopy(media_map.get("models") or {}),
+        "audio": bool(media_map.get("audio", False)),
+        "audioFormat": media_map.get("audioFormat"),
+        "files": common,
+        "languages": {
+            lang: {"files": assemble_story_documents(media_map, lang)} for lang in lang_names
+        },
+    }
+    return manifest
 
 
 def _decode_pool_bytes(wire: bytes, asset: str) -> bytes:

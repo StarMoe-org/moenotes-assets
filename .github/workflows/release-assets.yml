@@ -18,6 +18,11 @@ on:
         required: false
         default: true
         type: boolean
+      include_slidepuzzle:
+        description: "Fetch and merge the slidepuzzle puzzle dist companion bundle"
+        required: false
+        default: true
+        type: boolean
       force_player:
         description: "Force full player rebuild even when inputs are unchanged"
         required: false
@@ -55,6 +60,8 @@ jobs:
       MOENOTES_ASSET_MAX_BYTES: "322122547200"
       MOENOTES_PLAYER_REPOSITORY: https://github.com/empty-sekai/ournotes-player.git
       MOENOTES_PLAYER_REF: 578377d516e928d38cab6132b6987ca8d5fe6bad
+      MOENOTES_SLIDEPUZZLE_REPOSITORY: https://github.com/luoxiadesu/moenotes_slidepuzzle.git
+      MOENOTES_SLIDEPUZZLE_REF: master
       MOENOTES_UPDATER_DEBUG: "1"
       MOENOTES_ASSET_WORKERS: "6"
     steps:
@@ -108,6 +115,7 @@ jobs:
           FORCE_PLAYER: ${{ inputs.force_player || false }}
           SKIP_PUBLISH: ${{ inputs.skip_publish || false }}
           INCLUDE_RECOGNITION: ${{ github.event_name != 'workflow_dispatch' || inputs.include_recognition }}
+          INCLUDE_SLIDEPUZZLE: ${{ github.event_name != 'workflow_dispatch' || inputs.include_slidepuzzle }}
           INCLUDE_STORIES: ${{ github.event_name == 'workflow_dispatch' && inputs.include_stories }}
           STORY_BATCH_LIMIT: ${{ inputs.story_batch_limit }}
         run: |
@@ -122,6 +130,7 @@ jobs:
           PRODUCERS="$WORK/producers"
           WASM="$WORK/wasm"
           RECOGNITION="$WORK/recognition"
+          SLIDEPUZZLE="$WORK/slidepuzzle"
           CACHE="$WORK/cache"
           DELTA="$WORK/delta-site"
           KEY="$WORK/deploy_ed25519"
@@ -170,6 +179,16 @@ jobs:
             --host "$MOENOTES_ASSET_DEPLOY_HOST" --user moenotes-assets-deploy \
             --identity "$KEY" --known-hosts "$KNOWN_HOSTS"
 
+          echo "=== Step 1c: Fetch slidepuzzle dist companion bundle ==="
+          if [ "$INCLUDE_SLIDEPUZZLE" = "true" ]; then
+            "$PYTHON" -B -m deploy.prepare_slidepuzzle \
+              --repository "$MOENOTES_SLIDEPUZZLE_REPOSITORY" \
+              --ref "$MOENOTES_SLIDEPUZZLE_REF" \
+              --output "$SLIDEPUZZLE" > "$WORK/slidepuzzle.json"
+          else
+            echo "include_slidepuzzle=false; skipping slidepuzzle preparation."
+          fi
+
           echo "=== Resolving selected languages (event=$EVENT_NAME) ==="
           if [ "$EVENT_NAME" = "repository_dispatch" ]; then
             INPUT_LANGUAGES="$("$PYTHON" -B -m deploy.workflow_routing --event "$EVENT_NAME" --changed-regions "$CHANGED_REGIONS_JSON")"
@@ -211,19 +230,19 @@ jobs:
           if [ "$INCLUDE_STORIES" = "true" ]; then
             STORY_ARGS+=(--story-batch-limit "${STORY_BATCH_LIMIT}")
           fi
+          COMPANIONS_ARGS=()
           if [ "$INCLUDE_RECOGNITION" = "true" ]; then
-            "$PYTHON" -B -m updater --scope all --replay \
-              --replay-engine "$WASM/replay" --recommend-engine "$WASM/recommend" \
-              --companions-source "$RECOGNITION" --skip-stories "${FORCE_PLAYER_ARGS[@]}" "${STORY_ARGS[@]}" \
-              --config "$WORK/config.gha.toml" --store "$STORE" --master-root "$MASTER" \
-              > "$WORK/updater-report.json"
-          else
-            "$PYTHON" -B -m updater --scope all --replay \
-              --replay-engine "$WASM/replay" --recommend-engine "$WASM/recommend" \
-              --skip-stories "${FORCE_PLAYER_ARGS[@]}" "${STORY_ARGS[@]}" \
-              --config "$WORK/config.gha.toml" --store "$STORE" --master-root "$MASTER" \
-              > "$WORK/updater-report.json"
+            COMPANIONS_ARGS+=(--companions-source "$RECOGNITION")
           fi
+          if [ "$INCLUDE_SLIDEPUZZLE" = "true" ]; then
+            COMPANIONS_ARGS+=(--companions-source "$SLIDEPUZZLE")
+          fi
+          "$PYTHON" -B -m updater --scope all --replay \
+            --replay-engine "$WASM/replay" --recommend-engine "$WASM/recommend" \
+            --skip-stories "${FORCE_PLAYER_ARGS[@]}" "${STORY_ARGS[@]}" \
+            "${COMPANIONS_ARGS[@]}" \
+            --config "$WORK/config.gha.toml" --store "$STORE" --master-root "$MASTER" \
+            > "$WORK/updater-report.json"
           PLAYER_REVISION="$("$PYTHON" -B -c 'import json,sys; print(json.load(open(sys.argv[1]))["player_revision"])' "$WORK/updater-report.json")"
           COMPANIONS_REVISION="$("$PYTHON" -B -c 'import json,sys; print(json.load(open(sys.argv[1]))["companions_revision"])' "$WORK/updater-report.json")"
           "$PYTHON" -B -m updater.release --store "$STORE" --no-verify-blobs \

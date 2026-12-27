@@ -18,6 +18,7 @@ CLI:
   python -B -m updater.story_pack backfill --pool-dir <pool> [--regions tw,jp] [--adv-id 10000] [--sync-meta]
   python -B -m updater.story_pack verify --pool-dir <pool> [--check-bytes] [--allow-pruned-loose]
   python -B -m updater.story_pack repair-stored --pool-dir <pool> [--regions tw,jp] [--apply] [--sync-meta]
+  python -B -m updater.story_pack backfill-lang-files --pool-dir <pool> [--regions tw,jp] [--apply] [--sync-meta]
   python -B -m updater.story_pack prune-loose --pool-dir <pool> [--scope l2d|non-audio] [--apply]
   python -B -m updater.story_pack strip-packs --pool-dir <pool> [--sync-meta]
 """
@@ -40,6 +41,8 @@ from urllib.request import Request, urlopen
 
 if __package__ in (None, ""):  # Direct script invocation support.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from updater.story_assembly import extract_language_files_by_lang  # noqa: E402
 
 from updater.story_pool import (  # noqa: E402
     ASSET_PATH_RE,
@@ -828,6 +831,13 @@ def _iter_media_map_descriptors(media_map: Mapping[str, Any]) -> list[tuple[str,
                 add(f"{label}.{key}", value[key])
 
     add_map("commonMediaFiles", media_map.get("commonMediaFiles"))
+    lang_files_by_lang = media_map.get("languageFilesByLang")
+    if isinstance(lang_files_by_lang, dict):
+        for lang in sorted(lang_files_by_lang):
+            lang_map = lang_files_by_lang[lang]
+            if isinstance(lang_map, dict):
+                for key in sorted(lang_map):
+                    add(f"languageFilesByLang.{lang}.{key}", lang_map[key])
     add_map("stages", media_map.get("stages"))
     base = media_map.get("baseTemplates")
     if isinstance(base, dict):
@@ -1691,6 +1701,13 @@ def _collect_media_map_all_assets(
     for logical_key, desc in _common_media_files(media_map).items():
         add_desc(desc, is_audio_key=isinstance(logical_key, str) and logical_key.startswith("audio/"))
 
+    lang_files_by_lang = media_map.get("languageFilesByLang")
+    if isinstance(lang_files_by_lang, dict):
+        for files_map in lang_files_by_lang.values():
+            if isinstance(files_map, dict):
+                for logical_key, desc in files_map.items():
+                    add_desc(desc, is_audio_key=isinstance(logical_key, str) and logical_key.startswith("audio/"))
+
     prefabs = media_map.get("modelPrefabs")
     if isinstance(prefabs, dict):
         for prefab in prefabs.values():
@@ -2265,6 +2282,230 @@ def repair_stored_lengths(
     return summary
 
 
+def _language_file_wire_locs(
+    story_root: Path,
+    needed_assets: set[str],
+    packs_items: Any,
+    by_rel_cache: dict[str, tuple[Path, PackHeader]],
+) -> dict[str, WireLoc]:
+    """Locate canonical wire bytes for `languageFilesByLang` assets without scanning all packs.
+
+    Only packs listed in THIS story's `packs.items` whose JSON `provides` intersects `needed_assets`
+    (plus model packs when an asset is absent loose) have their header opened. Loose `assets/*`
+    blobs cover everything not mapped to a locally present pack.
+    """
+    locs: dict[str, WireLoc] = {}
+    best_prio: dict[str, int] = {}
+    missing_loose = {
+        a for a in needed_assets if _loose_wire_loc(story_root, a) is None
+    }
+    if isinstance(packs_items, list):
+        for item in packs_items:
+            if not isinstance(item, dict):
+                continue
+            kind = item.get("kind")
+            prio = _PACK_FETCH_PRIORITY.get(kind)
+            rel = item.get("path")
+            if prio is None or not isinstance(rel, str) or not PACK_PATH_RE.fullmatch(rel):
+                continue
+            if not missing_loose and kind != "model":
+                # Everything exists loose; only override loose size when a non-model pack
+                # explicitly advertises the asset via `provides`.
+                provides = item.get("provides")
+                if not (isinstance(provides, list) and any(k in needed_assets for k in provides)):
+                    continue
+            pack_path = story_root / rel
+            if pack_path.is_symlink() or not pack_path.is_file():
+                continue
+            if rel not in by_rel_cache:
+                try:
+                    by_rel_cache[rel] = (pack_path, parse_pack_header(pack_path))
+                except PackError:
+                    continue
+            _pp, header = by_rel_cache[rel]
+            keys = [k for k in header.entries if k in needed_assets] if kind == "model" else [
+                k for k in (item.get("provides") or []) if isinstance(k, str) and k in needed_assets and k in header.entries
+            ]
+            for key in keys:
+                prev_prio = best_prio.get(key)
+                if prev_prio is None or prio >= prev_prio:
+                    locs[key] = (header.entries[key][1], pack_path, header)
+                    best_prio[key] = prio
+
+    for asset in needed_assets:
+        if asset not in locs:
+            loose = _loose_wire_loc(story_root, asset)
+            if loose is not None:
+                locs[asset] = loose
+    return locs
+
+
+def backfill_language_files(
+    pool_dir: str | Path,
+    *,
+    regions: str | Iterable[str] | None = ("tw", "jp"),
+    adv_ids: str | Iterable[str] | None = None,
+    apply: bool = False,
+    sync_meta: bool = False,
+    check_gzip: bool = True,
+) -> dict[str, Any]:
+    """Restore `languageFilesByLang` in media maps from thin manifests without rebuilding `.pack` files.
+
+    Idempotent and dry-run by default (`apply=False`). Reads `internal/manifests/<region>/<advId>.json`,
+    extracts non-dynamic per-language descriptors with the exact `story_assembly` filter, reconciles
+    `.gz` `stored` (and non-`.gz` `size`) against canonical in-pack / loose wire sizes, and deep-verifies
+    CAS SHA-256 + uncompressed `size` for every descriptor whose metadata changed. Existing `packs`
+    objects are never modified and no `.pack` file is created, rebuilt, or deleted. Writes are atomic
+    (`0644` via `atomic_write_bytes`), with optional mirroring to `meta/media-maps/` when `sync_meta=True`.
+    """
+    story_root = _resolve_story_pool_root(pool_dir)
+    if regions is None:
+        region_list: list[str] | None = None
+    else:
+        region_list = [validate_region(r) for r in _parse_csv_list(regions)] or None
+    adv_set = _parse_adv_ids(adv_ids)
+
+    # Enumerate media maps under internal/media-maps for the selected regions.
+    map_paths = _discover_media_map_files(story_root, region_list, adv_set, source="internal")
+    by_rel_cache: dict[str, tuple[Path, PackHeader]] = {}
+    pending_writes: dict[Path, bytes] = {}
+    verified_wire_assets: set[str] = set()
+    missing_assets: set[str] = set()
+
+    media_maps_scanned = 0
+    media_maps_updated = 0
+    missing_manifests = 0
+    language_files_restored = 0
+    descriptors_reconciled = 0
+
+    for (reg, adv_id), mm_path in sorted(map_paths.items()):
+        manifest_path = story_root / "internal" / "manifests" / reg / f"{adv_id}.json"
+        if not manifest_path.is_file() or manifest_path.is_symlink():
+            fallback = story_root / "meta" / "manifests" / reg / f"{adv_id}.json"
+            if fallback.is_file() and not fallback.is_symlink():
+                manifest_path = fallback
+            else:
+                missing_manifests += 1
+                continue
+
+        media_map = _read_json_file(mm_path)
+        if not isinstance(media_map, dict) or media_map.get("format") != MEDIA_MAP_FORMAT:
+            raise PackError(f"invalid media map: {mm_path}")
+        manifest = _read_json_file(manifest_path)
+        if not isinstance(manifest, dict):
+            raise PackError(f"thin manifest must be an object: {manifest_path}")
+        media_maps_scanned += 1
+
+        groups = manifest.get("languages") if isinstance(manifest.get("languages"), dict) else {}
+        lang_files = {
+            lang: group["files"]
+            for lang, group in groups.items()
+            if isinstance(group, dict) and isinstance(group.get("files"), dict)
+        }
+        try:
+            extracted = extract_language_files_by_lang(lang_files, media_map.get("commonMediaFiles"))
+        except StoryPoolError as error:
+            raise PackError(f"{reg}/{adv_id}: cannot extract language files: {error}") from error
+
+        new_doc = copy.deepcopy(media_map)
+        if extracted:
+            new_doc["languageFilesByLang"] = extracted
+        else:
+            new_doc.pop("languageFilesByLang", None)
+
+        lang_section = new_doc.get("languageFilesByLang") or {}
+        pairs: list[tuple[str, dict[str, Any]]] = [
+            (f"languageFilesByLang.{lang}.{key}", desc)
+            for lang in sorted(lang_section)
+            for key, desc in sorted(lang_section[lang].items())
+            if isinstance(desc, dict)
+        ]
+        needed_assets: set[str] = {
+            asset for _label, desc in pairs for asset, _s, _st in _safe_blobs(desc)
+        }
+        packs = media_map.get("packs") if isinstance(media_map.get("packs"), dict) else {}
+        locs = _language_file_wire_locs(story_root, needed_assets, packs.get("items"), by_rel_cache)
+        for asset in needed_assets:
+            if asset not in locs:
+                missing_assets.add(asset)
+        wire_sizes = {asset: loc[0] for asset, loc in locs.items()}
+
+        before_snap = copy.deepcopy(pairs)
+        dc, _changed_assets, _changed_blobs = _reconcile_descs_collect(pairs, wire_sizes, fill_missing=True)
+        # Also align non-`.gz` `size` if drifted from verified wire length so verify_story_packs passes.
+        for _label, desc in pairs:
+            for asset, size, _st in iter_descriptor_blobs(desc):
+                if not asset.endswith(".gz") and size is not None and asset in wire_sizes and size != wire_sizes[asset]:
+                    if "asset" in desc:
+                        desc["size"] = wire_sizes[asset]
+                    else:
+                        for part in desc.get("parts") or []:
+                            if isinstance(part, list) and len(part) >= 3 and part[1] == asset and part[2] != wire_sizes[asset]:
+                                part[2] = wire_sizes[asset]
+                    dc += 1
+                    break
+
+        if dc:
+            descriptors_reconciled += dc
+            changed_assets = set()
+            for (_, d0), (_, d1) in zip(before_snap, pairs):
+                if d0 != d1:
+                    b0 = iter_descriptor_blobs(d0)
+                    b1 = iter_descriptor_blobs(d1)
+                    for (a0, s0, st0), (a1, s1, st1) in zip(b0, b1):
+                        if (a0, s0, st0) != (a1, s1, st1) or len(b0) != len(b1):
+                            changed_assets.add(a1)
+            if check_gzip:
+                for asset in sorted(changed_assets):
+                    if asset in verified_wire_assets or asset not in locs:
+                        continue
+                    wire = _read_wire_at_loc(story_root, asset, locs[asset])
+                    size_hint = next(
+                        (sz for _lbl, d in pairs for a, sz, _st in iter_descriptor_blobs(d) if a == asset and sz is not None),
+                        None,
+                    )
+                    try:
+                        _deep_verify_cas_wire(asset, size_hint, wire)
+                    except PackError as error:
+                        raise PackError(f"{reg}/{adv_id}: {error}") from error
+                    verified_wire_assets.add(asset)
+
+        serialized = _compact_json_bytes(new_doc)
+        internal_bytes = serialized if new_doc != media_map else mm_path.read_bytes()
+        if new_doc != media_map:
+            media_maps_updated += 1
+            language_files_restored += sum(len(files) for files in lang_section.values())
+            pending_writes[mm_path] = internal_bytes
+        if sync_meta:
+            meta_target = story_root / "meta" / "media-maps" / reg / f"{adv_id}.json"
+            existing_meta = meta_target.read_bytes() if meta_target.is_file() and not meta_target.is_symlink() else None
+            if existing_meta != internal_bytes:
+                pending_writes[meta_target] = internal_bytes
+
+    media_map_files_written = 0
+    if apply:
+        for target in sorted(pending_writes, key=str):
+            atomic_write_bytes(target, pending_writes[target])
+            media_map_files_written += 1
+
+    return {
+        "applied": bool(apply),
+        "syncMeta": bool(sync_meta),
+        "checkGzip": bool(check_gzip),
+        "regions": region_list if region_list is not None else "all",
+        "mediaMapsScanned": media_maps_scanned,
+        "mediaMapsUpdated": media_maps_updated,
+        "mediaMapFilesPlanned": len(pending_writes),
+        "mediaMapFilesWritten": media_map_files_written,
+        "languageFilesRestored": language_files_restored,
+        "descriptorsReconciled": descriptors_reconciled,
+        "wireAssetsVerified": len(verified_wire_assets),
+        "missingAssets": len(missing_assets),
+        "missingAssetPaths": sorted(missing_assets),
+        "missingManifests": missing_manifests,
+    }
+
+
 def strip_story_packs(
     pool_dir: str | Path,
     *,
@@ -2353,6 +2594,15 @@ def _build_arg_parser() -> argparse.ArgumentParser:
                        help="Still prune assets not referenced by any unpacked story")
     prune.add_argument("--apply", action="store_true", help="Actually unlink eligible loose files (default is dry-run)")
 
+    backfill_lang = sub.add_parser(
+        "backfill-lang-files", parents=[common],
+        help="Restore languageFilesByLang from thin manifests without rebuilding .pack files",
+    )
+    backfill_lang.add_argument("--apply", action="store_true", help="Write media maps (default: dry-run)")
+    backfill_lang.add_argument("--sync-meta", action="store_true", help="Also mirror to public meta/media-maps/")
+    backfill_lang.add_argument("--no-check-gzip", dest="check_gzip", action="store_false", default=True,
+                              help="Skip deep CAS SHA-256 + uncompressed size check on changed blobs")
+
     strip = sub.add_parser("strip-packs", parents=[common], help="Rollback: remove 'packs' from media maps")
     strip.add_argument("--sync-meta", action="store_true", help="Also sync public meta copies")
 
@@ -2397,6 +2647,15 @@ def main(argv: list[str] | None = None) -> int:
                 verify_packs=not args.skip_pack_sha,
                 apply=args.apply,
                 allow_unpacked_stories=args.allow_unpacked_stories,
+            )
+        elif args.command == "backfill-lang-files":
+            summary = backfill_language_files(
+                args.pool_dir,
+                regions=args.regions,
+                adv_ids=args.adv_id,
+                apply=args.apply,
+                sync_meta=args.sync_meta,
+                check_gzip=args.check_gzip,
             )
         else:
             summary = strip_story_packs(
