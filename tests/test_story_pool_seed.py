@@ -728,6 +728,73 @@ class StoryPoolExitAndScopeTests(unittest.TestCase):
         self.assertNotIn('[ "$status" -le 1 ]', raw)
         self.assertIn('if [ "$status" -ne 0 ] && [ "$status" -ne 1 ]; then exit "$status"; fi', raw)
 
+    def test_release_story_specs_skips_tw_covered_jp_by_default(self):
+        from contextlib import contextmanager
+        from updater.story_pool_producer import release_story_specs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            master = base / "master"
+            apk = base / "apk"
+            pool = base / "pool"
+            site = base / "site"
+            master.mkdir()
+            apk.mkdir()
+            (site / "jp").mkdir(parents=True)
+            (site / "stories.json").write_text(json.dumps({
+                "stories": [{"advId": 10000, "asset": "a"}, {"advId": 10002, "asset": "b"}],
+            }), encoding="utf-8")
+            (site / "jp" / "stories.json").write_text(json.dumps({
+                "stories": [{"advId": 10000, "asset": "a"}, {"advId": 11999, "asset": "jp_only"}],
+            }), encoding="utf-8")
+            tw_meta = pool / "story-pool" / "internal"
+            tw_meta.mkdir(parents=True)
+            (tw_meta / "pool-ready-tw.json").write_text(json.dumps({
+                "format": "moenotes.story-index-lite/1", "region": "tw", "count": 2,
+                "stories": [{"advId": 10000}, {"advId": 10001}],
+            }), encoding="utf-8")
+            calls = []
+
+            class FakeSource:
+                def plan_catalog(self, *_args, **_kwargs):
+                    pass
+
+                def build_stories(self, **kwargs):
+                    calls.append(kwargs)
+                    return {"path": str(site), "story_failures": []}
+
+            @contextmanager
+            def fake_opener(_assembly, _config):
+                yield FakeSource()
+
+            # JP-only run with max_stories=0 still skips TW-covered advIds up front and in emitted specs.
+            with release_story_specs(
+                pool, ["jp"], max_stories=0, master_root=master, apk_data=apk,
+                assembly="MoenotesAssets.dll", config="c.toml", source_opener=fake_opener,
+            ) as specs:
+                self.assertEqual([(s["region"], s["advId"]) for s in specs], [("jp", 11999)])
+            self.assertEqual(calls[-1]["story_skip_ids"], [10000, 10001])
+
+            # Multi-region tw,jp run keeps TW specs and filters TW-covered IDs only from JP specs.
+            with release_story_specs(
+                pool, ["tw", "jp"], max_stories=0, master_root=master, apk_data=apk,
+                assembly="MoenotesAssets.dll", config="c.toml", source_opener=fake_opener,
+            ) as specs:
+                self.assertEqual(
+                    [(s["region"], s["advId"]) for s in specs],
+                    [("tw", 10000), ("tw", 10002), ("jp", 11999)],
+                )
+            self.assertIsNone(calls[-1]["story_skip_ids"])
+
+            # Opt-out flag preserves duplicate JP episodes when explicitly requested.
+            with release_story_specs(
+                pool, ["jp"], max_stories=0, master_root=master, apk_data=apk,
+                assembly="MoenotesAssets.dll", config="c.toml", source_opener=fake_opener,
+                skip_tw_covered_jp=False,
+            ) as specs:
+                self.assertEqual([(s["region"], s["advId"]) for s in specs], [("jp", 10000), ("jp", 11999)])
+            self.assertIsNone(calls[-1]["story_skip_ids"])
+
 
 
 from updater.story_pool import StoryPoolIngester as StoryPoolIngester  # noqa: E402
