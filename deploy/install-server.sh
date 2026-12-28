@@ -47,10 +47,11 @@ else
 fi
 passwd -l "$user" >/dev/null 2>&1 || true
 
-install -d -o root -g root -m 0755 "$root" "$root/versions"
+install -d -o root -g root -m 0755 "$root"
 install -d -o root -g "$group" -m 2770 "$root/incoming"
 install -d -o root -g "$group" -m 2775 "$root/pool" "$root/pool/story-pool" "$root/pool/story-pool/assets" "$root/pool/story-pool/packs" "$root/pool/story-pool/models" "$root/pool/story-pool/meta" "$root/pool/music"
 install -d -o root -g "$group" -m 2770 "$root/pool/internal" "$root/pool/story-pool/internal"
+install -d -o "$user" -g "$group" -m 2775 "$root/store-cache"
 install -d -o root -g root -m 0755 "$libexec"
 install -o root -g root -m 0644 "$repo_root/deploy/protocol.py" "$libexec/protocol.py"
 install -o root -g root -m 0644 "$repo_root/deploy/remote.py" "$libexec/remote.py"

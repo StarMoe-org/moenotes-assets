@@ -12,7 +12,10 @@
 
 `--scope` 默认值为 `jackets`。`--scope all` 合并 `jackets`、`scores` 和五个规范来源 Catalog 中所有可转换的通用资源；曲绘和谱面键由专用管线负责，不重复导出。每个唯一 Catalog 键都会进入已发布、专用管线委派或按原因跳过的清单；未映射的 C# 支持类型会阻断构建。普通组卡统计还需 `--deck`，激奏适性还需 `--gekisou-aptitude`。`--stats-cache` 指定模型本地缓存，与发布存储中的检查点分开管理。
 
-CNB 发布使用 `--skip-stories`：已识别的剧情专属资源记为 `story_deferred`，不转码；仍构建普通音视频、3D 谱面、Live2D 和歌曲页。通用资源的缓存未命中项每批最多 8 个，由同一个 C# 进程按 worker、下载和临时空间预算并行处理。单语构建可在独立存储用 `--scope all --language zh-cn --skip-stories --skip-player --replay --verify`，不构建五语播放器，也不切换对外发布指针。
+[GitHub Actions 静态发布](../.github/workflows/release-assets.yml)使用 `--skip-stories`：已识别的剧情专属资源记为 `story_deferred`，不转码；仍构建普通音视频、3D 谱面、Live2D 和歌曲页。通用资源的缓存未命中项每批最多 8 个，由同一个 C# 进程按 worker、下载和临时空间预算并行处理。单语构建可在独立存储用 `--scope all --language zh-cn --skip-stories --skip-player --replay --verify`，不构建五语播放器，也不切换对外发布指针。
+
+生产发布只允许一个写入方。一次 `pull-meta` 后按语言构建，最后统一 `push`，不再逐语言远程保存进度。内部不可变集合清单及根版本仍用于构建，不能据此推断线上保留站点快照。归档按两个固定文件轮换，旧单槽指针仍可读取；写入新版前必须停用旧读写端。`skip_publish` 仅更新缓存。预检命中时不全量扫描硬链接；缺链时用 `force_repair`。线上 `current/` 逐文件原子替换，不提供整站原子切换或历史回滚。发生中断时保留 `incoming/` 和 `.publish-pending.json`，重跑完成前滚；详见[部署说明](../README.md#static-release-deployment)。
+
 
 | 资源或场景 | 已有实现 | 距离统一发布还缺什么 |
 | --- | --- | --- |

@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from deploy import remote
+from deploy.protocol import read_current
 from updater.publication import digest
 
 
@@ -74,6 +75,173 @@ class PublishDeltaShortPathTests(unittest.TestCase):
         self.assertEqual(third["generation"], 2)
         self.assertFalse((root / "versions").exists())
         self.assertEqual((root / "current" / "index.json").read_bytes(), index + b" ")
+
+    def test_companions_build_json_is_preserved_and_outer_marker_is_root_site_build(self):
+        base = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        root, store_cache, rel_blob = self.make_server(base)
+        companion = b'{"format":"moenotes.player-build/1"}'
+        companion_sha = digest(companion)
+        rel_companion = f"store/{companion_sha[:2]}/{companion_sha}.json"
+        write(store_cache, rel_companion, companion)
+        links = {
+            "versions/v1/build.json": rel_companion,
+            "versions/v1/zh-Hans/Image/a.png": rel_blob,
+        }
+        index = b'{"format":"moenotes.site/1"}'
+        build = b'{"format":"moenotes.site/1","siteRoot":"versions/v1"}'
+
+        self.stage(root, "1" * 32, build, links, index)
+        first = remote.publish_delta(self.args(root, store_cache, "1" * 32))
+        self.assertTrue(first["published"])
+        current_build = root / "current" / "build.json"
+        self.assertEqual(current_build.read_bytes(), companion)
+        self.assertEqual(current_build.stat().st_ino, (store_cache / rel_companion).stat().st_ino)
+        self.assertEqual((root / "site-build.json").read_bytes(), build)
+
+        self.stage(root, "2" * 32, build, links, index)
+        second = remote.publish_delta(self.args(root, store_cache, "2" * 32))
+        self.assertFalse(second["published"])
+        self.assertTrue(second["unchanged"])
+        self.assertEqual(current_build.read_bytes(), companion)
+        self.assertEqual(current_build.stat().st_ino, (store_cache / rel_companion).stat().st_ino)
+        self.assertEqual((root / "site-build.json").read_bytes(), build)
+
+    def test_publish_state_lives_at_root_and_legacy_state_is_migrated(self):
+        base = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        root, store_cache, rel_blob = self.make_server(base)
+        links = {"versions/v1/zh-Hans/Image/a.png": rel_blob}
+        index = b'{"format":"moenotes.site/1"}'
+        build = b'{"format":"moenotes.site/1","siteRoot":"versions/v1"}'
+
+        self.stage(root, "1" * 32, build, links, index)
+        first = remote.publish_delta(self.args(root, store_cache, "1" * 32))
+        self.assertTrue(first["published"])
+        state_path = root / ".publish-state.json"
+        legacy_path = root / "current" / ".publish-state.json"
+        self.assertTrue(state_path.is_file())
+        self.assertFalse(legacy_path.exists())
+        self.assertIn("fingerprint", json.loads(state_path.read_bytes()))
+
+        state_path.replace(legacy_path)
+        self.assertFalse(state_path.exists())
+        self.assertTrue(legacy_path.is_file())
+
+        self.stage(root, "2" * 32, build, links, index)
+        second = remote.publish_delta(self.args(root, store_cache, "2" * 32))
+        self.assertFalse(second["published"])
+        self.assertTrue(second["unchanged"])
+        self.assertEqual(second["generation"], first["generation"])
+        self.assertTrue(state_path.is_file())
+        self.assertFalse(legacy_path.exists())
+
+    def test_fast_path_unchanged_does_not_stat_store_cache_or_rewrite_state(self):
+        base = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        root, store_cache, rel_blob = self.make_server(base)
+        links = {"versions/v1/zh-Hans/Image/a.png": rel_blob}
+        index = b'{"format":"moenotes.site/1"}'
+        build = b'{"format":"moenotes.site/1","siteRoot":"versions/v1"}'
+
+        self.stage(root, "1" * 32, build, links, index)
+        first = remote.publish_delta(self.args(root, store_cache, "1" * 32))
+        self.assertTrue(first["published"])
+        state_path = root / ".publish-state.json"
+        state_before = state_path.stat()
+
+        self.stage(root, "2" * 32, build, links, index)
+        lstat_paths = []
+        real_lstat = os.lstat
+
+        def tracking_lstat(path, *args, **kwargs):
+            lstat_paths.append(Path(path))
+            return real_lstat(path, *args, **kwargs)
+
+        with patch.object(remote.os, "lstat", side_effect=tracking_lstat), \
+                patch.object(remote, "_atomic_write") as atomic_write:
+            second = remote.publish_delta(self.args(root, store_cache, "2" * 32))
+        self.assertFalse(second["published"])
+        self.assertTrue(second["unchanged"])
+        self.assertEqual(second["unchanged_files"], len(links))
+        self.assertFalse(atomic_write.called)
+        store_root = store_cache.resolve()
+        for path in lstat_paths:
+            self.assertFalse(path.resolve().is_relative_to(store_root),
+                             f"fast path unexpectedly stat'ed store-cache blob: {path}")
+        state_after = state_path.stat()
+        self.assertEqual(state_after.st_ino, state_before.st_ino)
+        self.assertEqual(state_after.st_mtime_ns, state_before.st_mtime_ns)
+
+    def test_retry_after_state_commit_and_force_missing_link_repair(self):
+        root, store, blob = self.make_server(Path(self.enterContext(tempfile.TemporaryDirectory())))
+        build = b'{"siteRoot":"versions/v1"}'
+        links = {"versions/v1/image.png": blob}
+        self.stage(root, "1" * 32, build, links, b"one")
+        remote.publish_delta(self.args(root, store, "1" * 32))
+        self.stage(root, "2" * 32, build, links, b"two")
+        args = self.args(root, store, "2" * 32)
+        write_atomic = remote._atomic_write
+
+        def interrupt(path, data):
+            if path.name == "current.json":
+                raise OSError("interrupted")
+            write_atomic(path, data)
+
+        with patch.object(remote, "_atomic_write", side_effect=interrupt), self.assertRaises(OSError):
+            remote.publish_delta(args)
+        self.assertTrue(remote.status(args)["pending"])
+        self.assertEqual(remote.publish_delta(args)["generation"], 2)
+        self.assertFalse((root / ".publish-pending.json").exists())
+        args.revision = read_current(root)["revision"]
+        self.assertTrue(remote.check_delta(args)["unchanged"])
+        target = root / "current/image.png"
+        target.unlink()
+        self.stage(root, args.revision, build, links, b"two")
+        args.command = "repair-delta"
+        self.assertEqual(remote.publish_delta(args)["linked_files"], 1)
+        self.assertTrue(target.samefile(store / blob))
+
+    def test_current_pointer_manifest_and_totals_match_live_files(self):
+        base = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        root, store_cache, rel_blob = self.make_server(base)
+        payload2 = b"abc"
+        payload2_sha = digest(payload2)
+        rel_blob2 = f"store/{payload2_sha[:2]}/{payload2_sha}.json"
+        write(store_cache, rel_blob2, payload2)
+        links = {
+            "versions/v1/zh-Hans/Image/a.png": rel_blob,
+            "versions/v1/zh-Hant/Image/a.png": rel_blob,
+            "versions/v1/build.json": rel_blob2,
+        }
+        index = b'{"format":"moenotes.site/1","files":{}}'
+        build = b'{"format":"moenotes.site/1","siteRoot":"versions/v1"}'
+
+        self.stage(root, "1" * 32, build, links, index)
+        remote.publish_delta(self.args(root, store_cache, "1" * 32))
+        pointer = read_current(root)
+        self.assertEqual(pointer["manifest_path"], "current/index.json")
+        manifest_file = root / pointer["manifest_path"]
+        self.assertEqual(manifest_file.read_bytes(), index)
+        self.assertEqual(pointer["manifest_sha256"], digest(manifest_file.read_bytes()))
+        expected_total = len(b"png-bytes") * 2 + len(payload2) + len(index)
+        self.assertEqual(pointer["total_bytes"], expected_total)
+
+    def test_current_pointer_uses_site_build_manifest_without_index(self):
+        base = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        root, store_cache, rel_blob = self.make_server(base)
+        links = {"versions/v1/zh-Hans/Image/a.png": rel_blob}
+        build = b'{"format":"moenotes.site/1","siteRoot":"versions/v1"}'
+        staging = root / "incoming" / ("1" * 32)
+        staging.mkdir(parents=True)
+        (staging / "build.json").write_bytes(build)
+        (staging / "links.json").write_text(
+            json.dumps({"format": "moenotes.site-links/1", "links": links}), encoding="utf-8")
+
+        remote.publish_delta(self.args(root, store_cache, "1" * 32))
+        pointer = read_current(root)
+        self.assertEqual(pointer["manifest_path"], "site-build.json")
+        manifest_file = root / pointer["manifest_path"]
+        self.assertEqual(manifest_file.read_bytes(), build)
+        self.assertEqual(pointer["manifest_sha256"], digest(build))
+        self.assertEqual(pointer["total_bytes"], len(b"png-bytes"))
 
 
 class SetTreePermissionTests(unittest.TestCase):

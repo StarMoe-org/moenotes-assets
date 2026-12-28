@@ -79,6 +79,7 @@ class LocalStore:
             with NamedTemporaryFile(dir=path.parent, prefix=".tmp-", delete_on_close=False) as tmp:
                 tmp.write(data)
                 tmp.close()
+                os.chmod(tmp.name, 0o644)
                 os.replace(tmp.name, path)
 
 

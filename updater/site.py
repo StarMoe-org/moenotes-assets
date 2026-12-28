@@ -422,6 +422,7 @@ def publish(store, output, *, player=None, link_manifest=False, omit_index_hashe
                             files_sha256=digest(encode(hashes)), **extra))
     else:
         index = encode(dict(format=FORMAT, root=root, music=music, servers=servers, files=hashes, **extra))
+    # Transport prefix only for link manifests; the live publisher strips siteRoot.
     directory = f"versions/{digest(index)}"
     links = {}
     for name, ref in paths.items():

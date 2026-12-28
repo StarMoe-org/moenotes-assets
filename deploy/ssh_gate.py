@@ -14,8 +14,8 @@ POOL_ROOT = "/mnt/storage/moenotes-assets/pool"
 RSYNC_PATH = "/usr/local/libexec/moenotes-assets/rrsync"
 PUBLISHER = "/usr/local/sbin/moenotes-assets-publish"
 SUDO = "/usr/bin/sudo"
-_REVISION = re.compile(r"publish ([0-9a-f]{64})")
-_DELTA = re.compile(r"publish-delta ([0-9a-f]{16,64}) ([A-Za-z0-9_.:/-]{1,128})")
+_CHECK = re.compile(r"check-delta ([0-9a-f]{64})")
+_DELTA = re.compile(r"(publish-delta|repair-delta) ([0-9a-f]{64}) ([A-Za-z0-9_.:/-]{1,128})")
 
 
 def _exec_rrsync(mode: list[str], root: str, rewritten_command: str | None = None) -> int:
@@ -39,15 +39,14 @@ def main() -> int:
         return _exec_rrsync(["-ro"], POOL_ROOT, "rsync" + original[len("pool-pull"):])
     if original.startswith("pool-push --server ") and " --sender " not in original:
         return _exec_rrsync(["-wo", "-no-del"], POOL_ROOT, "rsync" + original[len("pool-push"):])
-    match = _REVISION.fullmatch(original)
+    match = _CHECK.fullmatch(original)
     if match:
-        os.execv(SUDO, [SUDO, "-n", PUBLISHER, "publish", match.group(1),
-                        "--upload-owner", "moenotes-assets-deploy", "--upload-group", "moenotes-assets-upload",
-                        "--serve-group", "www-data"])
+        os.execv(SUDO, [SUDO, "-n", PUBLISHER, "check-delta", match.group(1)])
+        return 126
     delta = _DELTA.fullmatch(original)
     if delta:
-        os.execv(SUDO, [SUDO, "-n", PUBLISHER, "publish-delta", delta.group(1),
-                        "--source", delta.group(2),
+        os.execv(SUDO, [SUDO, "-n", PUBLISHER, delta.group(1), delta.group(2),
+                        "--source", delta.group(3),
                         "--upload-owner", "moenotes-assets-deploy", "--upload-group", "moenotes-assets-upload",
                         "--serve-group", "www-data"])
     print("unsupported deployment command", file=sys.stderr)

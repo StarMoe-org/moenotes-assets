@@ -118,9 +118,9 @@ class MultiCompanionTests(unittest.TestCase):
             upload_owner=None, upload_group=None, serve_group=None))
         self.assertTrue(result["published"])
         self.assertGreaterEqual(result["linked_files"], len(companion_links))
-        version = server / "versions" / result["revision"]
+        version = server / "current"
         for name, target in companion_links.items():
-            published = version.joinpath(*name.split("/"))
+            published = version.joinpath(*name.split("/")[2:])
             original = store_cache.joinpath(*target.split("/"))
             self.assertEqual(published.read_bytes(), original.read_bytes())
             self.assertEqual(published.stat().st_ino, original.stat().st_ino)

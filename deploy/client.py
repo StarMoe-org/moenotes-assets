@@ -17,7 +17,7 @@ class DeployError(RuntimeError):
     """A local or remote deployment step failed."""
 
 
-DEFAULT_MAX_FILES = 500_000
+DEFAULT_MAX_FILES = 2_000_000
 DEFAULT_MAX_BYTES = 300 * 1024 * 1024 * 1024
 
 
@@ -75,44 +75,6 @@ def prepare(args: argparse.Namespace) -> dict:
     return summary
 
 
-def publish(args: argparse.Namespace) -> dict:
-    if shutil.which("rsync") is None:
-        raise DeployError("rsync is required for resumable deployment")
-    if shutil.which("ssh") is None:
-        raise DeployError("ssh is required for remote deployment")
-    if args.remote_root.rstrip("/") != "/mnt/storage/moenotes-assets":
-        raise DeployError("remote root differs from the restricted server configuration")
-    summary = prepare(args)
-    revision = _revision(summary["revision"])
-    if args.known_hosts and args.known_hosts.is_file():
-        from .store_cache import normalize_known_hosts
-        normalize_known_hosts(args.known_hosts, args.host)
-    ssh = _ssh_base(args)
-    rsync = [
-        "rsync",
-        "-rltp",
-        "-z",
-        "-c",
-        "--partial",
-        "--append",
-        "--info=progress2",
-        "-e",
-        " ".join(shlex.quote(part) for part in ssh[:-1]),
-        str(args.input.resolve()) + os.sep,
-        f"{ssh[-1]}:{revision}/",
-    ]
-    _run(rsync)
-    remote = ssh + [f"publish {revision}"]
-    result = _run(remote, quiet=True)
-    try:
-        report = json.loads(result.stdout)
-    except json.JSONDecodeError as error:
-        raise DeployError("remote publisher returned invalid JSON") from error
-    if report.get("revision") != revision:
-        raise DeployError("remote publisher returned a different revision")
-    return {"local": summary, "remote": report}
-
-
 def publish_delta(args: argparse.Namespace) -> dict:
     if shutil.which("rsync") is None:
         raise DeployError("rsync is required for delta deployment")
@@ -129,9 +91,17 @@ def publish_delta(args: argparse.Namespace) -> dict:
     if args.known_hosts and args.known_hosts.is_file():
         from .store_cache import normalize_known_hosts
         normalize_known_hosts(args.known_hosts, args.host)
-    import hashlib
-    staging_id = hashlib.sha256(links_file.read_bytes() + (source_dir / "build.json").read_bytes()).hexdigest()[:32]
+    from .protocol import _safe_path, delta_digest
+    build = (source_dir / "build.json").read_bytes()
+    site = source_dir / _safe_path(json.loads(build)["siteRoot"])
+    metadata = {p.relative_to(site).as_posix(): p.read_bytes() for p in site.rglob("*") if p.is_file()}
+    staging_id = delta_digest(build, links_file.read_bytes(), metadata)
     ssh = _ssh_base(args)
+    if not getattr(args, "force_repair", False):
+        check = _run(ssh + [f"check-delta {staging_id}"], quiet=True)
+        report = json.loads(check.stdout)
+        if report.get("unchanged") is True and report.get("revision") == staging_id:
+            return {"staging_id": staging_id, "remote": report}
     # rrsync -wo confines uploads to UPLOAD_ROOT (incoming/), so --link-dest pointing at versions/ would be rejected.
     # Use wire compression (-z, allowed by rrsync) plus server-side reuse of unchanged non-link files in remote.py.
     rsync = [
@@ -147,7 +117,8 @@ def publish_delta(args: argparse.Namespace) -> dict:
         f"{ssh[-1]}:{staging_id}/",
     ]
     _run(rsync)
-    remote_cmd = ssh + [f"publish-delta {staging_id} {args.source}"]
+    action = "repair-delta" if getattr(args, "force_repair", False) else "publish-delta"
+    remote_cmd = ssh + [f"{action} {staging_id} {args.source}"]
     result = _run(remote_cmd, quiet=True)
     try:
         report = json.loads(result.stdout)
@@ -184,7 +155,7 @@ def publish_local(args: argparse.Namespace) -> dict:
 def parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("prepare", "publish", "publish-delta", "publish-local"):
+    for name in ("prepare", "publish-delta", "publish-local"):
         command = sub.add_parser(name)
         command.add_argument("--input", type=Path, required=True, help="combined site directory")
         command.add_argument("--source", default="combined")
@@ -194,9 +165,10 @@ def parser() -> argparse.ArgumentParser:
         command.add_argument("--keep", type=int, default=3)
         if name == "publish-local":
             command.add_argument("--remote-root", required=True, type=Path)
-        elif name in ("publish", "publish-delta"):
+        elif name == "publish-delta":
             command.add_argument("--remote-root", default="/mnt/storage/moenotes-assets", help="Expected server-side deployment root")
-        if name in ("publish", "publish-delta"):
+        if name == "publish-delta":
+            command.add_argument("--force-repair", action="store_true", help="Skip preflight and reconcile every link")
             command.add_argument("--host", required=True)
             command.add_argument("--user", default="moenotes-assets-deploy")
             command.add_argument("--port", type=int, default=22)
@@ -211,8 +183,6 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "prepare":
             result = prepare(args)
-        elif args.command == "publish":
-            result = publish(args)
         elif args.command == "publish-delta":
             result = publish_delta(args)
         else:

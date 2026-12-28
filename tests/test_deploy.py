@@ -209,28 +209,8 @@ class RemotePublicationTests(unittest.TestCase):
         current = read_current(self.root)
         self.assertFalse((self.root / current["version_path"] / ".storage.lock").exists())
 
-    def test_runner_upload_uses_resume_and_pinned_ssh(self):
-        ssh_calls = []
-        with patch.object(client.shutil, "which", return_value="/usr/bin/tool"), \
-             patch.object(client, "_run", side_effect=lambda command, quiet=False: ssh_calls.append((command, quiet)) or
-                          type("Result", (), {"stdout": json.dumps({"revision": self.summary["revision"], "published": True})})()):
-            result = client.publish(argparse.Namespace(
-                input=self.source, source="test", entrypoint="build.json", max_files=10, max_bytes=1024, keep=3,
-                remote_root="/mnt/storage/moenotes-assets", host="asset.example", user="deploy", port=22,
-                identity=Path("deploy.key"), known_hosts=Path("known_hosts"), ssh_option=[]
-            ))
-        rsync_command, remote_command = [item[0] for item in ssh_calls]
-        self.assertIn("--partial", rsync_command)
-        self.assertIn("--append", rsync_command)
-        self.assertIn("-c", rsync_command)
-        self.assertNotIn("--append-verify", rsync_command)
-        self.assertNotIn("--archive", rsync_command)
-        self.assertNotIn("--delay-updates", rsync_command)
-        self.assertNotIn("--delete", rsync_command)
-        self.assertIn("UserKnownHostsFile=known_hosts", rsync_command[rsync_command.index("-e") + 1])
-        self.assertEqual(remote_command[-1], f"publish {self.summary['revision']}")
-        self.assertEqual(result["remote"]["revision"], self.summary["revision"])
-
+    def test_snapshot_upload_disabled(self):
+        self.assertFalse(hasattr(client, "publish"))
 
 
 class StepFiveRsyncAndNginxTests(unittest.TestCase):
@@ -253,7 +233,8 @@ class StepFiveRsyncAndNginxTests(unittest.TestCase):
                     host="asset.example", user="deploy", port=22,
                     identity=Path("deploy.key"), known_hosts=Path("known_hosts"), ssh_option=[],
                 ))
-            rsync_cmd = calls[0]
+            self.assertTrue(calls[0][-1].startswith("check-delta "))
+            rsync_cmd = calls[1]
             self.assertIn("-z", rsync_cmd)
             self.assertIn("-c", rsync_cmd)
             self.assertFalse(any(arg == "--link-dest" or arg.startswith("--link-dest=") for arg in rsync_cmd))
@@ -598,4 +579,43 @@ class LivePublishDeltaTests(unittest.TestCase):
         self.assertFalse((self.root / "current" / "a" / "1.mp4").exists())
         self.assertFalse((self.root / "current" / "a").exists())
         self.assertEqual(r3["removed"], 1)
+
+
+class StageOneDeploymentContractTests(unittest.TestCase):
+    REPO_ROOT = Path(__file__).resolve().parent.parent
+
+    def test_default_max_files_is_two_million_in_remote_and_client(self):
+        self.assertEqual(remote.DEFAULT_MAX_FILES, 2_000_000)
+        self.assertEqual(client.DEFAULT_MAX_FILES, 2_000_000)
+
+    def test_sudoers_allows_publish_delta_with_expected_arguments(self):
+        sudoers = (self.REPO_ROOT / "deploy" / "moenotes-assets.sudoers").read_text(encoding="utf-8")
+        self.assertIn(
+            "moenotes-assets-deploy ALL=(root) NOPASSWD: /usr/local/sbin/moenotes-assets-publish "
+            "publish-delta * --source * --upload-owner moenotes-assets-deploy "
+            "--upload-group moenotes-assets-upload --serve-group www-data",
+            sudoers,
+        )
+
+    def test_install_server_creates_store_cache_directory(self):
+        script = (self.REPO_ROOT / "deploy" / "install-server.sh").read_text(encoding="utf-8")
+        lines = [line.strip() for line in script.splitlines()]
+        self.assertIn('install -d -o "$user" -g "$group" -m 2775 "$root/store-cache"', lines)
+
+    def test_read_current_validates_live_manifest_path(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            pointer = {
+                "format": "moenotes.static-current/1",
+                "revision": "a" * 64,
+                "generation": 1,
+                "version_path": "current",
+                "manifest_path": "../escape.json",
+                "manifest_sha256": "b" * 64,
+                "file_count": 1,
+                "total_bytes": 1,
+            }
+            (root / CURRENT_NAME).write_text(json.dumps(pointer), encoding="utf-8")
+            with self.assertRaises(ManifestError):
+                read_current(root)
 

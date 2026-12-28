@@ -1,5 +1,6 @@
 import io
 import multiprocessing
+import os
 import tempfile
 import unittest
 from concurrent.futures import ProcessPoolExecutor
@@ -72,6 +73,13 @@ class LocalStoreTests(unittest.TestCase):
             self.store.write(KEY, b"after", original[1])
         self.assertEqual(self.store.read(KEY), original)
         self.assertEqual(list((self.root / KEY).parent.iterdir()), [self.root / KEY])
+
+    @unittest.skipIf(os.name == "nt", "POSIX file mode")
+    def test_write_sets_world_readable_file_mode(self):
+        self.store.write(KEY, b"data")
+        self.assertEqual((self.root / KEY).stat().st_mode & 0o777, 0o644)
+        self.store.write(KEY, b"updated")
+        self.assertEqual((self.root / KEY).stat().st_mode & 0o777, 0o644)
 
     def test_no_links(self):
         outside = self.root.parent / "outside"

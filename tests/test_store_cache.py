@@ -94,14 +94,14 @@ class StoreCacheRecognitionTests(unittest.TestCase):
                                       identity=Path("identity"), known_hosts=Path("known_hosts"),
                                       include_recognition_thumbs=include)
 
-        with patch.object(store_cache, "_run", fake_run):
+        with patch.object(store_cache, "_run", fake_run), patch.object(store_cache, "_rsync_file_run", return_value=False):
             store_cache.pull_meta(args(False))
         self.assertEqual(len(commands), 1)
         self.assertFalse(any("--files-from=" in item for item in commands[0]))
 
         commands.clear()
         file_lists.clear()
-        with patch.object(store_cache, "_run", fake_run):
+        with patch.object(store_cache, "_run", fake_run), patch.object(store_cache, "_rsync_file_run", return_value=False):
             store_cache.pull_meta(args(True))
         self.assertEqual(len(commands), 2)
         self.assertEqual(file_lists, [expected])
@@ -222,6 +222,232 @@ class StoreCacheRecognitionTests(unittest.TestCase):
         restored = (dest_root / "state" / "asset" / f"{sha}.json").read_bytes()
         self.assertEqual(json.loads(restored)["record"], record)
         self.assertTrue((dest_root / "state" / "player-build-fingerprint.json").is_file())
+
+    def test_ssh_cmd_sets_server_alive_options(self):
+        args = argparse.Namespace(identity=Path("identity"), known_hosts=Path("known_hosts"), port=22)
+        command = store_cache._ssh_cmd(args)
+        self.assertIn("ServerAliveInterval=30", command)
+        self.assertIn("ServerAliveCountMax=6", command)
+
+    def test_build_state_archive_is_deterministic_across_paths_and_mtimes(self):
+        write(self.root, f"state/asset/{'a' * 64}.json", b'{"identity":"' + b"a" * 64 + b'"}')
+        write(self.root, "state/player-build-fingerprint.json", b'{"format":"moenotes.player-fingerprint/1"}')
+        base = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        first = base / "first-name.tar.gz"
+        second_dir = base / "nested" / "other"
+        second_dir.mkdir(parents=True)
+        second = second_dir / "second-name.tar.gz"
+        first_sha, first_size = store_cache._build_state_archive(self.root, first)
+        for path in (self.root / "state").rglob("*"):
+            if path.is_file():
+                os.utime(path, (1_000_000_000, 1_000_000_000))
+        second_sha, second_size = store_cache._build_state_archive(self.root, second)
+        self.assertEqual(first.read_bytes(), second.read_bytes())
+        self.assertEqual((first_sha, first_size), (second_sha, second_size))
+
+    def test_push_state_archive_skips_unchanged_download_and_upload(self):
+        write(self.root, f"state/asset/{'a' * 64}.json", b'{"identity":"' + b"a" * 64 + b'"}')
+        write(self.root, "state/player-build-fingerprint.json", b'{"format":"moenotes.player-fingerprint/1"}')
+        expected = Path(self.enterContext(tempfile.TemporaryDirectory())) / "expected.tar.gz"
+        sha, size = store_cache._build_state_archive(self.root, expected)
+        remote = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (remote / "state-archive.json").write_text(
+            json.dumps({"sha256": sha, "bytes": size}) + "\n", encoding="utf-8")
+        tracker = self.root / "tmp" / ".last-state-archive-sha256"
+        tracker.parent.mkdir(parents=True, exist_ok=True)
+        tracker.write_text(sha + "\n", encoding="utf-8")
+        args = argparse.Namespace(command="push", store=self.root, host="example.test",
+                                  user="moenotes-assets-deploy", port=22,
+                                  identity=Path("identity"), known_hosts=Path("known_hosts"))
+        file_runs, runs = [], []
+
+        def fake_file_run(command):
+            file_runs.append(command)
+            if command[-2].endswith("state-archive.json"):
+                Path(command[-1]).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(remote / "state-archive.json", command[-1])
+                return True
+            return False
+
+        with patch.object(store_cache, "_rsync_file_run", fake_file_run), \
+             patch.object(store_cache, "_run", runs.append):
+            store_cache._push_state_archive(self.root, args, "ssh")
+        self.assertEqual(runs, [])
+        self.assertEqual(len(file_runs), 1)
+        self.assertIn("state-archive.json", file_runs[0][-2])
+        self.assertEqual(tracker.read_text(encoding="utf-8").strip(), sha)
+
+        # A changed local state uploads archive then pointer without --partial or --chmod.
+        write(self.root, f"state/asset/{'b' * 64}.json", b'{"identity":"' + b"b" * 64 + b'"}')
+        file_runs.clear()
+        with patch.object(store_cache, "_rsync_file_run", fake_file_run), \
+             patch.object(store_cache, "_run", runs.append):
+            store_cache._push_state_archive(self.root, args, "ssh")
+        self.assertEqual(len(runs), 2)
+        arc_cmd, ptr_cmd = runs
+        self.assertTrue(arc_cmd[-1].endswith("state-archive-next.tar.gz"))
+        self.assertTrue(ptr_cmd[-1].endswith("state-archive.json"))
+        for command in runs:
+            self.assertIn("-rltO", command)
+            self.assertNotIn("--partial", command)
+            self.assertNotIn("--chmod", command)
+        self.assertIn("-I", arc_cmd)
+        self.assertIn("-W", arc_cmd)
+        self.assertNotEqual(tracker.read_text(encoding="utf-8").strip(), sha)
+
+    def test_failed_merge_never_advances_published_pointers(self):
+        write(self.root, "published/root/current.json", b"{}")
+        args = argparse.Namespace(store=self.root, host="example.test", user="deploy", port=22,
+                                  identity=Path("key"), known_hosts=Path("hosts"))
+        def fail_archive(cmd):
+            if cmd[-2].endswith("state-archive.json"):
+                Path(cmd[-1]).write_text(json.dumps({"sha256": "a" * 64, "bytes": 10}))
+                return True
+            return False
+        with patch.object(store_cache, "_rsync_file_run", fail_archive), patch.object(store_cache, "_run") as run:
+            with self.assertRaisesRegex(RuntimeError, "cannot merge"):
+                store_cache.push(args)
+            self.assertFalse(any("--include=*/current.json" in c.args[0] for c in run.call_args_list))
+
+    def test_release_workflow_syncs_once_after_language_loop(self):
+        workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/release-assets.yml").read_text(encoding="utf-8")
+        self.assertEqual(workflow.count("deploy.store_cache push"), 1)
+        self.assertGreater(workflow.index("deploy.store_cache push"), workflow.index("done", workflow.index("for lang in")))
+        self.assertLess(workflow.index("deploy.store_cache push"), workflow.index('if [ "$SKIP_PUBLISH"'))
+        self.assertIn("--force-repair", workflow)
+
+    def test_pull_meta_pulls_only_pointer_and_active_versions(self):
+        assets_doc = b'{"active":true}'
+        assets_rev = digest(assets_doc)
+        historical_rev = "3" * 64
+        root_doc = json.dumps({"format": "moenotes.root/1", "collections": {"assets": assets_rev}},
+                              sort_keys=True, separators=(",", ":")).encode()
+        root_rev = digest(root_doc)
+        remote = Path(self.enterContext(tempfile.TemporaryDirectory())) / "remote"
+        write(remote, "published/root/current.json", json.dumps({"revision": root_rev}).encode())
+        write(remote, f"published/root/versions/{root_rev}.json", root_doc)
+        write(remote, "published/assets/current.json", json.dumps({"revision": assets_rev}).encode())
+        write(remote, f"published/assets/versions/{assets_rev}.json", assets_doc)
+        write(remote, f"published/assets/versions/{historical_rev}.json", b'{"old":true}')
+        commands, file_lists = [], []
+
+        def fake_run(command):
+            commands.append(command)
+            files_from = [item for item in command if item.startswith("--files-from=")]
+            if files_from:
+                flist_path = Path(files_from[0].split("=", 1)[1])
+                rels = flist_path.read_text(encoding="utf-8").splitlines()
+                file_lists.append(rels)
+                for rel in rels:
+                    target = self.root / rel
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(remote / rel, target)
+            elif "--include=published/*/current.json" in command:
+                for ptr in remote.glob("published/*/current.json"):
+                    target = self.root / ptr.relative_to(remote)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(ptr, target)
+
+        args = argparse.Namespace(command="pull-meta", store=self.root, host="example.test",
+                                  user="moenotes-assets-deploy", port=22,
+                                  identity=Path("identity"), known_hosts=Path("known_hosts"),
+                                  include_recognition_thumbs=False)
+        with patch.dict("os.environ", {"MOENOTES_STORE_CACHE_NO_ARCHIVE": "1"}), \
+             patch.object(store_cache, "_run", fake_run), \
+             patch.object(store_cache, "_rsync_file_run", lambda cmd: False):
+            store_cache.pull_meta(args)
+        self.assertEqual(len(commands), 3)
+        self.assertNotIn("--include=published/***", commands[0])
+        self.assertIn("--include=published/", commands[0])
+        self.assertIn("--include=published/*/", commands[0])
+        self.assertIn("--include=published/*/current.json", commands[0])
+        self.assertIn("--exclude=*", commands[0])
+        self.assertEqual(file_lists, [[f"published/root/versions/{root_rev}.json"],
+                                      [f"published/assets/versions/{assets_rev}.json"]])
+        self.assertFalse(any(historical_rev in rel for rels in file_lists for rel in rels))
+        self.assertFalse((self.root / f"published/assets/versions/{historical_rev}.json").exists())
+        self.assertTrue((self.root / f"published/root/versions/{root_rev}.json").is_file())
+        self.assertTrue((self.root / f"published/assets/versions/{assets_rev}.json").is_file())
+
+    def test_push_splits_versions_before_pointers_and_skips_synced_blobs(self):
+        blob1 = "store/aa/" + "a" * 64 + ".webp"
+        write(self.root, blob1, b"blob-one")
+        rev1 = "1" * 64
+        write(self.root, f"published/assets/versions/{rev1}.json", b'{"v":1}')
+        write(self.root, "published/assets/current.json", json.dumps({"revision": rev1}).encode())
+        args = argparse.Namespace(command="push", store=self.root, host="example.test",
+                                  user="moenotes-assets-deploy", port=22,
+                                  identity=Path("identity"), known_hosts=Path("known_hosts"))
+
+        remote_pointer = Path(self.enterContext(tempfile.TemporaryDirectory())) / "state-archive.json"
+
+        def pull_pointer(cmd):
+            if not remote_pointer.exists():
+                return False
+            shutil.copyfile(remote_pointer, cmd[-1])
+            return True
+
+        def run_push():
+            commands, file_lists = [], []
+
+            def fake_run(command):
+                commands.append(command)
+                if command[-1].endswith("state-archive.json"):
+                    shutil.copyfile(command[-2], remote_pointer)
+                for item in command:
+                    if item.startswith("--files-from="):
+                        path = Path(item.split("=", 1)[1])
+                        file_lists.append((command, path.read_text(encoding="utf-8").splitlines()))
+
+            with patch.object(store_cache, "_rsync_file_run", pull_pointer), \
+                 patch.object(store_cache, "_run", fake_run):
+                store_cache.push(args)
+            return commands, file_lists
+
+        commands, _ = run_push()
+        version_index = next(i for i, c in enumerate(commands) if "--include=*/versions/*.json" in c)
+        pointer_index = next(i for i, c in enumerate(commands) if "--include=*/current.json" in c)
+        self.assertLess(version_index, pointer_index)
+        versions_cmd = commands[version_index]
+        pointer_cmd = commands[pointer_index]
+        self.assertIn("-rltOz", versions_cmd)
+        self.assertIn("--ignore-existing", versions_cmd)
+        self.assertNotIn("--checksum", versions_cmd)
+        self.assertIn("--checksum", pointer_cmd)
+        self.assertNotIn("--ignore-existing", pointer_cmd)
+        self.assertIn(blob1, (self.root / "tmp" / ".synced-store-blobs.txt").read_text(encoding="utf-8").splitlines())
+        self.assertIn(f"published/assets/versions/{rev1}.json",
+                      (self.root / "tmp" / ".synced-published-versions.txt").read_text(encoding="utf-8").splitlines())
+
+        # Repeat push: no full store walk, no version push, only pointer + archive commands.
+        commands2, file_lists2 = run_push()
+        self.assertFalse(any("--exclude=published/" in c for c in commands2))
+        self.assertFalse(any("--include=*/versions/*.json" in c for c in commands2))
+        self.assertFalse(file_lists2)
+        self.assertTrue(any("--include=*/current.json" in c for c in commands2))
+
+        # New blob and new version: push only the newly added entries via --files-from.
+        blob2 = "store/bb/" + "b" * 64 + ".png"
+        write(self.root, blob2, b"blob-two")
+        rev2 = "4" * 64
+        write(self.root, f"published/assets/versions/{rev2}.json", b'{"v":2}')
+        write(self.root, "published/assets/current.json", json.dumps({"revision": rev2}).encode())
+        commands3, file_lists3 = run_push()
+        self.assertEqual(len(file_lists3), 2)
+        blob_cmd, blob_list = file_lists3[0]
+        version_cmd, version_list = file_lists3[1]
+        self.assertEqual(blob_list, [blob2])
+        self.assertEqual(version_list, [f"published/assets/versions/{rev2}.json"])
+        self.assertIn("-rltO", blob_cmd)
+        self.assertIn("--ignore-existing", blob_cmd)
+        self.assertIn("-rltOz", version_cmd)
+        self.assertIn("--ignore-existing", version_cmd)
+        self.assertNotIn("--checksum", version_cmd)
+        synced_blobs = (self.root / "tmp" / ".synced-store-blobs.txt").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(synced_blobs, sorted([blob1, blob2]))
+        synced_versions = (self.root / "tmp" / ".synced-published-versions.txt").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(synced_versions, sorted([f"published/assets/versions/{rev1}.json",
+                                                  f"published/assets/versions/{rev2}.json"]))
 
     def test_companion_metadata_selection_keeps_jp_story_indexes_over_size_limit(self):
         self.assertTrue(store_cache._companion_metadata_selected("jp/stories.json", 5_000_000))

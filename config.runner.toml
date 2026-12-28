@@ -1,4 +1,4 @@
-# Runner-only source configuration. Inject the JP broker token from the trusted CNB secret import.
+# Runner-only source configuration. Inject the JP broker token from the GitHub Actions secrets.
 listen = "127.0.0.1:8091"
 data_dir = ".runner-data"
 region = "tw"

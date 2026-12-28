@@ -30,7 +30,7 @@ def _is_valid_known_hosts_line(line: str, host: str) -> bool:
 
 
 def normalize_known_hosts(path: Path, host: str) -> None:
-    """Normalize CNB dotenv-imported known_hosts and validate OpenSSH key structure."""
+    """Normalize CI-provided known_hosts and validate OpenSSH key structure."""
     raw = path.read_text(encoding="utf-8", errors="replace").strip()
     if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ("'", '"'):
         raw = raw[1:-1].strip()
@@ -91,7 +91,8 @@ def _remote_target(args: argparse.Namespace, rel: str) -> str:
 
 
 def _ssh_cmd(args: argparse.Namespace) -> str:
-    parts = ["ssh", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=yes"]
+    parts = ["ssh", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=yes",
+             "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=6"]
     if args.identity:
         parts += ["-i", str(args.identity)]
     if args.known_hosts:
@@ -115,7 +116,7 @@ def pull(args: argparse.Namespace) -> None:
     store.mkdir(parents=True, exist_ok=True)
     cmd = [
         "rsync",
-        "-rltp",
+        "-rltO",
         "--partial",
         "--info=stats2",
         *_pull_rsarg(),
@@ -269,6 +270,77 @@ def _valid_sha(value: object) -> bool:
     return isinstance(value, str) and len(value) == 64 and all(char in "0123456789abcdef" for char in value)
 
 
+def _tracker_file(store: Path, name: str) -> Path:
+    return store / "tmp" / name
+
+
+def _read_tracker(path: Path) -> set[str]:
+    try:
+        return {line.strip() for line in path.read_text(encoding="utf-8").splitlines() if line.strip()}
+    except FileNotFoundError:
+        return set()
+
+
+def _write_tracker(path: Path, entries) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    values = sorted({entry for entry in entries if entry})
+    path.write_text("\n".join(values) + ("\n" if values else ""), encoding="utf-8", newline="\n")
+
+
+def _write_last_archive_sha(store: Path, sha: str) -> None:
+    _write_tracker(_tracker_file(store, ".last-state-archive-sha256"), [sha])
+
+
+def _read_last_archive_sha(store: Path) -> str | None:
+    values = _read_tracker(_tracker_file(store, ".last-state-archive-sha256"))
+    return next(iter(values)) if len(values) == 1 else None
+
+
+def _active_published_versions(store: Path) -> set[str]:
+    """Return relative paths of version manifests referenced by local published pointers."""
+    active: set[str] = set()
+    published = store / "published"
+    root_rev: str | None = None
+    root_ptr = published / "root" / "current.json"
+    if root_ptr.is_file():
+        try:
+            doc = json.loads(root_ptr.read_bytes())
+            rev = doc.get("revision") if isinstance(doc, dict) else None
+            if _valid_sha(rev):
+                root_rev = rev
+                active.add(f"published/root/versions/{rev}.json")
+        except (OSError, ValueError):
+            pass
+    if published.is_dir():
+        for ptr in sorted(published.glob("*/current.json")):
+            try:
+                doc = json.loads(ptr.read_bytes())
+                rev = doc.get("revision") if isinstance(doc, dict) else None
+            except (OSError, ValueError):
+                continue
+            if _valid_sha(rev):
+                active.add(f"published/{ptr.parent.name}/versions/{rev}.json")
+    if root_rev is not None:
+        root_ver = published / "root" / "versions" / f"{root_rev}.json"
+        if root_ver.is_file():
+            try:
+                doc = json.loads(root_ver.read_bytes())
+                collections = doc.get("collections") if isinstance(doc, dict) else None
+            except (OSError, ValueError):
+                collections = None
+            if isinstance(collections, dict):
+                for col, rev in collections.items():
+                    if (isinstance(col, str) and col and "/" not in col and "\\" not in col
+                            and col not in (".", "..") and _valid_sha(rev)):
+                        active.add(f"published/{col}/versions/{rev}.json")
+    return active
+
+
+def _collect_active_published_versions(store: Path) -> list[str]:
+    """Return active published version manifests that are not yet present locally."""
+    return sorted(rel for rel in _active_published_versions(store) if not (store / rel).is_file())
+
+
 def _active_companions_revision(store: Path) -> str | None:
     pointer = store / "published" / "companions" / "current.json"
     if pointer.is_file():
@@ -368,32 +440,35 @@ def _collect_companion_meta_blobs(store: Path) -> list[str]:
 
 # Store directly in store-cache root: restricted rrsync does not create non-existent parent directories.
 _ARCHIVE_REL = "state-archive.tar.gz"
+_ARCHIVE_ALT_REL = "state-archive-next.tar.gz"
 _ARCHIVE_PTR_REL = "state-archive.json"
 _STATE_MEMBER_RE = re.compile(r"^state/(?:[a-z]+/[0-9a-f]{64}|player-build-fingerprint)\.json$")
 
 
 def _build_state_archive(store: Path, dest: Path) -> tuple[str, int]:
     """Write all immutable state checkpoints and player fingerprint into a gzip tar archive."""
+    import gzip
     import io
     import tarfile
     members = sorted(store.glob("state/*/*.json")) + [store / "state" / "player-build-fingerprint.json"]
     state_root = (store / "state").resolve()
-    with tarfile.open(dest, "w:gz", format=tarfile.PAX_FORMAT) as archive:
-        for path in members:
-            if not path.is_file() or path.is_symlink():
-                continue
-            name = path.relative_to(store).as_posix()
-            if not _STATE_MEMBER_RE.match(name):
-                continue
-            if not path.resolve().is_relative_to(state_root):
-                continue
-            data = path.read_bytes()
-            info = tarfile.TarInfo(name)
-            info.size = len(data)
-            info.mtime = 0
-            info.mode = 0o644
-            import io
-            archive.addfile(info, io.BytesIO(data))
+    with open(dest, "wb") as raw_fh:
+        with gzip.GzipFile(filename="", mode="wb", fileobj=raw_fh, mtime=0) as gz_fh:
+            with tarfile.open(fileobj=gz_fh, mode="w", format=tarfile.PAX_FORMAT) as archive:
+                for path in members:
+                    if not path.is_file() or path.is_symlink():
+                        continue
+                    name = path.relative_to(store).as_posix()
+                    if not _STATE_MEMBER_RE.match(name):
+                        continue
+                    if not path.resolve().is_relative_to(state_root):
+                        continue
+                    data = path.read_bytes()
+                    info = tarfile.TarInfo(name)
+                    info.size = len(data)
+                    info.mtime = 0
+                    info.mode = 0o644
+                    archive.addfile(info, io.BytesIO(data))
     raw = dest.read_bytes()
     return hashlib.sha256(raw).hexdigest(), len(raw)
 
@@ -436,9 +511,27 @@ def _unpack_state_archive(store: Path, archive_path: Path, expected_sha256: str,
 
 
 def _rsync_file_run(command: list[str]) -> bool:
-    """Run an rsync single-file command without raising, returning whether it succeeded."""
+    """Only a positively missing pointer is a valid bootstrap, never an SSH error."""
     result = subprocess.run(command, check=False, capture_output=True)
-    return result.returncode == 0
+    if result.returncode == 0:
+        return True
+    if (result.returncode == 23 and command[-2].endswith(_ARCHIVE_PTR_REL)
+            and _ARCHIVE_PTR_REL.encode() in result.stderr and b"No such file or directory" in result.stderr
+            and b"Permission denied" not in result.stderr):
+        return False
+    raise RuntimeError(f"state archive rsync failed (exit={result.returncode})")
+
+
+def _archive_pointer(path: Path) -> tuple[str, int, str]:
+    ptr = json.loads(path.read_bytes())
+    if not isinstance(ptr, dict):
+        raise RuntimeError("invalid state archive pointer")
+    sha, size = ptr.get("sha256"), ptr.get("bytes")
+    slot = ptr.get("file", _ARCHIVE_REL)
+    if (not _valid_sha(sha) or type(size) is not int or not 0 < size <= 8 * (1 << 30)
+            or slot not in (_ARCHIVE_REL, _ARCHIVE_ALT_REL)):
+        raise RuntimeError("invalid state archive pointer")
+    return sha, size, slot
 
 
 def _try_pull_state_archive(store: Path, args: argparse.Namespace, ssh: str, work_dir: Path) -> bool:
@@ -446,28 +539,22 @@ def _try_pull_state_archive(store: Path, args: argparse.Namespace, ssh: str, wor
     work_dir.mkdir(parents=True, exist_ok=True)
     ptr_local = work_dir / "state-archive.json"
     ptr_cmd = [
-        "rsync", "-rltp", *_pull_rsarg(), "-e", ssh,
+        "rsync", "-rltO", *_pull_rsarg(), "-e", ssh,
         _remote_target(args, _ARCHIVE_PTR_REL), str(ptr_local),
     ]
     if not _rsync_file_run(ptr_cmd) or not ptr_local.is_file():
         return False
-    try:
-        ptr = json.loads(ptr_local.read_bytes())
-        sha = ptr["sha256"]
-        size = int(ptr["bytes"])
-        if not isinstance(sha, str) or len(sha) != 64 or size <= 0 or size > 8 * (1 << 30):
-            return False
-    except Exception:
-        return False
+    sha, size, slot = _archive_pointer(ptr_local)
     archive_local = work_dir / "state-archive.tar.gz"
     archive_local.unlink(missing_ok=True)
     arc_cmd = [
-        "rsync", "-rltp", "--partial", *_pull_rsarg(), "-e", ssh,
-        _remote_target(args, _ARCHIVE_REL), str(archive_local),
+        "rsync", "-rltO", "--partial", *_pull_rsarg(), "-e", ssh,
+        _remote_target(args, slot), str(archive_local),
     ]
     if not _rsync_file_run(arc_cmd) or not archive_local.is_file():
-        return False
+        raise RuntimeError("referenced state archive unavailable")
     count = _unpack_state_archive(store, archive_local, sha, size)
+    _write_last_archive_sha(store, sha)
     print(f"[store-cache] restored {count} state checkpoints from archive ({size} bytes)", file=sys.stderr, flush=True)
     return True
 
@@ -476,62 +563,128 @@ def _push_state_archive(store: Path, args: argparse.Namespace, ssh: str) -> None
     """Merge remote state archive into local state/, then publish a fresh archive plus its pointer."""
     with tempfile.TemporaryDirectory(prefix="store-state-archive-") as tmp:
         tmp_dir = Path(tmp)
-        # Merge checkpoints already published by another concurrent runner so our archive does not drop them.
-        try:
-            remote_ptr = tmp_dir / "remote-state-archive.json"
-            ptr_cmd = ["rsync", "-rltp", *_pull_rsarg(), "-e", ssh,
-                       _remote_target(args, _ARCHIVE_PTR_REL), str(remote_ptr)]
-            remote_arc = tmp_dir / "remote-state-archive.tar.gz"
-            arc_cmd = ["rsync", "-rltp", "--partial", *_pull_rsarg(), "-e", ssh,
-                       _remote_target(args, _ARCHIVE_REL), str(remote_arc)]
-            if _rsync_file_run(ptr_cmd) and remote_ptr.is_file():
-                ptr = json.loads(remote_ptr.read_bytes())
-                if _rsync_file_run(arc_cmd) and remote_arc.is_file():
-                    _unpack_state_archive(store, remote_arc, str(ptr["sha256"]), int(ptr["bytes"]))
-        except Exception as error:
-            print(f"[store-cache] could not merge previous state archive ({type(error).__name__}); continuing with local state", file=sys.stderr, flush=True)
+        remote_ptr = tmp_dir / "remote-state-archive.json"
+        remote_sha: str | None = None
+        remote_size: int | None = None
+        ptr_pull_cmd = [
+            "rsync", "-rltO", *_pull_rsarg(), "-e", ssh,
+            _remote_target(args, _ARCHIVE_PTR_REL), str(remote_ptr),
+        ]
+        slot = _ARCHIVE_ALT_REL
+        last_sha = _read_last_archive_sha(store)
+        if _rsync_file_run(ptr_pull_cmd):
+            remote_sha, remote_size, slot = _archive_pointer(remote_ptr)
+            if remote_sha != last_sha:
+                remote_arc = tmp_dir / "remote-state-archive.tar.gz"
+                arc_pull_cmd = [
+                    "rsync", "-rltO", "--partial", *_pull_rsarg(), "-e", ssh,
+                    _remote_target(args, slot), str(remote_arc),
+                ]
+                if not _rsync_file_run(arc_pull_cmd):
+                    raise RuntimeError("cannot merge remote state archive")
+                _unpack_state_archive(store, remote_arc, remote_sha, remote_size)
+        elif last_sha:
+            raise RuntimeError("state archive pointer disappeared after pull")
         archive_local = tmp_dir / "state-archive.tar.gz"
         sha, size = _build_state_archive(store, archive_local)
+        if remote_sha == sha and remote_size == size:
+            _write_last_archive_sha(store, sha)
+            print("[store-cache] state archive unchanged; skipping upload", file=sys.stderr, flush=True)
+            return
         ptr_local = tmp_dir / "state-archive.json"
-        ptr_local.write_text(json.dumps({"sha256": sha, "bytes": size}, sort_keys=True) + "\n", encoding="utf-8")
-        stage = tmp_dir / "upload"
-        (stage / "metadata").mkdir(parents=True)
-        shutil.copyfile(archive_local, stage / _ARCHIVE_REL)
-        shutil.copyfile(ptr_local, stage / _ARCHIVE_PTR_REL)
+        # Single writer: preserve the previous slot if interrupted before pointer rename.
+        next_slot = _ARCHIVE_ALT_REL if slot == _ARCHIVE_REL else _ARCHIVE_REL
+        ptr_local.write_text(json.dumps({"sha256": sha, "bytes": size, "file": next_slot}, sort_keys=True) + "\n", encoding="utf-8")
         # Upload archive first, then pointer so readers never see a pointer without its archive bytes.
         arc_cmd = [
-            "rsync", "-rltp", "--partial", "--checksum", *_push_rsarg(), "-e", ssh,
-            str(archive_local), _remote_target(args, _ARCHIVE_REL),
+            "rsync", "-rltO", "-I", "-W", *_push_rsarg(), "-e", ssh,
+            str(archive_local), _remote_target(args, next_slot),
         ]
         _run(arc_cmd)
         ptr_cmd = [
-            "rsync", "-rltp", "--checksum", *_push_rsarg(), "-e", ssh,
+            "rsync", "-rltO", "-I", *_push_rsarg(), "-e", ssh,
             str(ptr_local), _remote_target(args, _ARCHIVE_PTR_REL),
         ]
         _run(ptr_cmd)
+        _write_last_archive_sha(store, sha)
+
+
+def _pull_exact_files(store: Path, args: argparse.Namespace, ssh: str, paths: list[str], *, compress: bool) -> None:
+    if not paths:
+        return
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as flist:
+        flist.write("\n".join(paths) + "\n")
+        flist_path = flist.name
+    try:
+        cmd = [
+            "rsync",
+            "-rltOz" if compress else "-rltO",
+            "--partial",
+            "--info=stats2",
+            *_pull_rsarg(),
+            f"--files-from={flist_path}",
+            "-e",
+            ssh,
+            _remote_target(args, "./"),
+            str(store) + os.sep,
+        ]
+        _run(cmd)
+    finally:
+        os.unlink(flist_path)
+
+
+def _local_store_blobs(store: Path) -> list[str]:
+    root = store / "store"
+    if root.is_symlink() or not root.is_dir():
+        return []
+    blobs: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        base = Path(dirpath)
+        dirnames[:] = [name for name in dirnames if not (base / name).is_symlink()]
+        for name in filenames:
+            path = base / name
+            if path.is_symlink() or not path.is_file():
+                continue
+            blobs.append(path.relative_to(store).as_posix())
+    return sorted(blobs)
+
+
+def _local_published_versions(store: Path) -> list[str]:
+    published = store / "published"
+    if published.is_symlink() or not published.is_dir():
+        return []
+    versions: list[str] = []
+    for collection in published.iterdir():
+        if collection.is_symlink() or not collection.is_dir():
+            continue
+        version_dir = collection / "versions"
+        if version_dir.is_symlink() or not version_dir.is_dir():
+            continue
+        for path in version_dir.iterdir():
+            if path.name.endswith(".json") and not path.is_symlink() and path.is_file():
+                versions.append(path.relative_to(store).as_posix())
+    return sorted(versions)
 
 
 def pull_meta(args: argparse.Namespace) -> None:
-    """Pull only lightweight metadata: published/, archived (or loose) state/, and referenced small store blobs."""
+    """Pull only lightweight metadata: published pointers, active versions, archived state/, and referenced blobs."""
     store = args.store.resolve()
     store.mkdir(parents=True, exist_ok=True)
     ssh = _ssh_cmd(args)
     used_archive = False
     if os.environ.get("MOENOTES_STORE_CACHE_NO_ARCHIVE") != "1":
         with tempfile.TemporaryDirectory(prefix="pull-state-arc-") as probe:
-            try:
-                used_archive = _try_pull_state_archive(store, args, ssh, Path(probe))
-            except Exception as error:
-                print(f"[store-cache] state archive pull failed ({type(error).__name__}), falling back to loose state", file=sys.stderr, flush=True)
-                used_archive = False
-    # Step 1: pull published/ (and loose state/ only when no state archive was applied).
+            used_archive = _try_pull_state_archive(store, args, ssh, Path(probe))
+    # Step 1: pull only published pointers (and loose state/ only when no state archive was applied).
     meta_cmd = [
         "rsync",
-        "-rltpz",
+        "-rltOz",
         "--partial",
         "--info=stats2",
         *_pull_rsarg(),
-        "--include=published/***",
+        "--include=published/",
+        "--include=published/*/",
+        "--include=published/*/current.json",
     ]
     if not used_archive:
         meta_cmd.append("--include=state/***")
@@ -542,8 +695,30 @@ def pull_meta(args: argparse.Namespace) -> None:
         _remote_target(args, "./"),
         str(store) + os.sep,
     ]
-    print(f"[store-cache] pulling lightweight metadata (published{' + state' if not used_archive else ''}) from {args.host} -> {store}", file=sys.stderr, flush=True)
+    print(f"[store-cache] pulling lightweight metadata (published pointers{' + state' if not used_archive else ''}) from {args.host} -> {store}", file=sys.stderr, flush=True)
     _run(meta_cmd)
+    # Step 1b: fetch the active root version first so its collection map can select active version manifests.
+    pulled_versions: set[str] = set()
+    root_pointer = store / "published" / "root" / "current.json"
+    if root_pointer.is_file():
+        try:
+            pointer_doc = json.loads(root_pointer.read_bytes())
+            root_rev = pointer_doc.get("revision") if isinstance(pointer_doc, dict) else None
+        except (OSError, ValueError):
+            root_rev = None
+        if _valid_sha(root_rev):
+            root_rel = f"published/root/versions/{root_rev}.json"
+            if not (store / root_rel).is_file():
+                _pull_exact_files(store, args, ssh, [root_rel], compress=True)
+                pulled_versions.add(root_rel)
+    missing_versions = [rel for rel in _collect_active_published_versions(store) if rel not in pulled_versions]
+    if missing_versions:
+        print(f"[store-cache] pulling {len(missing_versions)} active published version manifests from {args.host}", file=sys.stderr, flush=True)
+        _pull_exact_files(store, args, ssh, missing_versions, compress=True)
+        pulled_versions.update(missing_versions)
+    active_existing = sorted(rel for rel in _active_published_versions(store) if (store / rel).is_file())
+    versions_tracker = _tracker_file(store, ".synced-published-versions.txt")
+    _write_tracker(versions_tracker, _read_tracker(versions_tracker) | set(active_existing))
     # Step 2: pull the exact referenced music/replay/facts/score/jacket-thumb (and optionally
     # recognition card-thumbnail) blobs via --files-from (no store/ scan).
     missing = set(_collect_meta_blobs(store))
@@ -551,28 +726,11 @@ def pull_meta(args: argparse.Namespace) -> None:
     if getattr(args, "include_recognition_thumbs", False):
         missing.update(_collect_recognition_blobs(store))
     missing = sorted(rel for rel in missing if not (store / rel).is_file())
-    if not missing:
-        return
-    with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as flist:
-        flist.write("\n".join(missing) + "\n")
-        flist_path = flist.name
-    try:
-        blobs_cmd = [
-            "rsync",
-            "-rltpz",
-            "--partial",
-            "--info=stats2",
-            *_pull_rsarg(),
-            f"--files-from={flist_path}",
-            "-e",
-            ssh,
-            _remote_target(args, "./"),
-            str(store) + os.sep,
-        ]
+    if missing:
         print(f"[store-cache] pulling {len(missing)} referenced metadata/thumbnail blobs from {args.host}", file=sys.stderr, flush=True)
-        _run(blobs_cmd)
-    finally:
-        os.unlink(flist_path)
+        _pull_exact_files(store, args, ssh, missing, compress=False)
+    blob_tracker = _tracker_file(store, ".synced-store-blobs.txt")
+    _write_tracker(blob_tracker, _read_tracker(blob_tracker) | {rel for rel in missing if rel.startswith("store/")})
 
 
 def push(args: argparse.Namespace) -> None:
@@ -584,34 +742,82 @@ def push(args: argparse.Namespace) -> None:
     use_archive = os.environ.get("MOENOTES_STORE_CACHE_NO_ARCHIVE") != "1"
     # Phase 1: push immutable store blobs first (skip already-present immutable files).
     # When pushing state via archive, exclude loose state/ so neither side walks 50k+ tiny checkpoint files on HDD.
-    immutable_cmd = [
-        "rsync",
-        "-rltp",
-        "--partial",
-        "--ignore-existing",
-        "--exclude=published/",
-        "--exclude=tmp/",
-        "--exclude=state/player-build-fingerprint.json",
-    ]
+    blob_tracker = _tracker_file(store, ".synced-store-blobs.txt")
+    local_blobs = _local_store_blobs(store)
     if use_archive:
-        immutable_cmd.append("--exclude=state/")
-    immutable_cmd += [
-        "--info=stats2",
-        *_push_rsarg(),
-        "-e",
-        ssh,
-        str(store) + os.sep,
-        target,
-    ]
-    print(f"[store-cache] pushing immutable store objects to {args.host}", file=sys.stderr, flush=True)
-    _run(immutable_cmd)
+        if blob_tracker.exists():
+            synced_blobs = _read_tracker(blob_tracker)
+            new_blobs = [rel for rel in local_blobs if rel not in synced_blobs]
+            if not new_blobs:
+                print(f"[store-cache] no new store objects to push to {args.host}", file=sys.stderr, flush=True)
+            else:
+                with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as flist:
+                    flist.write("\n".join(new_blobs) + "\n")
+                    flist_path = flist.name
+                try:
+                    blob_cmd = [
+                        "rsync",
+                        "-rltO",
+                        "--partial",
+                        "--ignore-existing",
+                        "--info=stats2",
+                        *_push_rsarg(),
+                        f"--files-from={flist_path}",
+                        "-e",
+                        ssh,
+                        str(store) + os.sep,
+                        target,
+                    ]
+                    print(f"[store-cache] pushing {len(new_blobs)} new store objects to {args.host}", file=sys.stderr, flush=True)
+                    _run(blob_cmd)
+                finally:
+                    os.unlink(flist_path)
+                _write_tracker(blob_tracker, synced_blobs | set(new_blobs))
+        else:
+            immutable_cmd = [
+                "rsync",
+                "-rltO",
+                "--partial",
+                "--ignore-existing",
+                "--exclude=published/",
+                "--exclude=tmp/",
+                "--exclude=state/player-build-fingerprint.json",
+                "--exclude=state/",
+                "--info=stats2",
+                *_push_rsarg(),
+                "-e",
+                ssh,
+                str(store) + os.sep,
+                target,
+            ]
+            print(f"[store-cache] pushing immutable store objects to {args.host}", file=sys.stderr, flush=True)
+            _run(immutable_cmd)
+            _write_tracker(blob_tracker, local_blobs)
+    else:
+        immutable_cmd = [
+            "rsync",
+            "-rltO",
+            "--partial",
+            "--ignore-existing",
+            "--exclude=published/",
+            "--exclude=tmp/",
+            "--exclude=state/player-build-fingerprint.json",
+            "--info=stats2",
+            *_push_rsarg(),
+            "-e",
+            ssh,
+            str(store) + os.sep,
+            target,
+        ]
+        print(f"[store-cache] pushing immutable store objects to {args.host}", file=sys.stderr, flush=True)
+        _run(immutable_cmd)
     # Phase 2: push mutable pointers under published/ (and mutable player fingerprint state)
     # only after all referenced immutable objects exist remotely.
     fingerprint = store / "state" / "player-build-fingerprint.json"
     if fingerprint.is_file() and not fingerprint.is_symlink() and not use_archive:
         fp_cmd = [
             "rsync",
-            "-rltp",
+            "-rltO",
             "--checksum",
             "--include=player-build-fingerprint.json",
             "--exclude=*",
@@ -625,11 +831,68 @@ def push(args: argparse.Namespace) -> None:
         print(f"[store-cache] pushing player fingerprint state to {args.host}", file=sys.stderr, flush=True)
         _run(fp_cmd)
     published = store / "published"
+    versions_tracker = _tracker_file(store, ".synced-published-versions.txt")
+    local_versions = _local_published_versions(store)
+    # Phase 2a: immutable published version manifests (never checksum-rewalk the whole published/ tree).
+    if local_versions:
+        if versions_tracker.exists():
+            synced_versions = _read_tracker(versions_tracker)
+            new_versions = [rel for rel in local_versions if rel not in synced_versions]
+            if new_versions:
+                with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as flist:
+                    flist.write("\n".join(new_versions) + "\n")
+                    flist_path = flist.name
+                try:
+                    versions_cmd = [
+                        "rsync",
+                        "-rltOz",
+                        "--partial",
+                        "--ignore-existing",
+                        "--info=stats2",
+                        *_push_rsarg(),
+                        f"--files-from={flist_path}",
+                        "-e",
+                        ssh,
+                        str(store) + os.sep,
+                        target,
+                    ]
+                    print(f"[store-cache] pushing {len(new_versions)} new published version manifests to {args.host}", file=sys.stderr, flush=True)
+                    _run(versions_cmd)
+                finally:
+                    os.unlink(flist_path)
+                _write_tracker(versions_tracker, synced_versions | set(new_versions))
+        else:
+            versions_cmd = [
+                "rsync",
+                "-rltOz",
+                "--partial",
+                "--ignore-existing",
+                "--include=*/",
+                "--include=*/versions/",
+                "--include=*/versions/*.json",
+                "--exclude=*",
+                "--info=stats2",
+                *_push_rsarg(),
+                "-e",
+                ssh,
+                str(published) + os.sep,
+                _remote_target(args, "published/"),
+            ]
+            print(f"[store-cache] pushing published version manifests to {args.host}", file=sys.stderr, flush=True)
+            _run(versions_cmd)
+            _write_tracker(versions_tracker, local_versions)
+    if use_archive:
+        print(f"[store-cache] pushing state checkpoint archive to {args.host}", file=sys.stderr, flush=True)
+        _push_state_archive(store, args, ssh)
+    # Phase 2b: mutable current.json pointers only.
     if published.is_dir():
         ptr_cmd = [
             "rsync",
-            "-rltp",
+            "-rltOz",
             "--checksum",
+            "--include=*/",
+            "--include=*/current.json",
+            "--exclude=*",
             "--info=stats2",
             *_push_rsarg(),
             "-e",
@@ -639,9 +902,7 @@ def push(args: argparse.Namespace) -> None:
         ]
         print(f"[store-cache] pushing published pointers to {args.host}", file=sys.stderr, flush=True)
         _run(ptr_cmd)
-    if use_archive:
-        print(f"[store-cache] pushing state checkpoint archive to {args.host}", file=sys.stderr, flush=True)
-        _push_state_archive(store, args, ssh)
+
 
 
 

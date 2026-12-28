@@ -1,1 +1,3 @@
-moenotes-assets-deploy ALL=(root) NOPASSWD: /usr/local/sbin/moenotes-assets-publish publish * --upload-owner moenotes-assets-deploy --upload-group moenotes-assets-upload --serve-group www-data
+moenotes-assets-deploy ALL=(root) NOPASSWD: /usr/local/sbin/moenotes-assets-publish publish-delta * --source * --upload-owner moenotes-assets-deploy --upload-group moenotes-assets-upload --serve-group www-data
+moenotes-assets-deploy ALL=(root) NOPASSWD: /usr/local/sbin/moenotes-assets-publish repair-delta * --source * --upload-owner moenotes-assets-deploy --upload-group moenotes-assets-upload --serve-group www-data
+moenotes-assets-deploy ALL=(root) NOPASSWD: /usr/local/sbin/moenotes-assets-publish check-delta *

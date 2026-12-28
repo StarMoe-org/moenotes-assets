@@ -83,7 +83,7 @@ def private_file(path, data):
 
 
 def child_env(root):
-    # The parent may hold CNB imports for multiple programs. Pass only paths to each child.
+    # The parent may hold CI secrets for multiple programs. Pass only paths to each child.
     keep = ('PATH', 'SystemRoot', 'WINDIR', 'DOTNET_ROOT', 'LD_LIBRARY_PATH')
     env = {k: os.environ[k] for k in keep if k in os.environ}
     env.update(HOME=str(root), XDG_CONFIG_HOME=str(root / 'config'), XDG_CACHE_HOME=str(root / 'cache'),

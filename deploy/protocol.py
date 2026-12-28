@@ -74,6 +74,16 @@ def _atomic_write(path: Path, data: bytes) -> None:
         raise
 
 
+def delta_digest(build: bytes, links: bytes, metadata: dict[str, bytes]) -> str:
+    import hashlib
+    digest = hashlib.sha256()
+    for raw in (build, links):
+        digest.update(hashlib.sha256(raw).digest())
+    digest.update(json.dumps([[path, hashlib.sha256(data).hexdigest()]
+                              for path, data in sorted(metadata.items())], separators=(",", ":")).encode())
+    return digest.hexdigest()
+
+
 def _safe_path(value: object) -> str:
     if (not isinstance(value, str) or not value or value.startswith("/") or "\\" in value
             or len(value.encode("utf-8")) > 512):
@@ -313,7 +323,7 @@ def read_current(base: Path) -> dict | None:
         raise ManifestError("Invalid current pointer format")
     revision = _safe_revision(document["revision"])
     if document["version_path"] in ("current", "live"):
-        pass
+        _safe_path(document["manifest_path"])
     elif document["version_path"] != f"{RELEASES_NAME}/{revision}" or document["manifest_path"] != f"{RELEASES_NAME}/{revision}/{MANIFEST_NAME}":
         raise ManifestError("Invalid current pointer path")
     if type(document["generation"]) is not int or document["generation"] < 1:
