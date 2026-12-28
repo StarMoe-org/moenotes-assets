@@ -201,6 +201,27 @@ class ProductionPlayerReuseTests(unittest.TestCase):
                 assembly_sha256=options.pop("assembly_sha256", ASSEMBLY),
                 master_root=master, **options)
 
+    def test_component_diagnostics_are_optional_and_do_not_invalidate_legacy_state(self):
+        import io
+        from contextlib import redirect_stderr
+        base, store, _, apk, master, player_src, source = self.setup_environment()
+        first = self.build(source, store, apk, player_src, master)
+        set_root(store, {"jackets": "0" * 64, "scores": "1" * 64,
+                         "player": first["revision"], "companions": first["companions_revision"]})
+        state_path = base / "store" / production_player.FINGERPRINT_STATE_KEY
+        state = json.loads(state_path.read_bytes())
+        self.assertIn("assembly_sha256", state["component_sha256"])
+        with redirect_stderr(io.StringIO()) as output:
+            self.assertTrue(self.build(source, store, apk, player_src, master)["player_reused"])
+        self.assertIn("full_input_changes=none", output.getvalue())
+        self.assertIn("reuse=hit index=verified counts=verified", output.getvalue())
+        state.pop("component_sha256")
+        state_path.write_text(json.dumps(state))
+        with redirect_stderr(io.StringIO()) as output:
+            self.assertTrue(self.build(source, store, apk, player_src, master)["player_reused"])
+        self.assertIn("full_input_changes=unknown", output.getvalue())
+        self.assertEqual(source.calls, 1)
+
     def test_fingerprint_reuses_verified_player_and_rebuilds_on_any_input_change(self):
         base, store, template, apk_data, master, player_source, source = self.setup_environment()
         first = self.build(source, store, apk_data, player_source, master)
@@ -385,8 +406,8 @@ class ProductionPlayerReuseTests(unittest.TestCase):
             upload_owner=None, upload_group=None, serve_group=None))
         self.assertTrue(result["published"])
         target = next(iter(player_links))
-        published_file = server / "versions" / result["revision"]
-        published_file = published_file.joinpath(*next(name for name, value in links.items() if value == target).split("/"))
+        published_file = server / "current"
+        published_file = published_file.joinpath(*next(name for name, value in links.items() if value == target).split("/")[2:])
         original = store_cache.joinpath(*target.split("/"))
         self.assertEqual(published_file.read_bytes(), original.read_bytes())
         self.assertEqual(published_file.stat().st_ino, original.stat().st_ino)

@@ -637,7 +637,7 @@ def catalog_snapshots_from_store(store):
     return catalog_snapshots_sorted(document.get("languages"))
 
 
-def player_inputs_fingerprint(catalog_snapshots, master_root, apk_data, *, skip_stories=False, assembly_sha256=None):
+def player_inputs_fingerprint(catalog_snapshots, master_root, apk_data, *, skip_stories=False, assembly_sha256=None, components=None):
     if not isinstance(skip_stories, bool):
         raise PlayerBuildError("Player fingerprint skip_stories must be boolean")
     if isinstance(assembly_sha256, Path):
@@ -655,6 +655,8 @@ def player_inputs_fingerprint(catalog_snapshots, master_root, apk_data, *, skip_
         "assembly_sha256": assembly,
         "chart_pack_recipe": chart_pack.CHART_PACK_RECIPE_VERSION,
     }
+    if components is not None:
+        components.update({key: digest(encode(value)) for key, value in document.items()})
     return digest(encode(document))
 
 
@@ -707,33 +709,49 @@ def _write_fingerprint_state(store, document):
 
 
 def _reusable_player(backend, prior_root, *, inputs_sha256, force_rebuild, skip_stories,
-                     base_inputs_sha256=None, story_mode=False):
+                     base_inputs_sha256=None, story_mode=False, components=None):
+    def miss(reason):
+        print(f"[player] reuse=miss reason={reason}", file=sys.stderr, flush=True)
+        return None
+
     prior_player = prior_root.get("player")
-    if force_rebuild or not prior_player or (not skip_stories and not story_mode):
-        return None
+    if force_rebuild:
+        return miss("forced")
+    if not prior_player:
+        return miss("no-prior-player")
+    if not skip_stories and not story_mode:
+        return miss("mode")
     if inputs_sha256 is None and base_inputs_sha256 is None:
-        return None
+        return miss("inputs-unavailable")
     state = _read_fingerprint_state(backend)
-    if state is None or state["player_revision"] != prior_player:
-        return None
+    if state is None:
+        return miss("invalid-fingerprint" if backend.read(FINGERPRINT_STATE_KEY) else "missing-fingerprint")
+    previous = state.get("component_sha256")
+    changed = "unknown"
+    if components and isinstance(previous, dict) and previous.keys() == components.keys():
+        changed = ",".join(sorted(key for key, value in components.items() if previous[key] != value)) or "none"
+    print(f"[player] full_input_changes={changed}", file=sys.stderr, flush=True)
+    if state["player_revision"] != prior_player:
+        return miss("prior-revision-mismatch")
     if story_mode and base_inputs_sha256 is not None:
         if "base_inputs_sha256" in state:
             if state["base_inputs_sha256"] != base_inputs_sha256:
-                return None
+                return miss("base-inputs-changed")
         elif state["inputs_sha256"] != inputs_sha256:
             # Legacy fingerprint state without base_inputs_sha256: accept one exact full-fingerprint match.
-            return None
+            return miss("legacy-inputs-changed")
     elif (inputs_sha256 is None or state["inputs_sha256"] != inputs_sha256
             or state["skip_stories"] is not True):
-        return None
+        return miss("full-inputs-or-mode-changed")
     try:
         _, counts = player_site.restore(backend, prior_player, verify_blobs=False)
     except (IntegrityError, ValueError, KeyError, TypeError, OSError):
-        return None
+        return miss("prior-index-invalid")
     if counts != state.get("counts"):
-        return None
+        return miss("prior-counts-mismatch")
     if any(counts.get(kind, 0) <= 0 for kind in ("charts", "models", "apk_data")):
-        return None
+        return miss("prior-counts-empty")
+    print("[player] reuse=hit index=verified counts=verified", file=sys.stderr, flush=True)
     return prior_player, counts
 
 
@@ -764,13 +782,14 @@ def build(source, store, apk_data, player_source, player_commit, *, skip_stories
         candidate = Path("CSharp/bin/Release/net10.0/MoenotesAssets.dll")
         if candidate.is_file() and not candidate.is_symlink():
             assembly_sha256 = _file_sha256(candidate)
+    components = {}
     inputs_sha256 = None
     base_inputs_sha256 = None
     if master_root:
         try:
             snapshots = catalog_snapshots if catalog_snapshots is not None else catalog_snapshots_from_store(backend)
             inputs_sha256 = player_inputs_fingerprint(
-                snapshots, master_root, apk_data, skip_stories=player_skip_stories, assembly_sha256=assembly_sha256)
+                snapshots, master_root, apk_data, skip_stories=player_skip_stories, assembly_sha256=assembly_sha256, components=components)
             base_inputs_sha256 = base_player_inputs_fingerprint(
                 snapshots, master_root, apk_data, player_commit=player_commit)
         except (PlayerBuildError, IntegrityError, OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
@@ -778,7 +797,7 @@ def build(source, store, apk_data, player_source, player_commit, *, skip_stories
             base_inputs_sha256 = None
     reused = _reusable_player(backend, prior_root, inputs_sha256=inputs_sha256,
                               force_rebuild=force_rebuild, skip_stories=player_skip_stories,
-                              base_inputs_sha256=base_inputs_sha256 if story_mode else None, story_mode=story_mode)
+                              base_inputs_sha256=base_inputs_sha256 if story_mode else None, story_mode=story_mode, components=components)
     if reused is not None:
         prior_player, counts = reused
         print(f"[player] inputs unchanged; reusing verified player revision {prior_player}", file=sys.stderr, flush=True)
@@ -830,7 +849,7 @@ def build(source, store, apk_data, player_source, player_commit, *, skip_stories
         raise PlayerBuildError("Staged player revision does not match its build")
     if inputs_sha256 is not None:
         state_document = dict(
-            format=FINGERPRINT_FORMAT, inputs_sha256=inputs_sha256, player_revision=player_revision,
+            format=FINGERPRINT_FORMAT, inputs_sha256=inputs_sha256, player_revision=player_revision, component_sha256=components,
             counts=counts, skip_stories=player_skip_stories)
         if base_inputs_sha256 is not None:
             state_document["base_inputs_sha256"] = base_inputs_sha256

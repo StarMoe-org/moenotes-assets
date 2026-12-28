@@ -486,6 +486,7 @@ def _unpack_state_archive(store: Path, archive_path: Path, expected_sha256: str,
     if raw_sha.hexdigest() != expected_sha256 or total_bytes != expected_bytes:
         raise RuntimeError("state archive sha256/size mismatch")
     extracted = 0
+    restored_fingerprint = False
     state_root = (store / "state").resolve()
     with tarfile.open(archive_path, "r:gz") as archive:
         for member in archive:
@@ -508,6 +509,8 @@ def _unpack_state_archive(store: Path, archive_path: Path, expected_sha256: str,
             tmp.write_bytes(data)
             os.replace(tmp, target)
             extracted += 1
+            restored_fingerprint |= is_fingerprint
+    print(f"[store-cache] archive_player_fingerprint_restored={restored_fingerprint}", file=sys.stderr, flush=True)
     return extracted
 
 
