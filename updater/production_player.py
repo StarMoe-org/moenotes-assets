@@ -8,7 +8,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from . import chart_pack, companions, demand, player_site
+from . import chart_pack, companions, demand, player_site, player_delta
 from .pipeline import SOURCES
 from .publication import (ROOT, IntegrityError, checked_hash, digest, encode, read_version,
                           root_collections, root_pointer)
@@ -842,7 +842,11 @@ def build(source, store, apk_data, player_source, player_commit, *, skip_stories
                     charts=counts["charts"], models=counts["models"], apk_data=counts["apk_data"],
                     player_reused=True, **story_report)
 
-    output = source.build_player(skip_stories=player_skip_stories)
+    prior = None
+    if player_skip_stories and not force_rebuild and inputs_sha256:
+        prior = player_delta.load(backend, prior_root.get("player"), components)
+    options = {"prior_items": {path: item["input"] for path, item in prior[0]["items"].items()}} if prior else {}
+    output = source.build_player(skip_stories=player_skip_stories, **options)
     root = Path(output["path"])
     if root.is_symlink() or not root.is_dir():
         raise PlayerBuildError("C# player output is not a local directory")
@@ -861,15 +865,19 @@ def build(source, store, apk_data, player_source, player_commit, *, skip_stories
     chart_pack.build_chart_packs(root)
 
     files, counts = player_site.verify(root)
-    if counts.get("charts", 0) <= 0 or counts.get("models", 0) <= 0 or counts.get("apk_data", 0) <= 0:
-        raise PlayerBuildError("C# player output lacks charts, models, or APK-derived data")
-    if (output.get("charts") != counts["charts"] or output.get("models") != counts["models"]
+    if (counts.get("apk_data", 0) <= 0
             or output.get("apk_sha256") != json.loads((destination / "apk.json").read_bytes())["apk"]["sha256"]
             or output.get("jp_apk_sha256") != json.loads((destination / "jp" / "apk.json").read_bytes())["apk"]["sha256"]):
-        raise PlayerBuildError("C# player counts or APK provenance mismatch")
-
-    player_revision = player_site.stage(backend, root, prior_root.get("player"))
-    restored, saved_counts = player_site.restore(backend, player_revision)
+        raise PlayerBuildError("C# player APK provenance mismatch")
+    if inputs_sha256 and player_skip_stories and "item_inputs" in output:
+        player_revision, files, counts = player_delta.stage(backend, root, output, prior, components, files, counts)
+        restored, saved_counts = player_site.restore(backend, player_revision, verify_blobs=not output["reused_items"])
+    else:
+        if (counts.get("charts", 0) <= 0 or counts.get("models", 0) <= 0 or output.get("reused_items")
+                or output.get("charts") != counts["charts"] or output.get("models") != counts["models"]):
+            raise PlayerBuildError("C# player counts or APK provenance mismatch")
+        player_revision = player_site.stage(backend, root, prior_root.get("player"))
+        restored, saved_counts = player_site.restore(backend, player_revision)
     if restored != files or saved_counts != counts:
         raise PlayerBuildError("Staged player revision does not match its build")
     if inputs_sha256 is not None:

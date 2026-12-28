@@ -44,6 +44,8 @@ public sealed partial class ProductionPlayerTests
         var old = first.Inputs;
         Assert.Equal(3, old.Count);
         Assert.Equal(3, Plan(old).Reused.Count);
+        if (Environment.GetEnvironmentVariable("MOENOTES_SYNTHETIC_PLAN") is { Length: > 0 } fixture)
+            File.WriteAllText(fixture, Json.Write(new { item_inputs = old, reused_items = Plan(old).Reused }));
         Assert.Equal(["models/m.json"], Plan(old, "different").Reused);
         Assert.Equal(2, Plan(old, current: item with { Regions = ["jp"] }).Reused.Count);
         Change(score);

@@ -91,8 +91,9 @@ class AssetSource:
     def plan_bgm(self, region, locale, keys, known=None):
         return self.request("plan", scope="bgm", region=region, locale=locale, keys=keys, known=known)
 
-    def build_player(self, *, skip_stories=False):
-        result = self.request("player", skip_stories=skip_stories)
+    def build_player(self, *, skip_stories=False, prior_items=None):
+        options = {"prior_items": prior_items} if prior_items else {}
+        result = self.request("player", skip_stories=skip_stories, **options)
         if not isinstance(result.get("path"), str):
             raise SourceError("Player builder returned no local output")
         return result

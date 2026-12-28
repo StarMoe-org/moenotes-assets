@@ -1,0 +1,56 @@
+name: Synthetic asset pipeline contract
+on:
+  push:
+    branches: [refactor/github-assets-delta-5bde8d9]
+    paths:
+      - .github/workflows/asset-synthetic.yml
+      - CSharp/**
+      - CSharp.Tests/**
+      - updater/**
+      - tests/**
+      - deploy/store_cache.py
+permissions:
+  contents: read
+jobs:
+  synthetic:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.x
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Install public dependencies
+        run: |
+          python -m pip install -r updater/requirements.txt
+          dotnet restore MoenotesAssets.slnx --locked-mode
+      - name: Synthetic C# plans and Python closure checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          export MOENOTES_SYNTHETIC_PLAN="$RUNNER_TEMP/plan.json"
+          dotnet test CSharp.Tests -c Release --no-restore --results-directory "$RUNNER_TEMP/results" --logger 'trx;LogFileName=synthetic.trx' \
+            --filter 'FullyQualifiedName~ItemReceiptsAreCheckedBeforeExportAgainstCurrentCatalogClosures|FullyQualifiedName~WeakDependenciesCannotCrossSnapshotsAndWireKeysRemainManifestPaths|FullyQualifiedName~RequiresAllFivePinnedScopesAndUsesStablePriority|FullyQualifiedName~SelectsCompleteChartSourcesAndRejectsAnUnresolvableBinding'
+          test -s "$MOENOTES_SYNTHETIC_PLAN"
+          python -B - <<'PY'
+          import os, unittest, xml.etree.ElementTree as ET
+          from pathlib import Path
+          results = ET.parse(Path(os.environ["RUNNER_TEMP"]) / "results/synthetic.trx").findall(".//{*}UnitTestResult")
+          print("C# outcomes:", [(r.get("testName"), r.get("outcome")) for r in results])
+          if len(results) != 4 or any(r.get("outcome") != "Passed" for r in results):
+              raise SystemExit("expected four passed synthetic C# tests, no skips")
+          suite = unittest.defaultTestLoader.loadTestsFromNames([
+              "tests.test_player_delta.DeltaTests",
+              "tests.test_player_reuse.PlayerPlanProtocolTests",
+              "tests.test_player_reuse.ProductionPlayerReuseTests.test_version_bound_receipt_survives_interrupted_pointer_and_archive",
+              "tests.test_store_cache.StoreCacheRecognitionTests.test_lazy_fetch_only_missing_distinct_keys_and_abort_on_bad_bytes",
+          ])
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          if not result.wasSuccessful() or result.skipped or result.testsRun < 11:
+              raise SystemExit("incomplete synthetic Python suite")
+          PY
