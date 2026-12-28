@@ -70,6 +70,19 @@ def normalize_known_hosts(path: Path, host: str) -> None:
               f"key_type={parts[1]} key_len={len(parts[2])}", file=sys.stderr, flush=True)
 
 
+def _direct_store_access() -> bool:
+    """Use unrestricted root rsync directly instead of the store-pull/store-push forced commands."""
+    return os.environ.get("MOENOTES_STORE_RSYNC_DIRECT") == "1"
+
+
+def _pull_rsarg() -> list[str]:
+    return [] if _direct_store_access() else ["--rsync-path=store-pull"]
+
+
+def _push_rsarg() -> list[str]:
+    return [] if _direct_store_access() else ["--rsync-path=store-push"]
+
+
 def _ssh_cmd(args: argparse.Namespace) -> str:
     parts = ["ssh", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=yes"]
     if args.identity:
@@ -98,7 +111,7 @@ def pull(args: argparse.Namespace) -> None:
         "-rltp",
         "--partial",
         "--info=stats2",
-        "--rsync-path=store-pull",
+        *_pull_rsarg(),
         "-e",
         _ssh_cmd(args),
         f"{args.user}@{args.host}:./",
@@ -426,7 +439,7 @@ def _try_pull_state_archive(store: Path, args: argparse.Namespace, ssh: str, wor
     work_dir.mkdir(parents=True, exist_ok=True)
     ptr_local = work_dir / "state-archive.json"
     ptr_cmd = [
-        "rsync", "-rltp", "--rsync-path=store-pull", "-e", ssh,
+        "rsync", "-rltp", *_pull_rsarg(), "-e", ssh,
         f"{args.user}@{args.host}:{_ARCHIVE_PTR_REL}", str(ptr_local),
     ]
     if not _rsync_file_run(ptr_cmd) or not ptr_local.is_file():
@@ -442,7 +455,7 @@ def _try_pull_state_archive(store: Path, args: argparse.Namespace, ssh: str, wor
     archive_local = work_dir / "state-archive.tar.gz"
     archive_local.unlink(missing_ok=True)
     arc_cmd = [
-        "rsync", "-rltp", "--partial", "--rsync-path=store-pull", "-e", ssh,
+        "rsync", "-rltp", "--partial", *_pull_rsarg(), "-e", ssh,
         f"{args.user}@{args.host}:{_ARCHIVE_REL}", str(archive_local),
     ]
     if not _rsync_file_run(arc_cmd) or not archive_local.is_file():
@@ -459,10 +472,10 @@ def _push_state_archive(store: Path, args: argparse.Namespace, ssh: str) -> None
         # Merge checkpoints already published by another concurrent runner so our archive does not drop them.
         try:
             remote_ptr = tmp_dir / "remote-state-archive.json"
-            ptr_cmd = ["rsync", "-rltp", "--rsync-path=store-pull", "-e", ssh,
+            ptr_cmd = ["rsync", "-rltp", *_pull_rsarg(), "-e", ssh,
                        f"{args.user}@{args.host}:{_ARCHIVE_PTR_REL}", str(remote_ptr)]
             remote_arc = tmp_dir / "remote-state-archive.tar.gz"
-            arc_cmd = ["rsync", "-rltp", "--partial", "--rsync-path=store-pull", "-e", ssh,
+            arc_cmd = ["rsync", "-rltp", "--partial", *_pull_rsarg(), "-e", ssh,
                        f"{args.user}@{args.host}:{_ARCHIVE_REL}", str(remote_arc)]
             if _rsync_file_run(ptr_cmd) and remote_ptr.is_file():
                 ptr = json.loads(remote_ptr.read_bytes())
@@ -480,12 +493,12 @@ def _push_state_archive(store: Path, args: argparse.Namespace, ssh: str) -> None
         shutil.copyfile(ptr_local, stage / _ARCHIVE_PTR_REL)
         # Upload archive first, then pointer so readers never see a pointer without its archive bytes.
         arc_cmd = [
-            "rsync", "-rltp", "--partial", "--checksum", "--rsync-path=store-push", "-e", ssh,
+            "rsync", "-rltp", "--partial", "--checksum", *_push_rsarg(), "-e", ssh,
             str(archive_local), f"{args.user}@{args.host}:{_ARCHIVE_REL}",
         ]
         _run(arc_cmd)
         ptr_cmd = [
-            "rsync", "-rltp", "--checksum", "--rsync-path=store-push", "-e", ssh,
+            "rsync", "-rltp", "--checksum", *_push_rsarg(), "-e", ssh,
             str(ptr_local), f"{args.user}@{args.host}:{_ARCHIVE_PTR_REL}",
         ]
         _run(ptr_cmd)
@@ -510,7 +523,7 @@ def pull_meta(args: argparse.Namespace) -> None:
         "-rltpz",
         "--partial",
         "--info=stats2",
-        "--rsync-path=store-pull",
+        *_pull_rsarg(),
         "--include=published/***",
     ]
     if not used_archive:
@@ -542,7 +555,7 @@ def pull_meta(args: argparse.Namespace) -> None:
             "-rltpz",
             "--partial",
             "--info=stats2",
-            "--rsync-path=store-pull",
+            *_pull_rsarg(),
             f"--files-from={flist_path}",
             "-e",
             ssh,
@@ -577,7 +590,7 @@ def push(args: argparse.Namespace) -> None:
         immutable_cmd.append("--exclude=state/")
     immutable_cmd += [
         "--info=stats2",
-        "--rsync-path=store-push",
+        *_push_rsarg(),
         "-e",
         ssh,
         str(store) + os.sep,
@@ -596,7 +609,7 @@ def push(args: argparse.Namespace) -> None:
             "--include=player-build-fingerprint.json",
             "--exclude=*",
             "--info=stats2",
-            "--rsync-path=store-push",
+            *_push_rsarg(),
             "-e",
             ssh,
             str(fingerprint.parent) + os.sep,
@@ -611,7 +624,7 @@ def push(args: argparse.Namespace) -> None:
             "-rltp",
             "--checksum",
             "--info=stats2",
-            "--rsync-path=store-push",
+            *_push_rsarg(),
             "-e",
             ssh,
             str(published) + os.sep,
@@ -626,7 +639,7 @@ def push(args: argparse.Namespace) -> None:
     fingerprint = store / "state" / "player-build-fingerprint.json"
     if fingerprint.is_file() and not fingerprint.is_symlink() and use_archive:
         fp_cmd = [
-            "rsync", "-rltp", "--checksum", "--rsync-path=store-push", "-e", ssh,
+            "rsync", "-rltp", "--checksum", *_push_rsarg(), "-e", ssh,
             str(fingerprint), f"{args.user}@{args.host}:state/player-build-fingerprint.json",
         ]
         _run(fp_cmd)
