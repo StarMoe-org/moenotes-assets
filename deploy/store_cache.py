@@ -83,6 +83,13 @@ def _push_rsarg() -> list[str]:
     return [] if _direct_store_access() else ["--rsync-path=store-push"]
 
 
+def _remote_target(args: argparse.Namespace, rel: str) -> str:
+    if _direct_store_access():
+        base = os.environ.get("MOENOTES_STORE_REMOTE_ROOT", "/mnt/storage/moenotes-assets/store-cache").rstrip("/")
+        return f"{args.user}@{args.host}:{base}/{rel.lstrip('./')}" if rel not in ("./", "") else f"{args.user}@{args.host}:{base}/"
+    return f"{args.user}@{args.host}:{rel}"
+
+
 def _ssh_cmd(args: argparse.Namespace) -> str:
     parts = ["ssh", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=yes"]
     if args.identity:
@@ -114,7 +121,7 @@ def pull(args: argparse.Namespace) -> None:
         *_pull_rsarg(),
         "-e",
         _ssh_cmd(args),
-        f"{args.user}@{args.host}:./",
+        _remote_target(args, "./"),
         str(store) + os.sep,
     ]
     print(f"[store-cache] pulling persistent store from {args.host} -> {store}", file=sys.stderr, flush=True)
@@ -440,7 +447,7 @@ def _try_pull_state_archive(store: Path, args: argparse.Namespace, ssh: str, wor
     ptr_local = work_dir / "state-archive.json"
     ptr_cmd = [
         "rsync", "-rltp", *_pull_rsarg(), "-e", ssh,
-        f"{args.user}@{args.host}:{_ARCHIVE_PTR_REL}", str(ptr_local),
+        _remote_target(args, _ARCHIVE_PTR_REL), str(ptr_local),
     ]
     if not _rsync_file_run(ptr_cmd) or not ptr_local.is_file():
         return False
@@ -456,7 +463,7 @@ def _try_pull_state_archive(store: Path, args: argparse.Namespace, ssh: str, wor
     archive_local.unlink(missing_ok=True)
     arc_cmd = [
         "rsync", "-rltp", "--partial", *_pull_rsarg(), "-e", ssh,
-        f"{args.user}@{args.host}:{_ARCHIVE_REL}", str(archive_local),
+        _remote_target(args, _ARCHIVE_REL), str(archive_local),
     ]
     if not _rsync_file_run(arc_cmd) or not archive_local.is_file():
         return False
@@ -473,10 +480,10 @@ def _push_state_archive(store: Path, args: argparse.Namespace, ssh: str) -> None
         try:
             remote_ptr = tmp_dir / "remote-state-archive.json"
             ptr_cmd = ["rsync", "-rltp", *_pull_rsarg(), "-e", ssh,
-                       f"{args.user}@{args.host}:{_ARCHIVE_PTR_REL}", str(remote_ptr)]
+                       _remote_target(args, _ARCHIVE_PTR_REL), str(remote_ptr)]
             remote_arc = tmp_dir / "remote-state-archive.tar.gz"
             arc_cmd = ["rsync", "-rltp", "--partial", *_pull_rsarg(), "-e", ssh,
-                       f"{args.user}@{args.host}:{_ARCHIVE_REL}", str(remote_arc)]
+                       _remote_target(args, _ARCHIVE_REL), str(remote_arc)]
             if _rsync_file_run(ptr_cmd) and remote_ptr.is_file():
                 ptr = json.loads(remote_ptr.read_bytes())
                 if _rsync_file_run(arc_cmd) and remote_arc.is_file():
@@ -494,12 +501,12 @@ def _push_state_archive(store: Path, args: argparse.Namespace, ssh: str) -> None
         # Upload archive first, then pointer so readers never see a pointer without its archive bytes.
         arc_cmd = [
             "rsync", "-rltp", "--partial", "--checksum", *_push_rsarg(), "-e", ssh,
-            str(archive_local), f"{args.user}@{args.host}:{_ARCHIVE_REL}",
+            str(archive_local), _remote_target(args, _ARCHIVE_REL),
         ]
         _run(arc_cmd)
         ptr_cmd = [
             "rsync", "-rltp", "--checksum", *_push_rsarg(), "-e", ssh,
-            str(ptr_local), f"{args.user}@{args.host}:{_ARCHIVE_PTR_REL}",
+            str(ptr_local), _remote_target(args, _ARCHIVE_PTR_REL),
         ]
         _run(ptr_cmd)
 
@@ -532,7 +539,7 @@ def pull_meta(args: argparse.Namespace) -> None:
         "--exclude=*",
         "-e",
         ssh,
-        f"{args.user}@{args.host}:./",
+        _remote_target(args, "./"),
         str(store) + os.sep,
     ]
     print(f"[store-cache] pulling lightweight metadata (published{' + state' if not used_archive else ''}) from {args.host} -> {store}", file=sys.stderr, flush=True)
@@ -559,7 +566,7 @@ def pull_meta(args: argparse.Namespace) -> None:
             f"--files-from={flist_path}",
             "-e",
             ssh,
-            f"{args.user}@{args.host}:./",
+            _remote_target(args, "./"),
             str(store) + os.sep,
         ]
         print(f"[store-cache] pulling {len(missing)} referenced metadata/thumbnail blobs from {args.host}", file=sys.stderr, flush=True)
@@ -573,7 +580,7 @@ def push(args: argparse.Namespace) -> None:
     if not store.is_dir():
         raise RuntimeError(f"Store directory does not exist: {store}")
     ssh = _ssh_cmd(args)
-    target = f"{args.user}@{args.host}:./"
+    target = _remote_target(args, "./")
     use_archive = os.environ.get("MOENOTES_STORE_CACHE_NO_ARCHIVE") != "1"
     # Phase 1: push immutable store blobs first (skip already-present immutable files).
     # When pushing state via archive, exclude loose state/ so neither side walks 50k+ tiny checkpoint files on HDD.
@@ -613,7 +620,7 @@ def push(args: argparse.Namespace) -> None:
             "-e",
             ssh,
             str(fingerprint.parent) + os.sep,
-            f"{args.user}@{args.host}:state/",
+            _remote_target(args, "state/"),
         ]
         print(f"[store-cache] pushing player fingerprint state to {args.host}", file=sys.stderr, flush=True)
         _run(fp_cmd)
@@ -628,7 +635,7 @@ def push(args: argparse.Namespace) -> None:
             "-e",
             ssh,
             str(published) + os.sep,
-            f"{args.user}@{args.host}:published/",
+            _remote_target(args, "published/"),
         ]
         print(f"[store-cache] pushing published pointers to {args.host}", file=sys.stderr, flush=True)
         _run(ptr_cmd)
@@ -640,7 +647,7 @@ def push(args: argparse.Namespace) -> None:
     if fingerprint.is_file() and not fingerprint.is_symlink() and use_archive:
         fp_cmd = [
             "rsync", "-rltp", "--checksum", *_push_rsarg(), "-e", ssh,
-            str(fingerprint), f"{args.user}@{args.host}:state/player-build-fingerprint.json",
+            str(fingerprint), _remote_target(args, "state/player-build-fingerprint.json"),
         ]
         _run(fp_cmd)
 
