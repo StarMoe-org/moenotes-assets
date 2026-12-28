@@ -226,8 +226,27 @@ class StoreCacheRecognitionTests(unittest.TestCase):
     def test_ssh_cmd_sets_server_alive_options(self):
         args = argparse.Namespace(identity=Path("identity"), known_hosts=Path("known_hosts"), port=22)
         command = store_cache._ssh_cmd(args)
+        self.assertIn("ConnectTimeout=30", command)
         self.assertIn("ServerAliveInterval=30", command)
         self.assertIn("ServerAliveCountMax=6", command)
+
+    def test_archive_errors_classify_stage_and_do_not_log_raw_stderr(self):
+        for name, code, error, expected in (
+            ("state-archive.json", 255, b"Permission denied", "permission-denied"),
+            ("state-archive-next.tar.gz", 255, b"Connection reset", "connection-reset"),
+            ("state-archive.tar.gz", 30, b"", "timeout"),
+            ("state-archive.tar.gz", 23, b"No such file or directory", "missing-file"),
+        ):
+            result = store_cache.subprocess.CompletedProcess([], code, stderr=error + b" private-example")
+            with self.subTest(name=name, error=error), patch.object(store_cache.subprocess, "run", return_value=result) as run:
+                with self.assertRaises(RuntimeError) as caught:
+                    store_cache._rsync_file_run(["rsync", "host:" + name, "local"])
+                self.assertIn("--timeout=180", run.call_args.args[0])
+                message = str(caught.exception)
+                self.assertIn("archive-pointer" if name.endswith("json") else "archive-payload", message)
+                self.assertIn("elapsed_s=", message)
+                self.assertIn("reason=" + expected, message)
+                self.assertNotIn("private-example", message)
 
     def test_build_state_archive_is_deterministic_across_paths_and_mtimes(self):
         write(self.root, f"state/asset/{'a' * 64}.json", b'{"identity":"' + b"a" * 64 + b'"}')

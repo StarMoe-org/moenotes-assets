@@ -92,7 +92,7 @@ def _remote_target(args: argparse.Namespace, rel: str) -> str:
 
 def _ssh_cmd(args: argparse.Namespace) -> str:
     parts = ["ssh", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=yes",
-             "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=6"]
+             "-o", "ConnectTimeout=30", "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=6"]
     if args.identity:
         parts += ["-i", str(args.identity)]
     if args.known_hosts:
@@ -512,14 +512,39 @@ def _unpack_state_archive(store: Path, archive_path: Path, expected_sha256: str,
 
 def _rsync_file_run(command: list[str]) -> bool:
     """Only a positively missing pointer is a valid bootstrap, never an SSH error."""
-    result = subprocess.run(command, check=False, capture_output=True)
+    pointer = command[-2].endswith(_ARCHIVE_PTR_REL)
+    stage = "archive-pointer" if pointer else "archive-payload"
+    started = time.monotonic()
+    print(f"[store-cache] {stage} start", file=sys.stderr, flush=True)
+    # rsync timeout limits idle I/O, not the duration of an active transfer.
+    result = subprocess.run([command[0], "--timeout=180", *command[1:]], check=False, capture_output=True)
+    elapsed = time.monotonic() - started
+    detail = f"stage={stage}, elapsed_s={elapsed:.2f}"
     if result.returncode == 0:
+        print(f"[store-cache] rsync ok {detail}", file=sys.stderr, flush=True)
         return True
-    if (result.returncode == 23 and command[-2].endswith(_ARCHIVE_PTR_REL)
-            and _ARCHIVE_PTR_REL.encode() in result.stderr and b"No such file or directory" in result.stderr
-            and b"Permission denied" not in result.stderr):
+    stderr = result.stderr.lower()
+    if (result.returncode == 23 and pointer and _ARCHIVE_PTR_REL.encode() in stderr
+            and b"no such file or directory" in stderr and b"permission denied" not in stderr):
+        print(f"[store-cache] missing {detail}", file=sys.stderr, flush=True)
         return False
-    raise RuntimeError(f"state archive rsync failed (exit={result.returncode})")
+    # Only fixed labels are logged; stderr can contain identities, paths and host details.
+    categories = (
+        (b"permission denied", "permission-denied"),
+        (b"host key verification failed", "host-key"),
+        (b"remote host identification has changed", "host-key"),
+        (b"could not resolve hostname", "dns"),
+        (b"connection refused", "connection-refused"),
+        (b"connection reset", "connection-reset"),
+        (b"broken pipe", "broken-pipe"),
+        (b"timeout", "timeout"),
+        (b"timed out", "timeout"),
+        (b"connection closed", "connection-closed"),
+        (b"no such file or directory", "missing-file"),
+    )
+    reason = next((label for pattern, label in categories if pattern in stderr),
+                  {30: "timeout", 255: "ssh-transport"}.get(result.returncode, "rsync"))
+    raise RuntimeError(f"state archive rsync failed (exit={result.returncode}, {detail}, reason={reason})")
 
 
 def _archive_pointer(path: Path) -> tuple[str, int, str]:
