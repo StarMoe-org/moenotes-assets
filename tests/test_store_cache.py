@@ -295,6 +295,33 @@ class StoreCacheRecognitionTests(unittest.TestCase):
         self.assertIn("-W", arc_cmd)
         self.assertNotEqual(tracker.read_text(encoding="utf-8").strip(), sha)
 
+    def test_pull_meta_denied_published_pointer_stops_before_tracking_partial_cache(self):
+        args = argparse.Namespace(store=self.root, host="example.test", user="deploy", port=22,
+                                  identity=Path("key"), known_hosts=Path("hosts"))
+        def partial_transfer(command, **kwargs):
+            self.assertIn("--include=published/*/current.json", command)
+            write(self.root, "published/root/current.json", json.dumps({"revision": "a" * 64}).encode())
+            return store_cache.subprocess.CompletedProcess(command, 23, stderr=b"assets/current.json: Permission denied (13)")
+
+        with patch.object(store_cache, "_try_pull_state_archive", return_value=True), \
+             patch.object(store_cache.subprocess, "run", side_effect=partial_transfer) as run:
+            with self.assertRaisesRegex(RuntimeError, "rsync failed .*exit=23"):
+                store_cache.pull_meta(args)
+        run.assert_called_once()
+        for name in (".synced-published-versions.txt", ".synced-store-blobs.txt"):
+            self.assertFalse((self.root / "tmp" / name).exists())
+
+    def test_denied_archive_pointer_is_not_missing_or_empty(self):
+        args = argparse.Namespace(store=self.root, host="example.test", user="deploy", port=22,
+                                  identity=Path("key"), known_hosts=Path("hosts"))
+        denied = store_cache.subprocess.CompletedProcess([], 23, stderr=b"state-archive.json: Permission denied (13)")
+        with patch.dict(os.environ, {"MOENOTES_STORE_CACHE_NO_ARCHIVE": "0"}), \
+             patch.object(store_cache.subprocess, "run", return_value=denied) as run:
+            with self.assertRaisesRegex(RuntimeError, "state archive rsync failed .*exit=23"):
+                store_cache.pull_meta(args)
+        run.assert_called_once()
+        self.assertTrue(run.call_args.args[0][-2].endswith("state-archive.json"))
+
     def test_failed_merge_never_advances_published_pointers(self):
         write(self.root, "published/root/current.json", b"{}")
         args = argparse.Namespace(store=self.root, host="example.test", user="deploy", port=22,
