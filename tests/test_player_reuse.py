@@ -144,6 +144,45 @@ class FakePlayerSource:
                     jp_apk_sha256=APK_JP, story_count=0, story_models=0)
 
 
+class PlayerPlanProtocolTests(unittest.TestCase):
+    def setUp(self):
+        from updater.__main__ import PlayerPlanSource, SOURCES
+        from unittest.mock import Mock
+        self.source = Mock()
+        self.snapshots = [(r, loc, "version", "snapshot") for r, loc in SOURCES.values()]
+        self.source.plan_scores.side_effect = lambda r, loc: {"source": {
+            "region": r, "locale": loc, "resource_version": "version", "snapshot": "snapshot", "metadata_region": r}}
+        self.source.finish.return_value = {"stable": [r for r, _ in SOURCES.values()]}
+        self.wrapper = PlayerPlanSource(self.source, self.snapshots)
+
+    def test_cold_player_pins_once_before_build_and_checks_finish(self):
+        from updater.pipeline import ConflictDuringBuild
+        self.source.build_player.side_effect = lambda **kw: self.assertEqual(self.source.plan_scores.call_count, 5)
+        self.wrapper.build_player(skip_stories=True)
+        self.wrapper.build_stories(story_ids=[1])
+        self.assertEqual(self.source.plan_scores.call_count, 5)
+        self.wrapper.finish()
+        self.source.finish.return_value = {"stable": []}
+        with self.assertRaisesRegex(ConflictDuringBuild, "during assembly"):
+            self.wrapper.finish()
+
+    def test_missing_scope_and_changed_snapshot_stop_before_build(self):
+        from updater.__main__ import PlayerPlanSource, IntegrityError, ConflictDuringBuild
+        with self.assertRaises(IntegrityError):
+            PlayerPlanSource(self.source, self.snapshots[:-1]).build_player()
+        self.source.plan_scores.assert_not_called()
+        self.source.plan_scores.side_effect = None
+        self.source.plan_scores.return_value = {"source": {"snapshot": "changed"}}
+        with self.assertRaisesRegex(ConflictDuringBuild, "before assembly"):
+            self.wrapper.build_player()
+        self.source.build_player.assert_not_called()
+
+    def test_reused_player_has_no_plan_or_extract_requests(self):
+        self.wrapper.finish()
+        self.source.plan_scores.assert_not_called()
+        self.source.build_player.assert_not_called()
+
+
 class PlayerMetadataRestoreTests(unittest.TestCase):
     def make_player(self, base: Path):
         return SiteTests.player(SimpleNamespace(output=base / "site"))

@@ -25,6 +25,46 @@ from .source import open_source
 from .storage import LocalStore, S3Store
 
 
+class PlayerPlanSource:
+    """Pin a fresh worker's catalog scopes on first actual player or story request."""
+    def __init__(self, source, snapshots):
+        self.source = source
+        self.expected = {(r, loc): (version, snapshot) for r, loc, version, snapshot in snapshots}
+        self.planned = {}
+
+    def _pin(self):
+        if set(self.expected) != set(SOURCES.values()):
+            raise IntegrityError("Player requires all five stored catalog snapshots")
+        for language, scope in SOURCES.items():
+            if language in self.planned:
+                continue
+            # No known probe: we need the full snapshot identity, not an unchanged flag.
+            origin = self.source.plan_scores(*scope).get("source", {})
+            actual = origin.get("resource_version"), origin.get("snapshot")
+            region = origin.get("metadata_region")
+            if ((origin.get("region"), origin.get("locale")) != scope or not region
+                    or actual != self.expected[scope]):
+                raise ConflictDuringBuild(f"Player catalog changed before assembly: {language}")
+            self.planned[language] = region
+        print(f"[player] catalog_plans={len(self.planned)} snapshots=verified", file=sys.stderr, flush=True)
+
+    def build_player(self, **kwargs):
+        self._pin()
+        return self.source.build_player(**kwargs)
+
+    def build_stories(self, **kwargs):
+        self._pin()
+        return self.source.build_stories(**kwargs)
+
+    def finish(self):
+        report = self.source.finish()
+        stable = set(report["stable"])
+        for language, region in self.planned.items():
+            if region not in stable:
+                raise ConflictDuringBuild(f"Player catalog changed during assembly: {language}")
+        return report
+
+
 def main():
     parser = argparse.ArgumentParser(description="Build shared assets and nnnotes music data in isolation.")
     parser.add_argument("--scope", choices=("jackets", "scores", "all", "assets"), default="jackets",
@@ -161,7 +201,7 @@ def main():
             force_player = args.force_player or os.environ.get("MOENOTES_FORCE_PLAYER_REBUILD", "").strip().lower() in ("1", "true", "yes")
             def after_prepare(source):
                 prepared_scores = None if args.player_only else getattr(scores, "prepared", None)
-                snapshots = production_player.catalog_snapshots_from_store(store) if args.player_only else None
+                snapshots = player_snapshots if args.player_only else None
                 if isinstance(prepared_scores, dict):
                     try:
                         snapshots = production_player.catalog_snapshots_from_languages(prepared_scores)
@@ -179,7 +219,10 @@ def main():
                             player_stories=player["stories"], player_story_models=player["story_models"],
                             player_story_ids=player.get("story_ids", []),
                             player_story_deferred=player.get("story_deferred", []))
+        player_snapshots = production_player.catalog_snapshots_from_store(store) if args.player_only else None
         with open_source(args.assembly, args.config) as source:
+            if args.player_only:
+                source = PlayerPlanSource(source, player_snapshots)
             report = run_pipelines(source, args.language or SOURCES, pipelines, after_prepare=after_prepare)
     report["elapsed_seconds"] = round(time.monotonic() - started, 3)
     print(json.dumps(report, sort_keys=True))
