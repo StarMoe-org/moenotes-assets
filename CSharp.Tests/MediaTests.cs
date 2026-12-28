@@ -16,22 +16,45 @@ namespace MoenotesAssets.Tests;
 public class MediaTests
 {
     [Fact]
-    public async Task UsmAlphaVideoIsRecordedAsSkipped()
+    public async Task UsmAlphaVideoIsExportedAsAlphaWebm()
+    {
+        using var dir = new TempDirectory(); var config = new Config { CdnRoot = "https://cdn.invalid", FfmpegThreads = 2 };
+        var color = Path.Combine(dir.Path, "color.m2v"); var alpha = Path.Combine(dir.Path, "alpha.m2v");
+        await Processes.Run(config.Ffmpeg, ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=64x48:rate=25", "-t", "0.4", "-c:v", "mpeg2video", "-f", "mpeg2video", color], CancellationToken.None);
+        await Processes.Run(config.Ffmpeg, ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "gradients=size=64x48:rate=25", "-t", "0.4", "-vf", "format=gray", "-c:v", "mpeg2video", "-f", "mpeg2video", alpha], CancellationToken.None);
+        var usm = CriFixture.Usm(File.ReadAllBytes(color), config.CriKey, frames: 10, rate: 25, codec: 1, alpha: true, alphaVideo: File.ReadAllBytes(alpha));
+        var stage = Path.Combine(dir.Path, "stage"); Directory.CreateDirectory(stage);
+        var demuxed = Usm.Demux(WriteTemp(usm), stage, config);
+        Assert.NotNull(demuxed.Alpha);
+
+        var job = Job(config, WriteTemp(usm), Path.Combine(dir.Path, "out"), "CriWare.Assets.CriManaUsmAsset");
+        var result = await Processes.Worker(job, dir.Path, CancellationToken.None);
+        var artifact = Assert.Single(result);
+        Assert.Equal("video/webm", artifact.MediaType); Assert.EndsWith(".webm", artifact.Name);
+        var outputPath = Path.Combine(job.Output, artifact.Name);
+        var probe = await CriMedia.Probe(config, outputPath, CancellationToken.None);
+        var stream = probe["streams"]![0]!;
+        Assert.Equal("vp9", (string?)stream["codec_name"]); Assert.Contains(stream["tags"]!.AsObject(), kv => string.Equals(kv.Key, "alpha_mode", StringComparison.OrdinalIgnoreCase) && (string?)kv.Value == "1");
+        Assert.Equal("10", (string?)stream["nb_read_frames"]); Assert.Equal("25/1", (string?)stream["r_frame_rate"]);
+        Assert.Equal(64, (int?)stream["width"]); Assert.Equal(48, (int?)stream["height"]);
+        // Decoding with libvpx must produce a real non-uniform alpha plane (not all-0 or all-255).
+        var raw = Path.Combine(dir.Path, "alpha.raw");
+        await Processes.Run(config.Ffmpeg, ["-nostdin", "-v", "error", "-c:v", "libvpx-vp9", "-i", outputPath, "-vf", "extractplanes=a", "-frames:v", "1", "-f", "rawvideo", "-y", raw], CancellationToken.None);
+        var plane = await File.ReadAllBytesAsync(raw);
+        Assert.Equal(64 * 48, plane.Length); Assert.True(plane.Min() < plane.Max(), "Alpha plane should have varying values");
+
+        string WriteTemp(byte[] data) { var p = Path.Combine(dir.Path, Guid.NewGuid().ToString("N") + ".usm"); File.WriteAllBytes(p, data); return p; }
+    }
+    [Fact]
+    public async Task UsmAlphaMissingEndMarkerFails()
     {
         using var dir = new TempDirectory(); var config = new Config { CdnRoot = "https://cdn.invalid" };
-        // Demux stops at the @ALP chunk, so the video payload never reaches FFmpeg.
-        var usm = CriFixture.Usm(new byte[0x300], config.CriKey, alpha: true);
-        var builder = WebApplication.CreateBuilder(); builder.Logging.ClearProviders(); builder.WebHost.UseUrls("http://127.0.0.1:0");
-        await using var cdn = builder.Build(); cdn.MapGet("/asset/Android/fixture.bundle", () => Results.Bytes(usm)); await cdn.StartAsync();
-        var url = cdn.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single();
-        await using var service = new AssetService(config with { DataDir = Path.Combine(dir.Path, "data"), CdnRoot = url, AllowLoopbackHttp = true });
-        var catalog = Fixture.Catalog(usm.Length, 0, Catalog.Cri, "CriWare.Assets.CriManaUsmAsset"); var digest = Crypto.Sha256(catalog);
-        File.WriteAllBytes(Path.Combine(dir.Path, "data", "catalogs", digest + ".bin"), catalog);
-        var snapshot = new Snapshot("snapshot", digest, "hk", "zh-Hant", "main", url, "", AssetService.Now); service.Store.IndexSnapshot(snapshot, Catalog.Parse(catalog));
-        var task = await service.Wait(service.StartExport(new(Keys: [Fixture.Key], Snapshot: snapshot.Id)).Id).WaitAsync(TimeSpan.FromSeconds(60));
-        // Skips are counted, not listed.
-        Assert.Equal("succeeded", task.State); Assert.Equal(1, task.Skipped); Assert.Equal(1, task.Completed); Assert.Empty(task.Results);
-        await cdn.StopAsync();
+        var color = Path.Combine(dir.Path, "color.m2v");
+        await Processes.Run(config.Ffmpeg, ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=64x48:rate=25", "-t", "0.4", "-c:v", "mpeg2video", "-f", "mpeg2video", color], CancellationToken.None);
+        var usm = CriFixture.Usm(File.ReadAllBytes(color), config.CriKey, alpha: true, alphaContentsEnd: false);
+        var path = Path.Combine(dir.Path, "bad-alpha.usm"); File.WriteAllBytes(path, usm);
+        var stage = Path.Combine(dir.Path, "stage"); Directory.CreateDirectory(stage);
+        Assert.Throws<InvalidDataException>(() => Usm.Demux(path, stage, config));
     }
     private static WorkerJob Job(Config config, string path, string output, string type) => new(config,
         new(1, "media/fixture", "https://cdn.invalid/asset/Android/fixture", Catalog.Cri, type, [], null),

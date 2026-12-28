@@ -39,6 +39,21 @@ public sealed class StoryVideoSiteTests
             Convert.ToHexStringLower(SHA256.HashData(bytes)), JsonNode.Parse(text))));
     }
 
+    [Fact]
+    public async Task PassesThroughAlphaWebmUnchanged()
+    {
+        using var temp = new TempDirectory();
+        var path = Path.Combine(temp.Path, "00000.webm");
+        await Processes.Run(Config.Ffmpeg, ["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=64x48:rate=25",
+            "-f", "lavfi", "-i", "gradients=size=64x48:rate=25", "-t", "0.4", "-filter_complex", "[1:v]format=gray[a];[0:v][a]alphamerge[v]",
+            "-map", "[v]", "-c:v", "libvpx-vp9", "-b:v", "1M", "-pix_fmt", "yuva420p", "-auto-alt-ref", "0", "-metadata:s:v:0", "alpha_mode=1", path], CancellationToken.None);
+        var bytes = await File.ReadAllBytesAsync(path);
+        var probe = JsonNode.Parse(await Processes.Run(Config.Ffprobe, ["-v", "error", "-count_frames", "-show_streams", "-show_format", "-of", "json", path], CancellationToken.None))!;
+        var artifact = new Artifact("00000.webm", Video.Address, "video/webm", bytes.LongLength, Convert.ToHexStringLower(SHA256.HashData(bytes)), probe);
+        var result = Assert.Single(await PrepareStoryVideoAsync(Config, temp.Path, [artifact], CancellationToken.None));
+        Assert.Equal(artifact, result);
+    }
+
     [Theory]
     [InlineData(true, true)]
     [InlineData(false, false)]

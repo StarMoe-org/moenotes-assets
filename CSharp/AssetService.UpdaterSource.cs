@@ -456,8 +456,8 @@ public sealed partial class AssetService
         "image" => mediaType is "image/png" or "image/webp",
         "text" => mediaType is "application/json" or "text/plain; charset=utf-8" or "application/octet-stream",
         "audio" => mediaType == "audio/mp4",
-        "video" => mediaType == "video/mp4",
-        "cri" => mediaType is "audio/mp4" or "video/mp4",
+        "video" => mediaType is "video/mp4" or "video/webm",
+        "cri" => mediaType is "audio/mp4" or "video/mp4" or "video/webm",
         _ => false
     };
 

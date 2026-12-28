@@ -327,6 +327,11 @@ class AssetTests(unittest.TestCase):
                 selection(rows)
         self.assertEqual(selection([("cri", "Cri/", "Cri/Video/sample")])[0]["converter"], "cri")
         check_output("cri", "sample.mp4", dict(media_type="video/mp4", bytes=1, sha256=digest(b"x")))
+        check_output("cri", "sample.webm", dict(media_type="video/webm", bytes=1, sha256=digest(b"x")))
+        with self.assertRaises(IntegrityError):
+            check_output("cri", "sample.webm", dict(media_type="video/mp4", bytes=1, sha256=digest(b"x")))
+        from updater.publication import object_key
+        self.assertTrue(object_key(dict(media_type="video/webm", sha256="ab" * 32)).endswith(".webm"))
 
 
 @unittest.skipUnless(os.environ.get("MOENOTES_MEDIA_SNAPSHOT"), "Set MOENOTES_MEDIA_SNAPSHOT to the four-key TW store")

@@ -35,7 +35,7 @@ def object_key(ref):
            "application/json": "json", "application/gzip": "gz",
            "text/plain; charset=utf-8": "sus", "application/x-cri-acb": "acb",
            "text/javascript": "js", "application/wasm": "wasm",
-           "audio/mp4": "m4a", "video/mp4": "mp4", "application/octet-stream": "bin"}[ref["media_type"]]
+           "audio/mp4": "m4a", "video/mp4": "mp4", "video/webm": "webm", "application/octet-stream": "bin"}[ref["media_type"]]
     return f"store/{sha[:2]}/{sha}.{ext}"
 
 

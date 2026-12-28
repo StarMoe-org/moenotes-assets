@@ -16,6 +16,7 @@ public sealed partial class AssetService
         token.ThrowIfCancellationRequested();
         Require(files.Length == 1, "Expected one story MP4 artifact");
         var file = files[0];
+        if (file.MediaType == "video/webm") return await PassthroughAlphaWebmAsync(config, output, file, token);
         RequireStoryVideoName(file, webm: false);
         var root = Path.GetFullPath(output);
         var source = Path.Combine(root, file.Name);
@@ -86,6 +87,23 @@ public sealed partial class AssetService
             File.Delete(scratch);
             Directory.Delete(stage);
         }
+    }
+
+    // An alpha USM already yields a playable VP9 alpha WebM; pass it through after checking format and size.
+    private static async Task<Artifact[]> PassthroughAlphaWebmAsync(Config config, string output, Artifact file, CancellationToken token)
+    {
+        RequireStoryVideoName(file, webm: true);
+        var root = Path.GetFullPath(output); var source = Path.Combine(root, file.Name);
+        Require(file.Bytes > 0 && file.Bytes <= config.OutputBytes && File.Exists(source) && !File.GetAttributes(source).HasFlag(FileAttributes.ReparsePoint), "Invalid story alpha WebM");
+        using var stream = File.OpenRead(source);
+        var header = new byte[64]; var read = await stream.ReadAsync(header, token);
+        Require(IsStoryWebm(header.AsSpan(0, read)), "Invalid story alpha WebM header");
+        stream.Position = 0;
+        var digest = Convert.ToHexStringLower(await SHA256.HashDataAsync(stream, token));
+        Require(digest == file.Sha256 && new FileInfo(source).Length == file.Bytes, "Story alpha WebM digest mismatch");
+        var info = StoryVideoProbe(file.Metadata, file.Bytes, webm: true);
+        Require(info.Codec == "vp9" && info.Channels == 0, "Story alpha WebM must be VP9 without audio");
+        return [file];
     }
 
     // ffprobe reports the same demuxer name for Matroska and WebM. Check the muxer's EBML DocType too.

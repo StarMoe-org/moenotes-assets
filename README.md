@@ -111,12 +111,13 @@ materials come from the game's `base.apk` (`apk`, or pulled by [playfetch](https
 | ACB with embedded HCA | AAC-LC M4A with cue-name metadata in its manifest |
 | Full song (`Fwk.Sound.SplitAcbData`: XOR-masked ACB split across TextAssets) | Same as ACB |
 | Supported USM MPEG-2 / IVF video with optional ADX/HCA | VP9 (copied) or H.264, with AAC, in MP4 |
+| USM with CRI alpha stream (`@ALP` + `@SFV`) | VP9 alpha (`yuva420p` via `libvpx-vp9`, `alpha_mode=1`) in WebM |
 
 Asset paths are resolved exactly through bundle containers. Original names are
 labels, never output filesystem paths. Known unsupported types and ambiguous
 labels are counted as skipped before download; decoder/data errors still fail.
-USM alpha video (`@ALP`) and empty sprite atlases are only recognizable after
-download and are also skipped. Skipped items are counted, not listed in results.
+Empty sprite atlases are only recognizable after download and are also skipped.
+Skipped items are counted, not listed in results.
 Raw resource containers are not advertised as successful exports.
 
 Audio uses 96 kbps mono / 192 kbps stereo AAC without normalization. USM ADX/HCA
@@ -129,7 +130,7 @@ frame counts/rates are checked, and available source durations are compared.
 
 Not supported: arbitrary Unity versions/classes, models/scenes/animation, external
 streaming AWB discovery, CPK, arbitrary cue playback, song-segment assembly,
-multichannel audio, alpha or multi-track video. Tight sprites require supported
+multichannel audio, or multi-track video. Tight sprites require supported
 triangle/float-position geometry. Unsupported geometry fails explicitly.
 HCA 3.0 full-band mono/stereo with noise reconstruction is supported; HCA 3.0
 HFR/joint-stereo/MS/ATH modes remain explicitly unsupported. USM header frame

@@ -35,18 +35,19 @@ internal static class CriFixture
             ("SynthTable", Utf(("ReferenceItems", new byte[] { 0, 1, 0, 0 }))), ("WaveformTable", Utf(("MemoryAwbId", 0), ("Streaming", streaming ? 1 : 0), ("EncodeType", 2))));
     }
     // plain: streams written without the CRI mask, as some encoders do; audioCodec false omits the @SFA audio_codec column.
-    public static byte[] Usm(byte[] video, ulong key, int frames = 0, int rate = 25, int codec = 1, byte[]? adx = null, bool alpha = false, bool plain = false, bool audioCodec = true)
+    public static byte[] Usm(byte[] video, ulong key, int frames = 0, int rate = 25, int codec = 1, byte[]? adx = null, bool alpha = false, bool plain = false, bool audioCodec = true, byte[]? alphaVideo = null, bool alphaContentsEnd = true)
     {
         using var stream = new MemoryStream(); Chunk("CRID", 1, Utf(("name", "synthetic"))); Chunk("@SFV", 1, frames == 0 ? Utf(("mpeg_codec", codec)) : Utf(("mpeg_codec", codec), ("total_frames", frames), ("framerate_n", rate), ("framerate_d", 1)));
-        if (alpha) Chunk("@ALP", 1, Utf(("name", "alpha")));
+        if (alpha) Chunk("@ALP", 1, Utf(("mpeg_codec", 1), ("alpha_type", 1)));
         var bytes = (byte[])video.Clone(); var mask = MoenotesAssets.Usm.VideoMask(key);
-        if (bytes.Length >= 0x240 && !plain)
-        {
-            var state = (byte[])mask.Clone(); for (int i = 0; i < 256; i++) { state[i & 31] ^= bytes[0x140 + i]; bytes[0x40 + i] ^= state[i & 31]; }
-            state = mask.Select(b => (byte)~b).ToArray();
-            for (int i = 0x140; i < bytes.Length; i++) { int lane = (i - 0x140) & 31; var original = bytes[i]; bytes[i] ^= state[lane]; state[lane] = (byte)(original ^ ~mask[lane]); }
-        }
+        MaskVideo(bytes, mask, plain);
         Chunk("@SFV", 0, bytes); Chunk("@SFV", 2, "#CONTENTS END"u8.ToArray());
+        if (alpha)
+        {
+            var alphaBytes = (byte[])(alphaVideo ?? video).Clone(); MaskVideo(alphaBytes, mask, plain);
+            Chunk("@ALP", 0, alphaBytes);
+            if (alphaContentsEnd) Chunk("@ALP", 2, "#CONTENTS END"u8.ToArray());
+        }
         if (adx != null)
         {
             // The ADX audio mask is a plain XOR, so masking mirrors Usm.Demux.
@@ -59,6 +60,13 @@ internal static class CriFixture
         {
             var header = new byte[32]; Encoding.ASCII.GetBytes(type).CopyTo(header, 0); BinaryPrimitives.WriteUInt32BigEndian(header.AsSpan(4), (uint)(24 + payload.Length));
             BinaryPrimitives.WriteUInt16BigEndian(header.AsSpan(8), 24); header[15] = (byte)kind; stream.Write(header); stream.Write(payload);
+        }
+        static void MaskVideo(byte[] bytes, byte[] mask, bool plain)
+        {
+            if (bytes.Length < 0x240 || plain) return;
+            var state = (byte[])mask.Clone(); for (int i = 0; i < 256; i++) { state[i & 31] ^= bytes[0x140 + i]; bytes[0x40 + i] ^= state[i & 31]; }
+            state = mask.Select(b => (byte)~b).ToArray();
+            for (int i = 0x140; i < bytes.Length; i++) { int lane = (i - 0x140) & 31; var original = bytes[i]; bytes[i] ^= state[lane]; state[lane] = (byte)(original ^ ~mask[lane]); }
         }
     }
 }

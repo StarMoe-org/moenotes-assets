@@ -217,8 +217,8 @@ optional `snapshot`, `region`, `locale`. Unknown JSON members are rejected.
 An empty prefix selects the entire catalog. Prefix selections collapse aliases
 for an exact target into one export, preferring readable addresses; the browsing
 index still retains every alias. Known unsupported types and ambiguous labels
-are skipped, not downloaded. USM alpha video (`@ALP`) and empty sprite atlases are
-detected after download and also skipped. `skipped` on the task counts them; export
+are skipped, not downloaded. Empty sprite atlases are detected after download
+and also skipped. USM alpha video (`@ALP`) is exported as VP9 alpha WebM. `skipped` on the task counts them; export
 task `results` list only successful and failed items, so a full-catalog task stays
 small. Completed includes successful, skipped and failed items. A succeeded task can
 contain skips; compare completed, skipped and results when checking export coverage. Missing keys
@@ -243,7 +243,9 @@ Separate snapshot manifests can point to the same content-addressed file bytes.
 Each request has its own task; identical snapshot/key/profile exports are reused.
 Profile: `csharp-json-png-webp-aac-h264-v3`; USM video uses its own profile,
 `csharp-usm-mp4-vp9copy-h264-aac-v2`, so video codec changes leave other exports
-reusable. Video files remain `video/mp4`; VP9 sources are copied, others are H.264.
+reusable. Ordinary video files remain `video/mp4` (VP9 copied, others H.264, AAC
+audio). USM files carrying a separate `@ALP` alpha stream merge it with `@SFV` into
+a VP9 `yuva420p` WebM (`video/webm`, `alpha_mode=1`, Opus audio if present).
 Version 2 decodes USM ADX audio with VGAudio instead of FFmpeg.
 
 Missing records return 404; exhausted queue 429; invalid requests 400. Body limit

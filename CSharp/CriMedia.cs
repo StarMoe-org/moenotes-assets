@@ -209,6 +209,7 @@ public static class CriMedia
             source["duration"] = (count * (double)denominator / numerator).ToString("R", CultureInfo.InvariantCulture);
             if (!copy) args.AddRange(["-r", rate]);
         }
+        if (demuxed.Alpha != null) { await AlphaWebm(config, video, demuxed.Alpha, audio, source.AsObject(), demuxed, output, token); return; }
         args.AddRange(["-i", video]);
         if (audio != null)
         {
@@ -226,5 +227,60 @@ public static class CriMedia
         args.AddRange(["-movflags", "+faststart", destination]);
         await Ffmpeg(config, args, token); var probe = await Validate(config, destination, originals.ToArray(), copy ? "vp9" : "h264", copy, token);
         output.Add(destination, output.Job.Target.Key, "video/mp4", probe);
+    }
+    // CRI Mana alpha movies carry color in @SFV and a separate MPEG luma plane in @ALP. Merge them into a VP9
+    // WebM with alpha_mode=1 (VP9 alpha side data plus the Matroska AlphaMode header) so browsers composite it.
+    private static async Task AlphaWebm(Config config, string video, string alpha, string? audio, JsonObject source,
+        Usm.Streams demuxed, Worker.Output output, CancellationToken token)
+    {
+        var alphaProbe = await Probe(config, alpha, token);
+        Require(alphaProbe["streams"]!.AsArray().Count == 1, "Ambiguous USM alpha tracks");
+        var alphaStream = alphaProbe["streams"]![0]!;
+        static long Num(JsonNode? node) => long.TryParse(node?.ToString(), out var v) ? v : -1;
+        var alphaFrames = Num(alphaStream["nb_read_frames"]);
+        Require((string?)alphaStream["codec_type"] == "video" && alphaFrames > 0, "Invalid USM alpha stream");
+        var sourceWidth = (int)Num(source["width"]); var sourceHeight = (int)Num(source["height"]);
+        Require(Num(alphaStream["width"]) == sourceWidth && Num(alphaStream["height"]) == sourceHeight, "USM alpha dimensions mismatch");
+        Require(Num(source["nb_read_frames"]) == alphaFrames, "USM color/alpha frame count mismatch");
+        if (demuxed.Frames is { } expected) Require(alphaFrames == expected, "USM alpha frame count mismatch");
+
+        var rate = $"{demuxed.RateNumerator ?? 25}/{demuxed.RateDenominator ?? 1}";
+        var args = new List<string> { "-r", rate, "-i", video, "-r", rate, "-i", alpha };
+        string? wav = null; int channels = 0;
+        if (audio != null)
+        {
+            wav = audio + ".wav"; var encoded = File.ReadAllBytes(audio);
+            if (audio.EndsWith(".adx", StringComparison.Ordinal)) DecodeAdx(encoded, config, wav); else DecodeHca(encoded, 0, config, wav);
+            var ap = await Probe(config, wav, token); channels = (int?)ap["streams"]?[0]?["channels"] ?? 0; Require(channels is 1 or 2, "Unsupported channels");
+            args.AddRange(["-i", wav]);
+        }
+        args.AddRange(["-filter_complex", "[1:v]format=gray,extractplanes=y[a];[0:v][a]alphamerge[v]", "-map", "[v]"]);
+        if (audio != null) args.AddRange(["-map", "2:a:0"]);
+        args.AddRange(["-c:v", "libvpx-vp9", "-b:v", "4M", "-crf", "30", "-pix_fmt", "yuva420p", "-auto-alt-ref", "0",
+            "-deadline", "good", "-cpu-used", "4", "-row-mt", "1", "-threads", config.FfmpegThreads.ToString(CultureInfo.InvariantCulture)]);
+        if (demuxed.RateNumerator is not null) args.AddRange(["-r", rate]);
+        if (audio != null) args.AddRange(["-c:a", "opus", "-b:a", channels == 1 ? "96k" : "160k"]);
+        args.AddRange(["-metadata:s:v:0", "alpha_mode=1", "-map_metadata", "-1"]);
+        var destination = output.PathFor("webm");
+        args.AddRange(["-f", "webm", destination]);
+        await Ffmpeg(config, args, token);
+        var probe = await ValidateAlpha(config, destination, alphaFrames, sourceWidth, sourceHeight, demuxed.RateNumerator, demuxed.RateDenominator, audio != null, token);
+        output.Add(destination, output.Job.Target.Key, "video/webm", probe);
+    }
+    internal static async Task<JsonObject> ValidateAlpha(Config config, string path, long frames, int width, int height, long? rateNumerator, long? rateDenominator, bool hasAudio, CancellationToken token)
+    {
+        Require(new FileInfo(path).Length <= config.OutputBytes, "Output media budget");
+        var probe = await Probe(config, path, token); var streams = probe["streams"]!.AsArray();
+        Require(streams.Count == (hasAudio ? 2 : 1), "Alpha WebM track count mismatch");
+        var video = streams.FirstOrDefault(s => (string?)s?["codec_type"] == "video") ?? throw new InvalidDataException("Alpha WebM video missing");
+        Require((string?)video["codec_name"] == "vp9", "Alpha WebM must be VP9");
+        Require(video["tags"]?.AsObject() is { } tags && tags.Any(kv => string.Equals(kv.Key, "alpha_mode", StringComparison.OrdinalIgnoreCase) && (string?)kv.Value == "1"), "Alpha WebM missing alpha_mode tag");
+        Require((int?)video["width"] == ((width + 1) / 2 * 2) && (int?)video["height"] == ((height + 1) / 2 * 2), "Alpha WebM dimensions changed");
+        Require(long.TryParse(video["nb_read_frames"]?.ToString(), out var decoded) && decoded == frames, "Alpha WebM frame count mismatch");
+        if (rateNumerator is { } n && rateDenominator is { } d)
+            Require(Math.Abs(FrameRate(video) - (double)n / d) < 0.001, "Alpha WebM frame rate changed");
+        // ffprobe counts packets for copied VP9 tracks; decoding through libvpx also exercises the alpha side data.
+        await Ffmpeg(config, ["-c:v", "libvpx-vp9", "-i", path, "-map", "0:v:0", "-vf", "extractplanes=a", "-f", "null", "-"], token);
+        return probe;
     }
 }

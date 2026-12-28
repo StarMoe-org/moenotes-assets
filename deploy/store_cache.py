@@ -119,6 +119,7 @@ _MEDIA_EXT = {
     "application/wasm": "wasm",
     "audio/mp4": "m4a",
     "video/mp4": "mp4",
+    "video/webm": "webm",
     "application/octet-stream": "bin",
 }
 

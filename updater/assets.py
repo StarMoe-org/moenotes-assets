@@ -15,8 +15,8 @@ FORMATS = {
     "text": {".json": "application/json", ".txt": "text/plain; charset=utf-8", ".sus": "text/plain; charset=utf-8",
              ".bin": "application/octet-stream"},
     "audio": {".m4a": "audio/mp4"},
-    "video": {".mp4": "video/mp4"},
-    "cri": {".m4a": "audio/mp4", ".mp4": "video/mp4"},
+    "video": {".mp4": "video/mp4", ".webm": "video/webm"},
+    "cri": {".m4a": "audio/mp4", ".mp4": "video/mp4", ".webm": "video/webm"},
 }
 
 

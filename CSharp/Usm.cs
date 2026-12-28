@@ -5,7 +5,7 @@ namespace MoenotesAssets;
 // Mask derivation follows the CRI USM interoperability implementation in cridecoder (MIT).
 public static class Usm
 {
-    public sealed record Streams(string Video, string? Audio, long? Frames, long? RateNumerator, long? RateDenominator);
+    public sealed record Streams(string Video, string? Audio, long? Frames, long? RateNumerator, long? RateDenominator, string? Alpha = null);
     public static Streams Demux(string path, string stage, Config config)
     {
         var mask = VideoMask(config.CriKey); var audioMask = mask.Select((b, i) => (i & 1) == 0 ? (byte)~b : "URUC"u8[(i >> 1) & 3]).ToArray();
@@ -13,68 +13,95 @@ public static class Usm
         var masked = Masked(input, mask, config);
         var videoPath = Path.Combine(stage, "video.m2v"); var audioPath = Path.Combine(stage, "audio.hca");
         using var video = File.Create(videoPath); using var audio = File.Create(audioPath);
+        string? alphaPath = null; FileStream? alphaFile = null;
         var channels = new HashSet<(string, byte)>(); var ended = new HashSet<(string, byte)>();
-        int? audioCodec = null, videoCodec = null; long total = 0;
+        var alphaChannels = new HashSet<(string, byte)>(); var alphaEnded = new HashSet<(string, byte)>();
+        int? audioCodec = null, videoCodec = null, alphaType = null; bool? alphaMasked = null; long total = 0;
         long? frames = null, rateNumerator = null, rateDenominator = null;
-        while (input.Position < input.Length)
+        try
         {
-            var start = input.Position; input.ReadExactly(header); var type = Encoding.ASCII.GetString(header, 0, 4);
-            var size = BinaryPrimitives.ReadUInt32BigEndian(header.AsSpan(4)); var offset = BinaryPrimitives.ReadUInt16BigEndian(header.AsSpan(8));
-            var padding = BinaryPrimitives.ReadUInt16BigEndian(header.AsSpan(10)); var channel = header[12]; var kind = header[15] & 3;
-            Require(size >= 24 && start + 8 + size <= input.Length && offset >= 24 && offset + padding <= size, "Invalid USM chunk range");
-            if (type == "@ALP") throw new UnsupportedInputException("Unsupported USM alpha video (@ALP)");
-            Require(type is "CRID" or "@SFV" or "@SFA" or "@CUE", "Unsupported USM stream");
-            var length = size - offset - padding; Require(length <= Math.Min(config.ExpandedBytes, 256L << 20), "USM chunk budget");
-            input.Position = start + 8 + offset; var bytes = new byte[length]; input.ReadExactly(bytes);
-            if (type is "@SFV" or "@SFA")
+            while (input.Position < input.Length)
             {
-                channels.Add((type, channel)); Require(channels.Count(c => c.Item1 == type) == 1, "Multiple USM tracks");
-                if (kind == 1 && bytes.AsSpan().StartsWith("@UTF"u8))
+                var start = input.Position; input.ReadExactly(header); var type = Encoding.ASCII.GetString(header, 0, 4);
+                var size = BinaryPrimitives.ReadUInt32BigEndian(header.AsSpan(4)); var offset = BinaryPrimitives.ReadUInt16BigEndian(header.AsSpan(8));
+                var padding = BinaryPrimitives.ReadUInt16BigEndian(header.AsSpan(10)); var channel = header[12]; var kind = header[15] & 3;
+                Require(size >= 24 && start + 8 + size <= input.Length && offset >= 24 && offset + padding <= size, "Invalid USM chunk range");
+                Require(type is "CRID" or "@SFV" or "@SFA" or "@CUE" or "@ALP", "Unsupported USM stream");
+                var length = size - offset - padding; Require(length <= Math.Min(config.ExpandedBytes, 256L << 20), "USM chunk budget");
+                input.Position = start + 8 + offset; var bytes = new byte[length]; input.ReadExactly(bytes);
+                if (type == "@ALP")
                 {
-                    var rows = CriTables.Parse(bytes); Require(rows.Length > 0, "Empty USM stream header");
-                    if (type == "@SFA") { if (rows[0].ContainsKey("audio_codec")) audioCodec = (int)rows[0].Number("audio_codec"); }
-                    else
+                    // CRI Mana alpha channel: a separate MPEG video stream carrying the alpha plane.
+                    if (kind == 1 && bytes.AsSpan().StartsWith("@UTF"u8))
                     {
-                        videoCodec = (int)rows[0].Number("mpeg_codec", -1);
-                        if (rows[0].ContainsKey("total_frames")) { frames = rows[0].Number("total_frames"); Require(frames > 0, "Invalid USM frame count"); }
-                        if (rows[0].ContainsKey("framerate_n") || rows[0].ContainsKey("framerate_d"))
+                        var rows = CriTables.Parse(bytes); Require(rows.Length > 0, "Empty USM alpha header");
+                        if (rows[0].ContainsKey("alpha_type")) alphaType = (int)rows[0].Number("alpha_type");
+                        Require(alphaType is null or 1, $"Unsupported USM alpha_type ({alphaType})");
+                    }
+                    if (kind == 2 && bytes.AsSpan().StartsWith("#CONTENTS END"u8)) alphaEnded.Add((type, channel));
+                    if (kind == 0)
+                    {
+                        Require(!alphaEnded.Contains((type, channel)), "USM alpha data after stream end");
+                        alphaChannels.Add((type, channel)); Require(alphaChannels.Count == 1, "Multiple USM alpha tracks");
+                        alphaPath ??= Path.Combine(stage, "alpha.m2v");
+                        alphaFile ??= File.Create(alphaPath);
+                        total += bytes.Length; Require(total <= config.ExpandedBytes, "USM expansion budget");
+                        alphaMasked ??= IsAlphaMasked(bytes, mask);
+                        if (alphaMasked.Value) UnmaskVideo(bytes, mask); alphaFile.Write(bytes);
+                    }
+                }
+                else if (type is "@SFV" or "@SFA")
+                {
+                    channels.Add((type, channel)); Require(channels.Count(c => c.Item1 == type) == 1, "Multiple USM tracks");
+                    if (kind == 1 && bytes.AsSpan().StartsWith("@UTF"u8))
+                    {
+                        var rows = CriTables.Parse(bytes); Require(rows.Length > 0, "Empty USM stream header");
+                        if (type == "@SFA") { if (rows[0].ContainsKey("audio_codec")) audioCodec = (int)rows[0].Number("audio_codec"); }
+                        else
                         {
-                            rateNumerator = rows[0].Number("framerate_n"); rateDenominator = rows[0].Number("framerate_d");
-                            Require(rateNumerator > 0 && rateDenominator > 0 && (double)rateNumerator / rateDenominator <= 240, "Invalid USM frame rate");
+                            videoCodec = (int)rows[0].Number("mpeg_codec", -1);
+                            if (rows[0].ContainsKey("total_frames")) { frames = rows[0].Number("total_frames"); Require(frames > 0, "Invalid USM frame count"); }
+                            if (rows[0].ContainsKey("framerate_n") || rows[0].ContainsKey("framerate_d"))
+                            {
+                                rateNumerator = rows[0].Number("framerate_n"); rateDenominator = rows[0].Number("framerate_d");
+                                Require(rateNumerator > 0 && rateDenominator > 0 && (double)rateNumerator / rateDenominator <= 240, "Invalid USM frame rate");
+                            }
+                        }
+                    }
+                    if (kind == 2 && bytes.AsSpan().StartsWith("#CONTENTS END"u8)) ended.Add((type, channel));
+                    if (kind == 0)
+                    {
+                        Require(!ended.Contains((type, channel)), "USM data after stream end");
+                        total += bytes.Length; Require(total <= config.ExpandedBytes, "USM expansion budget");
+                        if (type == "@SFV") { if (masked) UnmaskVideo(bytes, mask); video.Write(bytes); }
+                        else
+                        {
+                            // Some encoders omit audio_codec; the stream's first bytes then identify ADX (0x8000) or HCA
+                            // (its magic, with or without the high-bit mask).
+                            audioCodec ??= bytes is [0x80, 0x00, ..] ? 2
+                                : bytes is [var h, var c, var a, 0, ..] && (h & 0x7f) == 'H' && (c & 0x7f) == 'C' && (a & 0x7f) == 'A' ? 4 : (int?)null;
+                            Require(audioCodec is 2 or 4, "Unsupported USM audio codec");
+                            if (audioCodec == 2 && masked) for (int i = 0x140; i < bytes.Length; i++) bytes[i] ^= audioMask[(i - 0x140) & 31];
+                            audio.Write(bytes);
                         }
                     }
                 }
-                if (kind == 2 && bytes.AsSpan().StartsWith("#CONTENTS END"u8)) ended.Add((type, channel));
-                if (kind == 0)
-                {
-                    Require(!ended.Contains((type, channel)), "USM data after stream end");
-                    total += bytes.Length; Require(total <= config.ExpandedBytes, "USM expansion budget");
-                    if (type == "@SFV") { if (masked) UnmaskVideo(bytes, mask); video.Write(bytes); }
-                    else
-                    {
-                        // Some encoders omit audio_codec; the stream's first bytes then identify ADX (0x8000) or HCA
-                        // (its magic, with or without the high-bit mask).
-                        audioCodec ??= bytes is [0x80, 0x00, ..] ? 2
-                            : bytes is [var h, var c, var a, 0, ..] && (h & 0x7f) == 'H' && (c & 0x7f) == 'C' && (a & 0x7f) == 'A' ? 4 : (int?)null;
-                        Require(audioCodec is 2 or 4, "Unsupported USM audio codec");
-                        if (audioCodec == 2 && masked) for (int i = 0x140; i < bytes.Length; i++) bytes[i] ^= audioMask[(i - 0x140) & 31];
-                        audio.Write(bytes);
-                    }
-                }
+                input.Position = start + 8 + size;
             }
-            input.Position = start + 8 + size;
         }
+        finally { alphaFile?.Dispose(); }
         Require(video.Length > 0 && channels.SetEquals(ended), "USM stream missing end marker");
         Require(!channels.Any(c => c.Item1 == "@SFA") || audio.Length > 0, "USM audio missing");
+        Require(alphaPath == null || (alphaEnded.Count > 0 && alphaChannels.SetEquals(alphaEnded) && new FileInfo(alphaPath).Length > 0), "USM alpha stream missing end marker");
         video.Flush(); audio.Flush(); video.Dispose(); audio.Dispose();
         // Windows cannot rename a file that is still open.
         var magic = new byte[4];
         using (var check = File.OpenRead(videoPath)) check.ReadExactly(magic);
-        if (magic.AsSpan().SequenceEqual("DKIF"u8)) { var renamed = Path.Combine(stage, "video.ivf"); File.Move(videoPath, renamed); videoPath = renamed; }
+        if (magic.AsSpan().SequenceEqual("DKIF"u8)) { var renamed = Path.Combine(stage, "video.ivf"); File.Move(videoPath, renamed, overwrite: true); videoPath = renamed; }
         else Require(videoCodec is null or 1 or 0, "Unsupported USM video codec");
-        if (new FileInfo(audioPath).Length == 0) return new(videoPath, null, frames, rateNumerator, rateDenominator);
-        if (audioCodec == 2) { var renamed = Path.Combine(stage, "audio.adx"); File.Move(audioPath, renamed); audioPath = renamed; }
-        return new(videoPath, audioPath, frames, rateNumerator, rateDenominator);
+        if (new FileInfo(audioPath).Length == 0) return new(videoPath, null, frames, rateNumerator, rateDenominator, alphaPath);
+        if (audioCodec == 2) { var renamed = Path.Combine(stage, "audio.adx"); File.Move(audioPath, renamed, overwrite: true); audioPath = renamed; }
+        return new(videoPath, audioPath, frames, rateNumerator, rateDenominator, alphaPath);
     }
     /// <summary>
     /// Whether the streams are masked. Some encoders write plain MPEG, which unmasking would destroy, so the first
@@ -109,6 +136,14 @@ public static class Usm
             return true;
         }
         finally { input.Position = 0; }
+    }
+    // @ALP carries an MPEG sequence header whose start code is plain even when the rest is masked; compare start-code
+    // density past the always-plain prefix like Masked() does, so an alpha stream decides for itself.
+    private static bool IsAlphaMasked(ReadOnlySpan<byte> bytes, byte[] mask)
+    {
+        if (bytes.Length < 0x240) return true;
+        var unmasked = bytes.ToArray(); UnmaskVideo(unmasked, mask);
+        return StartCodes(unmasked.AsSpan(0x40)) >= StartCodes(bytes[0x40..]);
     }
     private static int StartCodes(ReadOnlySpan<byte> data)
     {
