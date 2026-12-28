@@ -341,6 +341,15 @@ def _master_snapshot_label(master_root: Path, region: str) -> str:
     return "unknown"
 
 
+def _ready_adv_ids(pool: StoryPoolIngester, region: str) -> set[int]:
+    doc = pool.read_pool_ready(region)
+    ids: set[int] = set()
+    for row in (doc or {}).get("stories", []):
+        if isinstance(row, dict) and type(row.get("advId")) is int and row["advId"] > 0:
+            ids.add(row["advId"])
+    return ids
+
+
 @contextmanager
 def release_story_specs(
     pool_dir: str | Path,
@@ -353,14 +362,20 @@ def release_story_specs(
     config: str | Path,
     source_opener: Callable[..., Any] | None = None,
     story_failures: list[dict[str, Any]] | None = None,
+    skip_tw_covered_jp: bool = True,
 ) -> Iterator[list[dict[str, Any]]]:
     """Build candidate C# story sites (`stories_only=True`) and keep the C# source temp dir alive while yielding specs.
 
     C# story builds isolate per-episode failures (`isolate_story_errors=True`); isolated failures reported by C#
     are appended to `story_failures` when a list is supplied so `main()` can report exit 1 after sync/push.
 
-    For `max_stories > 0`, only advIds already ready in EVERY requested region are skipped (intersection, not union),
-    so an episode ready in `tw` but missing in `jp` is never skipped during multi-region backfill.
+    For `max_stories > 0`:
+    - When `skip_tw_covered_jp` is true (the default, matching `nnnotes/story-site.yml` and moenotes'
+      `mergeStorySiteEntries`), advIds already ready in `tw` are skipped for `jp` too. So for `["jp"]` runs (even when
+      `max_stories == 0`) `tw`-ready IDs are added to `story_skip_ids`, and for `["tw", "jp"]` batches with
+      `max_stories > 0` every `tw`-ready episode is already complete in both regions and skipped up front.
+    - When `skip_tw_covered_jp` is false, only advIds already ready in EVERY requested region are skipped
+      (intersection, not union), so an episode ready in `tw` but missing in `jp` is never skipped during backfill.
     """
     if type(max_stories) is not int or max_stories < 0:
         raise StoryPoolError("max_stories must be a non-negative integer")
@@ -369,19 +384,21 @@ def release_story_specs(
     if not master_path.is_dir() or not apk_path.is_dir():
         raise StoryPoolError("master_root and apk_data must be existing directories")
 
+    pool = StoryPoolIngester(pool_dir, publish_public_meta=False)
+    tw_ready_ids: set[int] = set()
+    if skip_tw_covered_jp and "jp" in selected_regions:
+        tw_ready_ids = _ready_adv_ids(pool, "tw")
+
     skip_ids: set[int] = set()
     if max_stories > 0:
-        pool = StoryPoolIngester(pool_dir, publish_public_meta=False)
-        per_region: list[set[int]] = []
-        for reg in selected_regions:
-            doc = pool.read_pool_ready(reg)
-            ids: set[int] = set()
-            for row in (doc or {}).get("stories", []):
-                if isinstance(row, dict) and type(row.get("advId")) is int and row["advId"] > 0:
-                    ids.add(row["advId"])
-            per_region.append(ids)
-        if per_region:
-            skip_ids = set.intersection(*per_region)
+        if skip_tw_covered_jp and "tw" in selected_regions and "jp" in selected_regions:
+            skip_ids |= tw_ready_ids
+        else:
+            per_region = [_ready_adv_ids(pool, reg) for reg in selected_regions]
+            if per_region:
+                skip_ids |= set.intersection(*per_region)
+    if selected_regions == ["jp"] and tw_ready_ids:
+        skip_ids |= tw_ready_ids
 
     if source_opener is None:
         from updater.source import open_source
@@ -395,7 +412,7 @@ def release_story_specs(
                 if scope_region in selected_scope_set:
                     source.plan_catalog(scope_region, locale, skip_stories=False)
             result = source.build_stories(
-                story_skip_ids=sorted(skip_ids) if (skip_ids and max_stories > 0) else None,
+                story_skip_ids=sorted(skip_ids) if skip_ids else None,
                 story_batch_limit=max_stories,
                 story_regions=selected_regions,
                 isolate_story_errors=True,
@@ -431,6 +448,8 @@ def release_story_specs(
                             adv_id = int(stem) if stem.isdigit() else None
                         if not adv_id or adv_id <= 0:
                             continue
+                        if skip_tw_covered_jp and reg == "jp" and adv_id in tw_ready_ids:
+                            continue
                         specs.append({
                             "advId": adv_id,
                             "region": reg,
@@ -454,11 +473,13 @@ def build_release_story_specs(
     assembly: str | Path,
     config: str | Path,
     source_opener: Callable[..., Any] | None = None,
+    skip_tw_covered_jp: bool = True,
 ) -> list[dict[str, Any]]:
     """Build candidate C# story sites (`stories_only=True`) and return producer specs for ingestion."""
     with release_story_specs(
         pool_dir, regions, max_stories=max_stories, master_root=master_root,
         apk_data=apk_data, assembly=assembly, config=config, source_opener=source_opener,
+        skip_tw_covered_jp=skip_tw_covered_jp,
     ) as specs:
         return specs
 
@@ -472,6 +493,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
                         help="Build candidate story sites directly with C# asset-source before ingesting")
     parser.add_argument("--regions", default="tw,jp", help="Comma-separated regions for --from-release (default: tw,jp)")
     parser.add_argument("--max-stories", type=int, default=50, help="Max new stories per region batch (0 = all)")
+    parser.add_argument("--include-tw-covered-jp", dest="skip_tw_covered_jp", action="store_false", default=True,
+                        help="Also build/ingest JP episodes that are already ready in tw (disabled by default)")
     parser.add_argument("--master-root", type=Path, help="MasterData mirror root for --from-release")
     parser.add_argument("--apk-data", type=Path, help="Verified APK data directory for --from-release")
     parser.add_argument("--assembly", type=Path, default=Path("CSharp/bin/Release/net10.0/MoenotesAssets.dll"))
@@ -527,6 +550,7 @@ def main(argv: list[str] | None = None) -> int:
                 master_root=args.master_root, apk_data=args.apk_data,
                 assembly=args.assembly, config=args.config,
                 story_failures=build_failures,
+                skip_tw_covered_jp=args.skip_tw_covered_jp,
             ) as specs:
                 summary = produce_story_pool(
                     specs, args.pool_dir, args.region, builder=builder_override,
