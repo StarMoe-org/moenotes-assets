@@ -31,6 +31,7 @@ def main():
                         help="all includes jackets, scores, supported general catalog assets and the player by default")
     parser.add_argument("--skip-stories", action="store_true",
                         help="Defer story assets and skip player story production (scope all)")
+    parser.add_argument("--player-only", action="store_true", help="Assemble from completed local language publications without rerunning extraction")
     parser.add_argument("--skip-player", action="store_true",
                         help="Build and verify selected language data without staging the multi-region player (scope all)")
     parser.add_argument("--force-player", action="store_true",
@@ -93,6 +94,8 @@ def main():
             parser.error("--story-batch-limit must be a nonnegative integer")
         if story_batch_limit < 0:
             parser.error("--story-batch-limit must be a nonnegative integer")
+    if args.player_only and (args.scope != "all" or args.skip_player or args.language or args.verify):
+        parser.error("--player-only requires --scope all and complete stored publications")
     if args.scope == "all" and not args.skip_player:
         if args.language and set(args.language) != SOURCES.keys():
             parser.error("Player build requires all five languages; use --skip-player for a language-only build")
@@ -126,18 +129,19 @@ def main():
         store = S3Store(boto3.client("s3"), args.s3_bucket, args.prefix)
     started = time.monotonic()
     pipelines = []
-    if args.scope == "assets":
-        pipelines.append(AssetUpdater(store, selected, verify=args.verify))
-    if args.scope in ("jackets", "all"):
-        pipelines.append(Updater(store, JacketEncoder(), verify=args.verify, allow_tw_ja=args.allow_tw_ja))
-    if args.scope == "all":
-        pipelines.append(CatalogAssetUpdater(store, verify=args.verify, skip_stories=args.skip_stories))
-    if args.scope in ("scores", "all"):
-        deck = musicdata.Deck(aptitude=args.gekisou_aptitude, cache=args.stats_cache) if args.deck else None
-        replay = Replay(deck, args.replay_engine, args.recommend_engine) if args.replay else None
-        encoder = MusicEncoder(deck, bgm=args.bgm, replay=replay)
-        scores = ScoreUpdater(store, MasterData(args.master_root, deck=args.deck), encoder, verify=args.verify)
-        pipelines.append(scores)
+    if not args.player_only:
+        if args.scope == "assets":
+            pipelines.append(AssetUpdater(store, selected, verify=args.verify))
+        if args.scope in ("jackets", "all"):
+            pipelines.append(Updater(store, JacketEncoder(), verify=args.verify, allow_tw_ja=args.allow_tw_ja))
+        if args.scope == "all":
+            pipelines.append(CatalogAssetUpdater(store, verify=args.verify, skip_stories=args.skip_stories))
+        if args.scope in ("scores", "all"):
+            deck = musicdata.Deck(aptitude=args.gekisou_aptitude, cache=args.stats_cache) if args.deck else None
+            replay = Replay(deck, args.replay_engine, args.recommend_engine) if args.replay else None
+            encoder = MusicEncoder(deck, bgm=args.bgm, replay=replay)
+            scores = ScoreUpdater(store, MasterData(args.master_root, deck=args.deck), encoder, verify=args.verify)
+            pipelines.append(scores)
     if args.offline:
         report = scores.replay(args.language)
     else:
@@ -156,8 +160,8 @@ def main():
             assembly_sha256 = hashlib.sha256(args.assembly.read_bytes()).hexdigest()
             force_player = args.force_player or os.environ.get("MOENOTES_FORCE_PLAYER_REBUILD", "").strip().lower() in ("1", "true", "yes")
             def after_prepare(source):
-                prepared_scores = getattr(scores, "prepared", None)
-                snapshots = None
+                prepared_scores = None if args.player_only else getattr(scores, "prepared", None)
+                snapshots = production_player.catalog_snapshots_from_store(store) if args.player_only else None
                 if isinstance(prepared_scores, dict):
                     try:
                         snapshots = production_player.catalog_snapshots_from_languages(prepared_scores)

@@ -210,6 +210,8 @@ jobs:
           echo "Selected languages: $INPUT_LANGUAGES"
 
           echo "=== Step 3: Run incremental updater for selected languages ($INPUT_LANGUAGES) ==="
+          export MOENOTES_ART_LANGUAGES="$INPUT_LANGUAGES"
+          export MOENOTES_ART_READY=""
           IFS=',' read -ra LANGS <<< "$INPUT_LANGUAGES"
           for lang in "${LANGS[@]}"; do
             lang="$(echo "$lang" | xargs)"
@@ -221,6 +223,7 @@ jobs:
               --store "$STORE" --master-root "$MASTER"
           done
 
+          export MOENOTES_ART_READY="$INPUT_LANGUAGES"
           echo "=== Step 3b: Build the screenshot recognition companion bundle from local master + store ==="
           if [ "$INCLUDE_RECOGNITION" = "true" ]; then
             "$PYTHON" -B -m deploy.prepare_recognition \
@@ -250,8 +253,7 @@ jobs:
           if [ "$INCLUDE_SLIDEPUZZLE" = "true" ]; then
             COMPANIONS_ARGS+=(--companions-source "$SLIDEPUZZLE")
           fi
-          "$PYTHON" -B -m updater --scope all --replay \
-            --replay-engine "$WASM/replay" --recommend-engine "$WASM/recommend" \
+          "$PYTHON" -B -m updater --scope all --player-only \
             --skip-stories "${FORCE_PLAYER_ARGS[@]}" "${STORY_ARGS[@]}" \
             "${COMPANIONS_ARGS[@]}" \
             --config "$WORK/config.gha.toml" --store "$STORE" --master-root "$MASTER" \

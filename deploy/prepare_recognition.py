@@ -665,10 +665,25 @@ def _art_plan(cards, assets_languages, store_root):
     return resolved
 
 
+def _require_production_complete(root, plan):
+    if os.environ.get("MOENOTES_LAZY_STORE") != "1":
+        return
+    planned = os.environ.get("MOENOTES_ART_LANGUAGES")
+    require(planned and planned == os.environ.get("MOENOTES_ART_READY"),
+            "Artwork production pending; complete selected language updates before recognition")
+    prior = root / "tmp" / ".prior-art.txt"
+    require(prior.is_file(), "Missing pre-production artwork inventory")
+    historical = set(prior.read_text(encoding="utf-8").splitlines())
+    for _, path, label in plan:
+        require((root / path).is_file() or path in historical,
+                f"{label}: newly produced artwork is missing; refusing remote recovery")
+
+
 def resolve_art(cards, assets_languages, store_root):
     from deploy.store_cache import ensure_blobs
     root = Path(store_root).absolute()
     plan = _art_plan(cards, assets_languages, store_root)
+    _require_production_complete(root, plan)
     ensure_blobs(root, (path for _, path, _ in plan), "recognition-encoder")
     resolved = []
     for art, rel_path, label in plan:
@@ -945,6 +960,7 @@ def _run_prepare(output, master_root, store_root, cache_dir, regions, token, spe
     lazy = os.environ.get("MOENOTES_LAZY_STORE") == "1"
     if lazy:
         plan = _art_plan(cards, languages, store_root)
+        _require_production_complete(Path(store_root), plan)
         fingerprint = digest(canonical({"recipe": RECIPE, "spec": spec, "cards": cards,
                                         "sources": [{k: row[k] for k in ("region", "masterVersion", "tables")} for row in sources],
                                         "art": [art for art, _, _ in plan]}))

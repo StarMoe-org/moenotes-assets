@@ -681,7 +681,7 @@ def ensure_blobs(store: Path, paths: Iterable[str], group: str) -> None:
         args = argparse.Namespace(host=os.environ["MOENOTES_ASSET_DEPLOY_HOST"], user="moenotes-assets-deploy",
                                   identity=Path(os.environ["MOENOTES_LAZY_KEY"]), port=22,
                                   known_hosts=Path(os.environ["MOENOTES_LAZY_HOSTS"]))
-        print(f"[store-cache] group={group} reason=missing-content requested={len(requested)} missing={len(missing)}", file=sys.stderr, flush=True)
+        print(f"[store-cache] source=historical-body group={group} reason=consumer-requires-bytes requested={len(requested)} missing={len(missing)}", file=sys.stderr, flush=True)
         _pull_exact_files(root, args, _ssh_cmd(args), missing, compress=False)
         for key in missing:
             path = root / key
@@ -693,7 +693,7 @@ def ensure_blobs(store: Path, paths: Iterable[str], group: str) -> None:
             total += path.stat().st_size
         tracker = _tracker_file(root, ".synced-store-blobs.txt")
         _write_tracker(tracker, _read_tracker(tracker) | set(missing))
-    print(f"[store-cache] group={group} requested={len(requested)} downloaded={len(missing)} bytes={total} "
+    print(f"[store-cache] source=historical-body group={group} local={len(requested)-len(missing)} requested={len(requested)} downloaded={len(missing)} bytes={total} "
           f"elapsed_s={time.monotonic() - started:.2f}", file=sys.stderr, flush=True)
 
 
@@ -783,6 +783,11 @@ def pull_meta(args: argparse.Namespace) -> None:
     active_existing = sorted(rel for rel in _active_published_versions(store) if (store / rel).is_file())
     versions_tracker = _tracker_file(store, ".synced-published-versions.txt")
     _write_tracker(versions_tracker, _read_tracker(versions_tracker) | set(active_existing))
+    # Record historical artwork keys before any language producer can replace the active pointer.
+    if (store / "published/assets/current.json").is_file():
+        _write_tracker(_tracker_file(store, ".prior-art.txt"), _collect_recognition_blobs(store))
+    else:
+        _write_tracker(_tracker_file(store, ".prior-art.txt"), [])
     # Historical bodies are resolved only by the consuming build stage.
     missing = []
     if getattr(args, "include_recognition_thumbs", False):

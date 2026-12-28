@@ -35,6 +35,30 @@ class StoreCacheRecognitionTests(unittest.TestCase):
     def blob_ref(self, data):
         return {"sha256": digest(data), "bytes": len(data), "media_type": "image/webp"}
 
+    def test_recognition_waits_for_partial_production_and_never_fetches_missing_new_art(self):
+        from deploy import prepare_recognition as rec
+        key = "store/aa/" + "a" * 64 + ".webp"
+        plan = [({}, key, "test")]
+        write(self.root, "tmp/.prior-art.txt", b"")
+        env = {"MOENOTES_LAZY_STORE": "1", "MOENOTES_ART_LANGUAGES": "zh-cn", "MOENOTES_ART_READY": ""}
+        with patch.dict(os.environ, env), patch.object(rec, "_art_plan", return_value=plan), \
+             patch.object(store_cache, "_pull_exact_files") as pull:
+            with self.assertRaisesRegex(rec.RecognitionError, "pending"):
+                rec.resolve_art([], {}, self.root)
+            os.environ["MOENOTES_ART_READY"] = "zh-cn"
+            with self.assertRaisesRegex(rec.RecognitionError, "newly produced"):
+                rec.resolve_art([], {}, self.root)
+            pull.assert_not_called()
+            write(self.root, key, b"new")
+            rec._require_production_complete(self.root, plan)
+
+    def test_workflow_does_not_reprepare_languages_after_recognition(self):
+        workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/release-assets.yml").read_text(encoding="utf-8")
+        self.assertEqual(workflow.count("-m updater --scope all --language"), 1)
+        self.assertEqual(workflow.count("-m updater --scope all --player-only"), 1)
+        self.assertLess(workflow.index('MOENOTES_ART_READY="$INPUT_LANGUAGES"'), workflow.index("deploy.prepare_recognition"))
+        self.assertLess(workflow.index("deploy.prepare_recognition"), workflow.index("--scope all --player-only"))
+
     def test_lazy_fetch_only_missing_distinct_keys_and_abort_on_bad_bytes(self):
         env = {"MOENOTES_LAZY_STORE": "1", "MOENOTES_LAZY_ROOT": str(self.root),
                "MOENOTES_ASSET_DEPLOY_HOST": "example.test", "MOENOTES_LAZY_HOSTS": "hosts", "MOENOTES_LAZY_KEY": "key"}
@@ -398,7 +422,7 @@ class StoreCacheRecognitionTests(unittest.TestCase):
         self.assertIn("--force-repair", workflow)
 
     def test_pull_meta_pulls_only_pointer_and_active_versions(self):
-        assets_doc = b'{"active":true}'
+        assets_doc = b'{"format":"moenotes.assets/1","languages":{}}'
         assets_rev = digest(assets_doc)
         historical_rev = "3" * 64
         root_doc = json.dumps({"format": "moenotes.root/1", "collections": {"assets": assets_rev}},
