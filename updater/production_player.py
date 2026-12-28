@@ -310,6 +310,29 @@ def _patch_songs_page(path):
     return text
 
 
+def _rewrite_story_list_imports(story_dir, site_root):
+    """Point story-list module imports at the deployed `ournotes-player.story.element.min.js` bundle.
+
+    Import specifiers are computed relative to each module's own directory so `story/` and `jp/story/` both
+    resolve to their regional bundle. Fails closed if an unexpected ../../src import remains.
+    """
+    bundle_url = Path(os.path.relpath(site_root / "ournotes-player.story.element.min.js", story_dir)).as_posix()
+    if not bundle_url.startswith("."):
+        bundle_url = "./" + bundle_url
+    import_map = {
+        '"../../src/story/define.js"': f'"{bundle_url}"',
+        '"../../src/story/pool-index.js"': f'"{bundle_url}"',
+    }
+    for js_path in sorted(Path(story_dir).glob("*.js")):
+        text = js_path.read_text(encoding="utf-8")
+        for old, new in import_map.items():
+            text = text.replace(old, new)
+        for line in text.splitlines():
+            if line.lstrip().startswith("import ") and '"../../src/' in line:
+                raise PlayerBuildError(f"Unresolved source import in player story page {js_path}: {line}")
+        js_path.write_text(text, encoding="utf-8")
+
+
 def _copy_player_pages(root, player_source, player_commit, *, skip_stories=False):
     source = Path(player_source).absolute()
     if source.is_symlink() or not source.is_dir():
@@ -342,9 +365,14 @@ def _copy_player_pages(root, player_source, player_commit, *, skip_stories=False
     _patch_songs_page(root / "songs" / "songs.js")
     regions = (root,) if skip_stories else (root, root / "jp")
     if not skip_stories:
-        # Story consumers use independent regional site roots.
+        # Story consumers use independent regional site roots. examples/story-list imports from ../../src/... in
+        # the repository; a published site ships the self-contained story bundle instead (0.3.1 exports
+        # fetchStoryIndex and STORY_POOL_INDEX_FORMAT from that bundle), so rewrite relative source imports to
+        # point at the bundle beside the story directory.
         for region in regions:
-            copy_tree(source / "examples/story-list", region / "story")
+            target_dir = region / "story"
+            copy_tree(source / "examples/story-list", target_dir)
+            _rewrite_story_list_imports(target_dir, root)
         copy_tree(source / "examples/live2d", root / "jp" / "live2d")
     bundles = companions._PLAYER_BUNDLES
     if skip_stories:

@@ -266,6 +266,37 @@ MOENOTES_FACTS_ADAPTER = Path("D:/Python_Project/moenotes/src/lib/chart-data/fac
 REAL_SAMPLE_ROOT = Path("D:/Python_Project/moenotes-assets/artifacts/score-check/replay-ref")
 
 
+class StoryListImportTests(unittest.TestCase):
+    def test_story_list_imports_are_rewritten_to_bundle(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            story = root / 'story'
+            story.mkdir()
+            (story / 'story-list.js').write_text('\n'.join(['import "../../src/story/define.js";', 'import { loadStoryList } from "./listing.js";', '']), encoding='utf-8')
+            (story / 'listing.js').write_text('import { fetchStoryIndex, STORY_POOL_INDEX_FORMAT } from "../../src/story/pool-index.js";\n', encoding='utf-8')
+            production_player._rewrite_story_list_imports(story, root)
+            text = (story / 'story-list.js').read_text(encoding='utf-8')
+            self.assertIn('import "../ournotes-player.story.element.min.js";', text)
+            listing = (story / 'listing.js').read_text(encoding='utf-8')
+            self.assertIn('from "../ournotes-player.story.element.min.js"', listing)
+            self.assertIn('./listing.js', text)
+
+            jp_story = root / 'jp' / 'story'
+            jp_story.mkdir(parents=True)
+            (jp_story / 'listing.js').write_text('import { fetchStoryIndex } from "../../src/story/pool-index.js";\n', encoding='utf-8')
+            production_player._rewrite_story_list_imports(jp_story, root)
+            self.assertIn('from "../../ournotes-player.story.element.min.js"', (jp_story / 'listing.js').read_text(encoding='utf-8'))
+
+    def test_story_list_unknown_source_import_fails_closed(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            story = root / 'story'
+            story.mkdir()
+            (story / 'broken.js').write_text('import { X } from "../../src/story/other.js";\n', encoding='utf-8')
+            with self.assertRaises(production_player.PlayerBuildError):
+                production_player._rewrite_story_list_imports(story, root)
+
+
 class SongsPagePatchTests(unittest.TestCase):
     def _base_songs_text(self) -> str:
         if REAL_UPSTREAM_SONGS_JS.is_file():

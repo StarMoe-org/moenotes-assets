@@ -1,6 +1,6 @@
 # Chart site
 
-The service can publish an [ournotes-player](https://github.com/StarMoe-org/ournotes-player) chart site: the data a
+The service can publish an [ournotes-player](https://github.com/empty-sekai/ournotes-player) chart site: the data a
 browser needs to play a chart in 3D. The layout is that of nnnotes `web` (site format 2):
 
 ```text
@@ -26,7 +26,9 @@ assets/<sha256>.<ext>    every file they reference except the songs' own notes, 
 ```
 
 `moenotes-assets chart-base <nnnotes site> <out.zip> <source>` packs one (deterministic zip; it prints the sha256).
-The TW 1.0.1 package is the release `static-base-tw-1.0.1` of ournotes-player (25.7 MB, 52 MB extracted, 336 templates).
+The TW 1.0.1 package is the release `static-base-tw-1.0.1` hosted under `StarMoe-org/ournotes-player` Releases (25.7 MB, 52 MB extracted, 336 templates; the player source repository itself is `empty-sekai/ournotes-player`).
+
+Published format 2 `charts/` manifests are read by `ournotes-player` 0.3.x through its built-in site-layout compatibility loader.
 With `chart_base_url` the service downloads it on the first `chart-site` run (redirects followed, 30 min limit),
 checks `chart_base_sha256`, extracts it to `data_dir/chart-base/<sha256>/` (entry names and every asset's hash
 checked) and removes other versions there, so a new server needs nothing but its configuration. `chart_base` may

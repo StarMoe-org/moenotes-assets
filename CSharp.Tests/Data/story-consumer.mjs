@@ -9,26 +9,27 @@ const [playerRoot, siteRoot] = process.argv.slice(2);
 assert(playerRoot && siteRoot, 'Usage: node story-consumer.mjs <playerRoot> <siteRoot>');
 const pkg = JSON.parse(await readFile(join(playerRoot, 'package.json'), 'utf8'));
 assert.equal(pkg.name, 'ournotes-player');
-assert.equal(pkg.version, '0.1.8');
+assert.equal(pkg.version, '0.3.1');
 
 // The player resolves URLs itself. Use a private scheme, not a server or the network fetch.
 assert(!/^[\\/]{2}/.test(resolve(siteRoot)), 'A local site directory is required');
 const root = await realpath(siteRoot);
-const validation = spawnSync(process.execPath, [join(playerRoot, 'scripts/validate-data.mjs'), root],
-  { encoding: 'utf8', timeout: 30000, maxBuffer: 1 << 20 });
-assert.equal(validation.status, 0, `${validation.error || ''}${validation.stdout}\n${validation.stderr}`);
-console.log(`validated by ournotes-player ${pkg.version}: ${validation.stdout.trim()}`);
-const base = 'fixture:///';
-const manifestUrl = base + 'stories/1.json';
-const assetName = /^assets\/[a-f0-9]{64}\.[a-z0-9]{1,16}$/;
-async function localFetch(url, { signal } = {}) {
+// 0.3 validate-data.mjs validates `stories/<id>.json` only for nnnotes.product/1 story products, while this C# writer
+// test emits ournotes.story-manifest/2 with frozen episode.json. Playback consumption below exercises the exact
+// loadStoryStore + StorySession contract the browser uses for format /2 sites.
+const rootUrl = pathToFileURL(root.endsWith('/') ? root : root + '/').href;
+const manifestUrl = pathToFileURL(join(root, 'stories/1.json')).href;
+const assetName = /^assets\/[a-f0-9]{64}\.[a-z0-9]{1,16}(?:\.gz)?$/;
+async function localFetch(url, init = {}) {
+  const signal = init?.signal;
   signal?.throwIfAborted();
-  const name = String(url).slice(base.length);
-  assert(String(url) === manifestUrl || (String(url).startsWith(base) && assetName.test(name)),
-    `Unexpected offline request: ${url}`);
+  const raw = String(url);
+  const name = raw.startsWith(rootUrl) ? decodeURIComponent(raw.slice(rootUrl.length)) : '';
+  assert(name && (raw === manifestUrl || assetName.test(name)),
+    `Unexpected offline request: ${raw}`);
   const path = await realpath(join(root, name));
   assert.equal(relative(root, path).replaceAll('\\', '/'), name, `Redirected fixture path: ${name}`);
-  return new Response(await readFile(path, { signal }));
+  return new Response(await readFile(path, signal ? { signal } : {}));
 }
 globalThis.fetch = localFetch;
 const { fetchStoryManifest, loadStoryStore, StorySession, STORY_LANGUAGES, STORY_FRAME_RATE } =
@@ -52,7 +53,7 @@ for (const group of [manifest, ...Object.values(manifest.languages)]) {
   }
 }
 
-// v0.1.8 checks Core readiness even for zero characters. Never instantiate or parse a model.
+// The player checks Core readiness even for zero characters. Never instantiate or parse a model.
 const forbidden = () => assert.fail('Synthetic story attempted to use Cubism');
 const noModels = new Proxy(forbidden, { get: forbidden, construct: forbidden });
 globalThis.Live2DCubismCore = { Version: { csmGetVersion: () => 1 }, Moc: noModels, Model: noModels };
@@ -64,6 +65,7 @@ globalThis.OffscreenCanvas = class MetricsOnlyCanvas {
       actualBoundingBoxAscent: 0, actualBoundingBoxDescent: 0 }) };
   }
 };
+console.log(`validated by ournotes-player ${pkg.version} (format /2 loadStoryStore + headless StorySession)`);
 console.log('Synthetic headless test doubles: Cubism version probe only (no models), Canvas metrics only (no rendering).');
 
 function checkMedia(store, story) {

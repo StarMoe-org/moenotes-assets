@@ -10,6 +10,8 @@ charts of the [chart site](CHART_SITE.md) and in the layout of nnnotes `web --li
 /chart-site/assets/<sha256>.<ext>       content-addressed files, shared with the charts
 ```
 
+`ournotes-player` 0.3.x `ModelPlayer` / `loadModelStore` reads `models.json` and `models/<id>.json` directly, or by `{ site, modelId }` (which also checks optional `packs.json` model packs and falls back to loose assets).
+
 A model is a catalog key `Character/Live2D/<group>/<name>/model/<name>`; its id is `<name>`
 (`adv_live2d_rana_003_casual_spring_01`). Caching and CORS are those of the chart site: assets
 `public,max-age=31536000,immutable`, manifests and `models.json` `public,max-age=60`.

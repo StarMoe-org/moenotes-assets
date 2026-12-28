@@ -59,7 +59,7 @@ jobs:
       MOENOTES_ASSET_DEPLOY_ROOT: /mnt/storage/moenotes-assets
       MOENOTES_ASSET_MAX_BYTES: "322122547200"
       MOENOTES_PLAYER_REPOSITORY: https://github.com/empty-sekai/ournotes-player.git
-      MOENOTES_PLAYER_REF: 578377d516e928d38cab6132b6987ca8d5fe6bad
+      MOENOTES_PLAYER_REF: v0.3.1
       MOENOTES_SLIDEPUZZLE_REPOSITORY: https://github.com/luoxiadesu/moenotes_slidepuzzle.git
       MOENOTES_SLIDEPUZZLE_REF: master
       MOENOTES_UPDATER_DEBUG: "1"

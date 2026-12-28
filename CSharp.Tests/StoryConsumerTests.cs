@@ -258,7 +258,7 @@ public sealed partial class ProductionPlayerTests
         public PlayerFactAttribute()
         {
             if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("MOENOTES_PLAYER_SOURCE")))
-                Skip = "Set MOENOTES_PLAYER_SOURCE to the local ournotes-player 0.1.8 package";
+                Skip = "Set MOENOTES_PLAYER_SOURCE to the local ournotes-player package";
         }
     }
 
@@ -266,7 +266,7 @@ public sealed partial class ProductionPlayerTests
     public async Task OfficialValidatorAndHeadlessConsumerReadProductionWriterOutput()
     {
         var root = Path.GetFullPath(Environment.GetEnvironmentVariable("MOENOTES_PLAYER_SOURCE")!);
-        Assert.Equal("0.1.8", (string?)JsonNode.Parse(File.ReadAllBytes(Path.Combine(root, "package.json")))!["version"]);
+        Assert.Equal("0.3.1", (string?)JsonNode.Parse(File.ReadAllBytes(Path.Combine(root, "package.json")))!["version"]);
         using var dir = new TempDirectory();
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
         var plan = Assert.Single(ProductionStories([StorySource("tw", "zh-Hant")]));
