@@ -1,3 +1,5 @@
+using AssetsTools.NET;
+using AssetsTools.NET.Extra;
 using System.Buffers.Binary;
 using System.IO.Compression;
 using System.Text;
@@ -37,6 +39,52 @@ internal static class Fixture
         BinaryPrimitives.WriteUInt32BigEndian(result.AsSpan(8), 22); BinaryPrimitives.WriteUInt32BigEndian(result.AsSpan(20), (uint)meta.Length);
         BinaryPrimitives.WriteUInt64BigEndian(result.AsSpan(24), (ulong)result.Length); BinaryPrimitives.WriteUInt64BigEndian(result.AsSpan(32), (ulong)offset);
         meta.ToArray().CopyTo(result, 48); text.ToArray().CopyTo(result, offset); bundle.ToArray().CopyTo(result, offset + (int)text.Length); return result;
+    }
+    // A minimal MonoBehaviour type tree lets the real worker read _chunks without any game assets.
+    public static byte[] SplitAcb((int File, long Path)[] chunks, byte[]? payload = null)
+    {
+        using var input = new MemoryStream(Serialized());
+        var file = new AssetsFile(); file.Read(input);
+        file.Metadata.TypeTreeEnabled = true;
+        var types = file.Metadata.TypeTreeTypes;
+        if (payload != null)
+        {
+            var text = new AssetFileInfo { PathId = 8, TypeIdOrIndex = types.Count };
+            types.Add(new() { TypeId = (int)AssetClassID.TextAsset, ScriptTypeIndex = ushort.MaxValue, TypeHash = types[0].TypeHash });
+            using var chunk = new MemoryStream(); using var tw = new BinaryWriter(chunk);
+            String(tw, "chunk"); tw.Write(payload.Length); tw.Write(payload);
+            text.SetNewData(chunk.ToArray());
+            file.Metadata.AddAssetInfo(text);
+        }
+        foreach (var type in types)
+        {
+            type.TypeDependencies = [];
+            type.TypeBlob = new() { Nodes = [], StringBufferBytes = [] };
+        }
+        var mono = types[0];
+        mono.TypeId = (int)AssetClassID.MonoBehaviour; mono.ScriptTypeIndex = 0; mono.ScriptIdHash = mono.TypeHash;
+        var strings = new StringBuilder();
+        uint Offset(string value) { var at = (uint)strings.Length; strings.Append(value).Append('\0'); return at; }
+        void Node(byte level, string type, string name, int bytes = -1) => mono.Nodes.Add(new()
+        {
+            Level = level,
+            TypeStrOffset = Offset(type),
+            NameStrOffset = Offset(name),
+            ByteSize = bytes,
+            Index = (uint)mono.Nodes.Count,
+            TypeFlags = type == "Array" ? TypeTreeNodeFlags.Array : TypeTreeNodeFlags.None
+        });
+        Node(0, "MonoBehaviour", "Base"); Node(1, "vector", "_chunks"); Node(2, "Array", "Array");
+        Node(3, "int", "size", 4); Node(3, "PPtr<$TextAsset>", "data", 12);
+        Node(4, "int", "m_FileID", 4); Node(4, "SInt64", "m_PathID", 8);
+        mono.StringBuffer = strings.ToString();
+        using var data = new MemoryStream(); using var writer = new BinaryWriter(data);
+        writer.Write(chunks.Length);
+        foreach (var (id, path) in chunks) { writer.Write(id); writer.Write(path); }
+        file.GetAssetInfo(7).SetNewData(data.ToArray());
+        using var output = new MemoryStream();
+        using (var assetsWriter = new AssetsFileWriter(output)) file.Write(assetsWriter);
+        return output.ToArray();
     }
     private static void String(BinaryWriter writer, string text)
     {

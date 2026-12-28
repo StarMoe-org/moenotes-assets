@@ -73,7 +73,7 @@ public sealed partial class AssetService
     {
         if (updaterSession?.Scope != "catalog" || error is not UnsupportedInputException) return false;
         Interlocked.Increment(ref updaterSession.SkippedRequests);
-        Console.Error.WriteLine($"[asset-source] catalog.skipped key={LogField(key)} reason=unsupported_input");
+        Console.Error.WriteLine($"[asset-source] catalog.skipped key={LogField(key)} reason=unsupported_input detail={LogField(SafeReason(error))}");
         return true;
     }
 

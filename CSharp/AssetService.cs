@@ -490,7 +490,12 @@ public sealed partial class AssetService : IAsyncDisposable
                 }
                 if (video) await videos.WaitAsync(token);
                 if (updaterSession != null) Interlocked.Increment(ref updaterSession.Extractions);
-                var mode = updaterSession == null ? null : key.StartsWith("Live/MusicScore/", StringComparison.Ordinal) ? "score" : "jacket";
+                var mode = updaterSession switch
+                {
+                    null => null,
+                    { Scope: "catalog" } when target.ResourceType == Worker.SplitAcbType => "catalog",
+                    _ => key.StartsWith("Live/MusicScore/", StringComparison.Ordinal) ? "score" : "jacket"
+                };
                 exportStage = "worker.convert";
                 try { files = await Processes.Worker(new(Config.ForSnapshot(snapshot), target, leases.Select(l => l.Value.Input).ToArray(), output, Mode: mode), stage, token); }
                 finally { if (video) videos.Release(); }

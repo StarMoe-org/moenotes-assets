@@ -19,6 +19,7 @@ public static class Worker
     public static string ProfileFor(Location target) => target.ResourceType == "CriWare.Assets.CriManaUsmAsset" ? MovieProfile : Profile;
     // Full songs: a MonoBehaviour listing TextAsset chunks that together form one ACB.
     public const string SplitAcbType = "Fwk.Sound.SplitAcbData";
+    private const int MaxSplitAcbChunks = 10000;
     public sealed class Output(WorkerJob job)
     {
         public WorkerJob Job { get; } = job;
@@ -185,10 +186,24 @@ public static class Worker
                 }
             }
             Require(targets.Count > 0, "Target InternalId not found in bundle containers");
+            // Some catalog-only cue sheets have a real MonoBehaviour but no chunk payload at all.
+            // Never discard a partial sheet, an unresolved non-null reference or a required BGM.
+            if (job.Mode == "catalog" && job.Target.ResourceType == SplitAcbType && targets.Count == 1
+                && targets[0].info.TypeId == (int)AssetClassID.MonoBehaviour && HasOnlyNullChunks(targets[0].baseField!)
+                && !files.Any(f => f.file.GetAssetsOfType(AssetClassID.TextAsset).Any()))
+                throw new UnsupportedInputException("Split ACB placeholder with only null chunks and no TextAssets");
             foreach (var target in targets.OrderBy(t => files.IndexOf(t.file)).ThenBy(t => t.info.PathId))
                 ExportObject(manager, target, output, new HashSet<(string, long)>());
         }
         finally { manager.UnloadAll(true); }
+    }
+    private static bool HasOnlyNullChunks(AssetTypeValueField field)
+    {
+        var chunks = field["_chunks.Array"];
+        return !chunks.IsDummy && chunks.TemplateField.IsArray && chunks.Children.Count is > 0 and <= MaxSplitAcbChunks
+            && chunks.Children.All(p => p.TypeName is "PPtr<$TextAsset>" or "PPtr<TextAsset>" && p.Children.Count == 2
+                && p["m_FileID"].Value is { ValueType: AssetValueType.Int32, AsInt: 0 }
+                && p["m_PathID"].Value is { ValueType: AssetValueType.Int64, AsLong: 0 });
     }
     internal static AssetExternal Resolve(AssetsManager manager, AssetsFileInstance file, AssetTypeValueField pointer)
     {
@@ -278,7 +293,7 @@ public static class Worker
         foreach (var chunk in chunks)
         {
             Require(chunk.Length > 0, "Empty split ACB chunk");
-            Require(++count <= 10000 && joined.Length + chunk.LongLength <= limit, "Split ACB input budget");
+            Require(++count <= MaxSplitAcbChunks && joined.Length + chunk.LongLength <= limit, "Split ACB input budget");
             joined.Write(chunk);
         }
         var bytes = joined.ToArray();

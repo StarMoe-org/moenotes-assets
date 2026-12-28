@@ -212,6 +212,45 @@ public class AssetUpdaterSourceTests
         });
     }
 
+    [Fact]
+    public async Task CatalogSkipsOnlyPayloadFreeSplitAcbPlaceholdersAndKeepsExplicitRequestsStrict()
+    {
+        const string key = "Cri/Sound/placeholder";
+        var payload = SyntheticTone(new Config()).Select(b => (byte)(b ^ 0x5A)).ToArray();
+        var serialized = new Dictionary<string, byte[]>
+        {
+            [key] = Fixture.SplitAcb(new (int, long)[10]),
+            ["Cri/Sound/valid"] = Fixture.SplitAcb([(0, 8)], payload),
+            ["Cri/Sound/partial"] = Fixture.SplitAcb([(0, 8), (0, 0)], payload),
+            ["Cri/Sound/dangling"] = Fixture.SplitAcb([(0, 42)]),
+            ["Cri/Sound/external"] = Fixture.SplitAcb([(1, 0)]),
+            ["Cri/Sound/empty"] = Fixture.SplitAcb([]),
+            ["Cri/Sound/orphan"] = Fixture.SplitAcb([(0, 0)], payload),
+            ["Cri/Sound/mixed"] = Fixture.SplitAcb([(0, 0), (0, 42)])
+        };
+        var bundles = serialized.ToDictionary(p => p.Key.Split('/')[^1] + ".bundle", p => Fixture.Bundle(p.Value));
+        var catalog = Fixture.CatalogAssets(serialized.Select(p =>
+        {
+            var file = p.Key.Split('/')[^1] + ".bundle";
+            return (p.Key, file, Worker.SplitAcbType, bundles[file].Length, ~BinaryTools.Crc32(p.Value));
+        }));
+        await WithCatalog(catalog, [], async config =>
+        {
+            var bgm = Json.Write(new { action = "plan", scope = "bgm", region = "tw", locale = "zh-Hans", keys = new[] { key } });
+            var replies = await Run(config with { MaxKeys = 8 }, CatalogPlan(skipStories: true), Batch([.. serialized.Keys]),
+                Plan([key], "Cri/Sound/", "audio"), Extract(key), bgm, Extract(key));
+            var items = replies[1]["items"]!.AsArray();
+            Assert.Equal(serialized.Keys, items.Select(item => (string?)item!["key"]));
+            Assert.Equal("UnsupportedInputException", (string?)items[0]!["error"]);
+            Assert.Equal("synthetic-tone.m4a", (string?)items[1]!["result"]!["files"]![0]!["name"]);
+            Assert.All(items.Skip(2), item => Denied(item!));
+            Denied(replies[3]);
+            Denied(replies[5]);
+            Assert.Equal(1, (long)replies[^1]["skipped"]!);
+            Assert.Equal(serialized.Count + 2, (int)replies[^1]["extractions"]!);
+        }, file => Task.FromResult(Results.Bytes(bundles[file])));
+    }
+
     [Theory]
     [InlineData("UnityEngine.TextAsset", "text", "fixture.txt")]
     [InlineData("UnityEngine.Sprite", "image", null)]
@@ -464,6 +503,13 @@ public class AssetUpdaterSourceTests
         });
     }
 
+    private static byte[] SyntheticTone(Config settings)
+    {
+        var samples = Enumerable.Range(0, 24000).Select(i => (short)(Math.Sin(i * 0.08) * 6000)).ToArray();
+        var hca = new HcaWriter().GetFile(new Pcm16FormatBuilder([samples], 48000).Build(), new HcaConfiguration { EncryptionKey = new CriHcaKey(settings.CriKey) });
+        return CriFixture.Acb(hca);
+    }
+
     [Theory]
     [InlineData("audio", "Cri/Sound/Test", "CriWare.Assets.CriAtomAcbAsset", "synthetic-tone.m4a")]
     [InlineData("video", "Cri/Video/Test", "CriWare.Assets.CriManaUsmAsset", "Test.mp4")]
@@ -472,12 +518,7 @@ public class AssetUpdaterSourceTests
         using var dir = new TempDirectory();
         var settings = new Config();
         byte[] data;
-        if (converter == "audio")
-        {
-            var samples = Enumerable.Range(0, 24000).Select(i => (short)(Math.Sin(i * 0.08) * 6000)).ToArray();
-            var hca = new HcaWriter().GetFile(new Pcm16FormatBuilder([samples], 48000).Build(), new HcaConfiguration { EncryptionKey = new CriHcaKey(settings.CriKey) });
-            data = CriFixture.Acb(hca);
-        }
+        if (converter == "audio") data = SyntheticTone(settings);
         else
         {
             var path = Path.Combine(dir.Path, "source.m2v");
