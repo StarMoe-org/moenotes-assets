@@ -635,7 +635,7 @@ def load_asset_publication(store_root):
     return document_value["languages"]
 
 
-def resolve_art(cards, assets_languages, store_root):
+def _art_plan(cards, assets_languages, store_root):
     """Read every card's WebP thumbnail from the local store and verify its SHA-256."""
     root = Path(store_root).absolute()
     resolved = []
@@ -659,14 +659,26 @@ def resolve_art(cards, assets_languages, store_root):
         require(type(size) is int and size > 0, f"{label}: invalid thumbnail byte count")
         require(media in MEDIA_EXT, f"{label}: unsupported thumbnail media type")
         rel_path = f"store/{sha[:2]}/{sha}.{MEDIA_EXT[media]}"
+        art = {"assetPath": f"{ASSET_REGIONS[card['source']]}/{info['directory']}/{asset_id}/{info['label']}/{info['file']}",
+               "bytes": size, "sha256": sha, "width": None, "height": None}
+        resolved.append((art, rel_path, label))
+    return resolved
+
+
+def resolve_art(cards, assets_languages, store_root):
+    from deploy.store_cache import ensure_blobs
+    root = Path(store_root).absolute()
+    plan = _art_plan(cards, assets_languages, store_root)
+    ensure_blobs(root, (path for _, path, _ in plan), "recognition-encoder")
+    resolved = []
+    for art, rel_path, label in plan:
+        size, sha = art["bytes"], art["sha256"]
         blob = root.joinpath(*rel_path.split("/"))
         require(blob.is_file() and not blob.is_symlink() and blob.resolve().is_relative_to(root.resolve()),
                 f"{label}: local store is missing {rel_path}")
         data = blob.read_bytes()
         require(len(data) == size, f"{label}: local store blob byte count differs from the assets publication")
         require(digest(data) == sha, f"{label}: local store blob SHA-256 differs from the assets publication")
-        art = {"assetPath": f"{ASSET_REGIONS[card['source']]}/{info['directory']}/{asset_id}/{info['label']}/{info['file']}",
-               "bytes": size, "sha256": sha, "width": None, "height": None}
         resolved.append((art, data))
     return resolved
 
@@ -740,15 +752,25 @@ def build_encoder_gallery(spec, cards, images, models):
     out = {}
     for kind in KINDS:
         indices = [index for index, card in enumerate(cards) if card["kind"] == kind]
-        inputs, steps = zip(*(reference_input(spec, kind, images[index]) for index in indices))
+        pending = [index for index in indices if not isinstance(images[index], dict)]
+        prepared = [reference_input(spec, kind, images[index]) for index in pending]
+        inputs = [data for data, _ in prepared]
+        steps = {index: step for index, (_, step) in zip(pending, prepared)}
         name = spec["pipeline"]["encoders"][kind]["model"]
-        vectors = np.vstack([run_encoder(models[name], np.stack(inputs[start:start + 32]))
-                             for start in range(0, len(indices), 32)]).astype("<f4")
+        vectors_by_index = {}
+        for start in range(0, len(pending), 32):
+            batch = run_encoder(models[name], np.stack(inputs[start:start + 32]))
+            vectors_by_index.update(zip(pending[start:start + 32], batch, strict=True))
+        for index in indices:
+            if index not in vectors_by_index:
+                vectors_by_index[index] = np.frombuffer(base64.b64decode(images[index]["vector"]), dtype="<f4")
+                steps[index] = images[index]["steps"]
+        vectors = np.vstack([vectors_by_index[index] for index in indices]).astype("<f4")
         require(vectors.ndim == 2 and vectors.shape[0] == len(indices) and vectors.shape[1] >= 1,
                 f"{kind} embeddings: shape")
         require(np.isfinite(vectors).all() and np.allclose(np.linalg.norm(vectors, axis=1), 1, atol=1e-3),
                 f"{kind} embeddings are not unit vectors")
-        out[kind] = {"cards": indices, "vectors": vectors, "steps": list(steps), "model": name}
+        out[kind] = {"cards": indices, "vectors": vectors, "steps": [steps[index] for index in indices], "model": name}
     return out
 
 
@@ -789,7 +811,7 @@ def pointer_document(sha, size):
     return (json.dumps({"format": POINTER_FORMAT, "bundle": {"sha256": sha, "bytes": size}}, indent=2) + "\n").encode()
 
 
-def build_site(site, spec, sources, cards, arts, images, pinned):
+def build_site(site, spec, sources, cards, arts, images, pinned, *, checkpoints=None):
     """Write the complete bundle into ``site`` and return summary metadata."""
     site = Path(site)
     assets_dir = site / "assets"
@@ -822,6 +844,10 @@ def build_site(site, spec, sources, cards, arts, images, pinned):
     for kind, item in embeddings.items():
         for index, steps in zip(item["cards"], item["steps"]):
             records[index]["art"]["reference"] = steps
+        if checkpoints is not None:
+            for index, steps, vector in zip(item["cards"], item["steps"], item["vectors"], strict=True):
+                checkpoints[index] = {"steps": steps, "vector": base64.b64encode(vector.astype("<f4").tobytes()).decode(),
+                                      "width": arts[index]["width"], "height": arts[index]["height"]}
         record = add(f"gallery/{kind}.f32.bin", item["vectors"].tobytes(), "bin")
         sections[kind] = {"encoder": file_reference(pins[item["model"]]), "dimension": int(item["vectors"].shape[1]),
                           "cards": item["cards"],
@@ -877,6 +903,37 @@ def prepare(output, *, master_root, store_root, cache=None, regions=DEFAULT_REGI
     return _run_prepare(output, master_root, store_root, cache_dir, regions, token, spec, pinned)
 
 
+def _cached_embedding(path, key):
+    try:
+        record = json.loads(path.read_bytes())
+        payload = record["payload"]
+        if digest(canonical([key, payload])) != record["verified"]:
+            return None
+        return payload
+    except (OSError, KeyError, TypeError, ValueError):
+        return None
+
+
+def _verified_prior(root, fingerprint):
+    try:
+        record = json.loads((root / "state" / "recognition" / f"{fingerprint}.json").read_bytes())
+        if record["inputs"] != fingerprint or digest(canonical(record["files"])) != record["verified"]:
+            return False
+        def version(name, rev):
+            if not HEX64.fullmatch(rev):
+                raise ValueError("invalid revision")
+            raw = (root / "published" / name / "versions" / f"{rev}.json").read_bytes()
+            if digest(raw) != rev:
+                raise ValueError("invalid digest")
+            return json.loads(raw)
+        rev = json.loads((root / "published/root/current.json").read_bytes())["revision"]
+        prior = version("root", rev)["collections"]["companions"]
+        files = version("companions", prior)["files"]
+        return POINTER in record["files"] and all(files.get(k) == v for k, v in record["files"].items())
+    except (OSError, TypeError, KeyError, ValueError, AttributeError):
+        return False
+
+
 def _run_prepare(output, master_root, store_root, cache_dir, regions, token, spec, pinned):
     if pinned is None:
         pinned = fetch_pinned_files(spec, cache_dir, token)
@@ -885,18 +942,55 @@ def _run_prepare(output, master_root, store_root, cache_dir, regions, token, spe
     sources = master_sources(master_root, list(regions))
     cards, warnings = catalog(sources)
     languages = load_asset_publication(store_root)
-    resolved = resolve_art(cards, languages, store_root)
-    arts = [art for art, _ in resolved]
-    images = [decode_artwork(raw, art) for art, raw in resolved]
+    lazy = os.environ.get("MOENOTES_LAZY_STORE") == "1"
+    if lazy:
+        plan = _art_plan(cards, languages, store_root)
+        fingerprint = digest(canonical({"recipe": RECIPE, "spec": spec, "cards": cards,
+                                        "sources": [{k: row[k] for k in ("region", "masterVersion", "tables")} for row in sources],
+                                        "art": [art for art, _, _ in plan]}))
+        if os.environ.get("FORCE_PLAYER") != "true" and _verified_prior(Path(store_root), fingerprint):
+            return {"reused": True, "inputs": fingerprint}
+    rows = None
+    if lazy:
+        recipe = digest(canonical([RECIPE, spec]))
+        keys = [digest(canonical([recipe, card["kind"], art["sha256"], art["bytes"]]))
+                for card, (art, _, _) in zip(cards, plan)]
+        paths = [Path(store_root) / "state" / "embedding" / f"{key}.json" for key in keys]
+        cached = [_cached_embedding(path, key) if os.environ.get("FORCE_PLAYER") != "true" else None
+                  for key, path in zip(keys, paths)]
+        missing = [card for card, row in zip(cards, cached) if row is None]
+        fresh = iter(resolve_art(missing, languages, store_root))
+        arts, images, rows = [], [], {}
+        for (art, _, _), row in zip(plan, cached):
+            if row is None:
+                art, raw = next(fresh)
+                images.append(decode_artwork(raw, art))
+            else:
+                art.update(width=row["width"], height=row["height"])
+                images.append(row)
+            arts.append(art)
+    else:
+        resolved = resolve_art(cards, languages, store_root)
+        arts = [art for art, _ in resolved]
+        images = [decode_artwork(raw, art) for art, raw in resolved]
     with tempfile.TemporaryDirectory(prefix=".recognition-", dir=output.parent) as temp_name:
         site = Path(temp_name) / "site"
         site.mkdir()
-        summary = build_site(site, spec, sources, cards, arts, images, pinned)
+        summary = build_site(site, spec, sources, cards, arts, images, pinned, checkpoints=rows)
         verify_pins(pinned)
         companions.verify(site)
         if output.exists():
             output.rmdir()
         os.replace(site, output)
+    if lazy:
+        for index, row in rows.items():
+            if cached[index] is None:
+                paths[index].parent.mkdir(parents=True, exist_ok=True)
+                paths[index].write_bytes(canonical({"payload": row, "verified": digest(canonical([keys[index], row]))}))
+        files = {f.relative_to(output).as_posix(): digest(f.read_bytes()) for f in output.rglob("*") if f.is_file()}
+        checkpoint = Path(store_root) / "state" / "recognition" / f"{fingerprint}.json"
+        checkpoint.parent.mkdir(parents=True, exist_ok=True)
+        checkpoint.write_bytes(canonical({"inputs": fingerprint, "files": files, "verified": digest(canonical(files))}))
     return {"output": str(output), **summary, "files": len(companions.inventory(output)),
             "warnings": warnings}
 

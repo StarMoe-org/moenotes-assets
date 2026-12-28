@@ -35,6 +35,28 @@ class StoreCacheRecognitionTests(unittest.TestCase):
     def blob_ref(self, data):
         return {"sha256": digest(data), "bytes": len(data), "media_type": "image/webp"}
 
+    def test_lazy_fetch_only_missing_distinct_keys_and_abort_on_bad_bytes(self):
+        env = {"MOENOTES_LAZY_STORE": "1", "MOENOTES_LAZY_ROOT": str(self.root),
+               "MOENOTES_ASSET_DEPLOY_HOST": "example.test", "MOENOTES_LAZY_HOSTS": "hosts", "MOENOTES_LAZY_KEY": "key"}
+        def key(payload):
+            sha = digest(payload)
+            return f"store/{sha[:2]}/{sha}.webp"
+        first, second, bad = (key(v) for v in (b"one", b"two", b"bad"))
+        write(self.root, first, b"one")
+        batches = []
+        def pull(root, args, ssh, paths, **kw):
+            batches.append(paths)
+            for path in paths:
+                write(root, path, b"two")
+        with patch.dict(os.environ, env), patch.object(store_cache, "_pull_exact_files", pull):
+            store_cache.ensure_blobs(self.root, [first, second, second], "music")
+            store_cache.ensure_blobs(self.root, [second], "site")
+            self.assertEqual(batches, [[second]])
+            with self.assertRaisesRegex(RuntimeError, "digest mismatch"):
+                store_cache.ensure_blobs(self.root, [bad], "test")
+            with self.assertRaises(ValueError):
+                store_cache.ensure_blobs(self.root, ["store/../file"], "test")
+
     def test_collect_recognition_blobs_only_reads_exact_card_thumbnails(self):
         member = b"member-square"
         snap = b"snap-thumb"

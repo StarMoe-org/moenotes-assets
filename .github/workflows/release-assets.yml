@@ -185,12 +185,12 @@ jobs:
           export MOENOTES_PLAYER_SOURCE="$PRODUCERS/player"
           export MOENOTES_PLAYER_COMMIT="$("$PYTHON" -B -c 'import json,sys; print(json.load(open(sys.argv[1]))["player_commit"])' "$WORK/producers.json")"
 
-          echo "=== Step 2: Pull lightweight store metadata (~350 MB) and recognition thumbnails from $MOENOTES_ASSET_DEPLOY_HOST ==="
+          echo "=== Step 2: Pull checkpoints and active manifests from $MOENOTES_ASSET_DEPLOY_HOST ==="
           "$PYTHON" -B -m deploy.store_cache pull-meta --store "$STORE" \
-            --include-recognition-thumbs \
             --host "$MOENOTES_ASSET_DEPLOY_HOST" --user moenotes-assets-deploy \
             --identity "$KEY" --known-hosts "$KNOWN_HOSTS"
 
+          export MOENOTES_LAZY_STORE=1 MOENOTES_LAZY_ROOT="$STORE" MOENOTES_LAZY_KEY="$KEY" MOENOTES_LAZY_HOSTS="$KNOWN_HOSTS"
           echo "=== Step 1c: Fetch slidepuzzle dist companion bundle ==="
           if [ "$INCLUDE_SLIDEPUZZLE" = "true" ]; then
             "$PYTHON" -B -m deploy.prepare_slidepuzzle \
@@ -241,7 +241,11 @@ jobs:
           fi
           COMPANIONS_ARGS=()
           if [ "$INCLUDE_RECOGNITION" = "true" ]; then
-            COMPANIONS_ARGS+=(--companions-source "$RECOGNITION")
+            if [ -f "$RECOGNITION/recognition/current.json" ]; then
+              COMPANIONS_ARGS+=(--companions-source "$RECOGNITION")
+            else
+              "$PYTHON" -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1])).get("reused") is True else 1)' "$WORK/recognition.json"
+            fi
           fi
           if [ "$INCLUDE_SLIDEPUZZLE" = "true" ]; then
             COMPANIONS_ARGS+=(--companions-source "$SLIDEPUZZLE")

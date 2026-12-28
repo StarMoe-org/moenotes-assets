@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from collections.abc import Iterable
 
 
 def _is_valid_known_hosts_line(line: str, host: str) -> bool:
@@ -442,7 +443,7 @@ def _collect_companion_meta_blobs(store: Path) -> list[str]:
 _ARCHIVE_REL = "state-archive.tar.gz"
 _ARCHIVE_ALT_REL = "state-archive-next.tar.gz"
 _ARCHIVE_PTR_REL = "state-archive.json"
-_STATE_MEMBER_RE = re.compile(r"^state/(?:[a-z]+/[0-9a-f]{64}|player-build-fingerprint)\.json$")
+_STATE_MEMBER_RE = re.compile(r"^state/(?:(?:[a-z]+|music-validation)/[0-9a-f]{64}|player-build-fingerprint)\.json$")
 
 
 def _build_state_archive(store: Path, dest: Path) -> tuple[str, int]:
@@ -644,6 +645,7 @@ def _pull_exact_files(store: Path, args: argparse.Namespace, ssh: str, paths: li
         cmd = [
             "rsync",
             "-rltOz" if compress else "-rltO",
+            "--timeout=180",
             "--partial",
             "--info=stats2",
             *_pull_rsarg(),
@@ -656,6 +658,43 @@ def _pull_exact_files(store: Path, args: argparse.Namespace, ssh: str, paths: li
         _run(cmd)
     finally:
         os.unlink(flist_path)
+
+
+def ensure_blobs(store: Path, paths: Iterable[str], group: str) -> None:
+    """Fetch only explicitly requested missing content keys on an opted-in CI runner."""
+    if os.environ.get("MOENOTES_LAZY_STORE") != "1":
+        return
+    started = time.monotonic()
+    root = Path(store).resolve()
+    if root != Path(os.environ["MOENOTES_LAZY_ROOT"]).resolve():
+        raise ValueError("lazy store root mismatch")
+    requested = sorted(set(paths))
+    missing = []
+    for key in requested:
+        match = re.fullmatch(r"store/(?:[a-z][a-z0-9_-]*/)?([0-9a-f]{2})/([0-9a-f]{64})(?:\.[a-zA-Z0-9.]+)?", key)
+        if not match or not match[2].startswith(match[1]) or (root / key).resolve() != root / key:
+            raise ValueError("invalid lazy store content key")
+        if not (root / key).is_file():
+            missing.append(key)
+    total = 0
+    if missing:
+        args = argparse.Namespace(host=os.environ["MOENOTES_ASSET_DEPLOY_HOST"], user="moenotes-assets-deploy",
+                                  identity=Path(os.environ["MOENOTES_LAZY_KEY"]), port=22,
+                                  known_hosts=Path(os.environ["MOENOTES_LAZY_HOSTS"]))
+        print(f"[store-cache] group={group} reason=missing-content requested={len(requested)} missing={len(missing)}", file=sys.stderr, flush=True)
+        _pull_exact_files(root, args, _ssh_cmd(args), missing, compress=False)
+        for key in missing:
+            path = root / key
+            if not path.is_file() or path.resolve() != path:
+                raise RuntimeError("missing requested store object")
+            with path.open("rb") as stream:
+                if hashlib.file_digest(stream, "sha256").hexdigest() != path.name.split(".")[0]:
+                    raise RuntimeError("downloaded store object digest mismatch")
+            total += path.stat().st_size
+        tracker = _tracker_file(root, ".synced-store-blobs.txt")
+        _write_tracker(tracker, _read_tracker(tracker) | set(missing))
+    print(f"[store-cache] group={group} requested={len(requested)} downloaded={len(missing)} bytes={total} "
+          f"elapsed_s={time.monotonic() - started:.2f}", file=sys.stderr, flush=True)
 
 
 def _local_store_blobs(store: Path) -> list[str]:
@@ -744,15 +783,10 @@ def pull_meta(args: argparse.Namespace) -> None:
     active_existing = sorted(rel for rel in _active_published_versions(store) if (store / rel).is_file())
     versions_tracker = _tracker_file(store, ".synced-published-versions.txt")
     _write_tracker(versions_tracker, _read_tracker(versions_tracker) | set(active_existing))
-    # Step 2: pull the exact referenced music/replay/facts/score/jacket-thumb (and optionally
-    # recognition card-thumbnail) blobs via --files-from (no store/ scan).
-    missing = set(_collect_meta_blobs(store))
-    missing.update(_collect_companion_meta_blobs(store))
+    # Historical bodies are resolved only by the consuming build stage.
+    missing = []
     if getattr(args, "include_recognition_thumbs", False):
-        missing.update(_collect_recognition_blobs(store))
-    missing = sorted(rel for rel in missing if not (store / rel).is_file())
-    if missing:
-        print(f"[store-cache] pulling {len(missing)} referenced metadata/thumbnail blobs from {args.host}", file=sys.stderr, flush=True)
+        missing = [key for key in _collect_recognition_blobs(store) if not (store / key).is_file()]
         _pull_exact_files(store, args, ssh, missing, compress=False)
     blob_tracker = _tracker_file(store, ".synced-store-blobs.txt")
     _write_tracker(blob_tracker, _read_tracker(blob_tracker) | {rel for rel in missing if rel.startswith("store/")})
