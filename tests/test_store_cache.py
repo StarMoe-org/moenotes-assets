@@ -336,6 +336,19 @@ class StoreCacheRecognitionTests(unittest.TestCase):
                 store_cache.push(args)
             self.assertFalse(any("--include=*/current.json" in c.args[0] for c in run.call_args_list))
 
+    def test_build_only_validates_local_site_and_exits_before_all_remote_writes(self):
+        workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/release-assets.yml").read_text(encoding="utf-8")
+        self.assertIn("BUILD_ONLY: ${{ inputs.build_only || false }}", workflow)
+        before, after = workflow.split('if [ "$BUILD_ONLY" = "true" ]; then')
+        branch, rest = after.split("\n          fi", 1)
+        for stage in ("deploy.store_cache pull-meta", "for lang in", "updater.release"):
+            self.assertIn(stage, before)
+        self.assertIn("updater.site", branch)
+        self.assertTrue(branch.rstrip().endswith("exit 0"))
+        for write in ("deploy.store_cache push", "deploy.client publish-delta"):
+            self.assertNotIn(write, before + branch)
+            self.assertIn(write, rest)
+
     def test_release_workflow_syncs_once_after_language_loop(self):
         workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/release-assets.yml").read_text(encoding="utf-8")
         self.assertEqual(workflow.count("deploy.store_cache push"), 1)

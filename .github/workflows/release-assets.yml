@@ -8,6 +8,11 @@ on:
         required: false
         default: "zh-cn,zh-tw,en-us,ko-kr,ja-jp"
         type: string
+      build_only:
+        description: "Pull metadata and validate the build locally; never upload cache or publish"
+        required: false
+        default: false
+        type: boolean
       force_repair:
         description: "Reconcile live hardlinks even if the release fingerprint matches"
         required: false
@@ -119,6 +124,7 @@ jobs:
           CHANGED_REGIONS_JSON: ${{ toJSON(github.event.client_payload.changed_regions) }}
           FORCE_PLAYER: ${{ inputs.force_player || false }}
           FORCE_REPAIR: ${{ inputs.force_repair || false }}
+          BUILD_ONLY: ${{ inputs.build_only || false }}
           SKIP_PUBLISH: ${{ inputs.skip_publish || false }}
           INCLUDE_RECOGNITION: ${{ github.event_name != 'workflow_dispatch' || inputs.include_recognition }}
           INCLUDE_SLIDEPUZZLE: ${{ github.event_name != 'workflow_dispatch' || inputs.include_slidepuzzle }}
@@ -251,6 +257,12 @@ jobs:
           "$PYTHON" -B -m updater.release --store "$STORE" --no-verify-blobs \
             --player-revision "$PLAYER_REVISION" \
             --companions-revision "$COMPANIONS_REVISION"
+
+          if [ "$BUILD_ONLY" = "true" ]; then
+            echo "build_only=true; validating local link manifest without uploading or publishing."
+            "$PYTHON" -B -m updater.site --store "$STORE" --output "$DELTA" --link-manifest --omit-site-index-hashes --include-story-tables
+            exit 0
+          fi
 
           "$PYTHON" -B -m deploy.store_cache push --store "$STORE" \
             --host "$MOENOTES_ASSET_DEPLOY_HOST" --user moenotes-assets-deploy \
