@@ -181,12 +181,14 @@ public sealed partial class AssetService
         return new(version, string.Join('|', roots), Text(entry["client_version"]), Text(entry["version"]), Text(entry["verified_at"]));
     }
 
-    /// <summary>Waits until the release's batch has ended and the release is finalized.</summary>
+    /// <summary>Waits until the release's batch has ended, the release is finalized, and version files are rewritten.</summary>
     public async Task<Release> WaitRelease(string id)
     {
         while (true)
         {
-            var release = GetRelease(id) ?? throw new ApiException(404, "Release not found");
+            Release release;
+            // Hold releaseGate so callers never observe the finalized release state before WriteVersionFiles() finishes.
+            lock (releaseGate) release = GetRelease(id) ?? throw new ApiException(404, "Release not found");
             if (release.State != "queued") return release;
             await Task.Delay(500);
         }
