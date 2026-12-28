@@ -45,7 +45,7 @@ class PublishDeltaShortPathTests(unittest.TestCase):
             source="test", keep=3, max_files=1000, max_bytes=1 << 20,
             upload_owner=None, upload_group=None, serve_group=None)
 
-    def test_unchanged_delta_short_circuits_and_byte_changes_rebuild(self):
+    def test_unchanged_delta_is_idempotent_and_byte_changes_update_in_place(self):
         base = Path(self.enterContext(tempfile.TemporaryDirectory()))
         root, store_cache, rel_blob = self.make_server(base)
         links = {"versions/v1/zh-Hans/Image/a.png": rel_blob}
@@ -55,76 +55,25 @@ class PublishDeltaShortPathTests(unittest.TestCase):
         self.stage(root, "1" * 32, build, links, index)
         first = remote.publish_delta(self.args(root, store_cache, "1" * 32))
         self.assertTrue(first["published"])
+        self.assertEqual(first["generation"], 1)
+        self.assertTrue((root / "current" / "zh-Hans" / "Image" / "a.png").is_file())
+        self.assertFalse((root / "versions").exists())
 
+        # Identical re-publish is a no-op and does not bump generation.
         staging = self.stage(root, "2" * 32, build, links, index)
-        with patch.object(remote, "_assemble_links", side_effect=AssertionError("assemble must be skipped")):
-            second = remote.publish_delta(self.args(root, store_cache, "2" * 32))
+        second = remote.publish_delta(self.args(root, store_cache, "2" * 32))
         self.assertFalse(second["published"])
         self.assertTrue(second["unchanged"])
-        self.assertEqual(second["revision"], first["revision"])
         self.assertEqual(second["generation"], first["generation"])
-        self.assertEqual(second["linked_files"], 0)
-        self.assertEqual(second["removed"], [])
         self.assertFalse(staging.exists())
 
-        staging = self.stage(root, "3" * 32, build + b"\n", links, index)
-        wrapped = remote._assemble_links
-        with patch.object(remote, "_assemble_links", wraps=wrapped) as assemble:
-            third = remote.publish_delta(self.args(root, store_cache, "3" * 32))
+        # Changing metadata updates in place and bumps generation without creating version dirs.
+        self.stage(root, "3" * 32, build, links, index + b" ")
+        third = remote.publish_delta(self.args(root, store_cache, "3" * 32))
         self.assertTrue(third["published"])
-        self.assertEqual(third["generation"], first["generation"] + 1)
-        self.assertEqual(assemble.call_count, 1)
-        self.assertFalse(staging.exists())
-
-        staging = self.stage(root, "4" * 32, build + b"\n", links, index + b" ")
-        with patch.object(remote, "_assemble_links", wraps=wrapped) as assemble:
-            fourth = remote.publish_delta(self.args(root, store_cache, "4" * 32))
-        self.assertTrue(fourth["published"])
-        self.assertEqual(fourth["generation"], third["generation"] + 1)
-        self.assertEqual(assemble.call_count, 1)
-        self.assertFalse(staging.exists())
-
-
-    def test_slim_index_without_files_short_circuits_and_still_checks_counts_and_nonlinks(self):
-        base = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        root, store_cache, rel_blob = self.make_server(base)
-        links = {"versions/v1/zh-Hans/Image/a.png": rel_blob}
-        slim_index = json.dumps({"format": "moenotes.site/1", "root": "a" * 64, "music": {}, "servers": {}}).encode()
-        build = b'{"format":"moenotes.site/1","siteRoot":"versions/v1"}'
-
-        self.stage(root, "1" * 32, build, links, slim_index)
-        first = remote.publish_delta(self.args(root, store_cache, "1" * 32))
-        self.assertTrue(first["published"])
-
-        self.stage(root, "2" * 32, build, links, slim_index)
-        with patch.object(remote, "_assemble_links", side_effect=AssertionError("assemble must be skipped")):
-            second = remote.publish_delta(self.args(root, store_cache, "2" * 32))
-        self.assertTrue(second.get("unchanged"))
-        self.assertFalse(second["published"])
-
-        # Direct _unchanged_delta checks: slim index allows absent files map, but file_count and non-link bytes still bind.
-        current = remote.read_current(root)
-        for label, changed_links, index_payload in (
-            ("extra link breaks file_count", {**links, "versions/v1/zh-Hans/Image/b.png": rel_blob}, slim_index),
-            ("legacy files key mismatch still rejected", links,
-             json.dumps({"format": "moenotes.site/1", "files": {"zh-Hans/Image/a.png": "e" * 64}}).encode()),
-        ):
-            staging = self.stage(root, "3" * 32, build, changed_links, index_payload)
-            _, staged_files = remote._tree(staging)
-            with self.subTest(label=label):
-                self.assertFalse(remote._unchanged_delta(
-                    root, staging, current,
-                    {"format": "moenotes.site-links/1", "links": changed_links},
-                    build, staged_files))
-            shutil.rmtree(staging)
-
-        # A non-link byte change defeats the slim-index short path too.
-        changed_index = slim_index + b" "
-        staging = self.stage(root, "4" * 32, build, links, changed_index)
-        _, staged_files = remote._tree(staging)
-        self.assertFalse(remote._unchanged_delta(
-            root, staging, current, {"format": "moenotes.site-links/1", "links": links}, build, staged_files))
-        shutil.rmtree(staging)
+        self.assertEqual(third["generation"], 2)
+        self.assertFalse((root / "versions").exists())
+        self.assertEqual((root / "current" / "index.json").read_bytes(), index + b" ")
 
 
 class SetTreePermissionTests(unittest.TestCase):

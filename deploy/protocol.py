@@ -312,7 +312,9 @@ def read_current(base: Path) -> dict | None:
     if document["format"] != CURRENT_FORMAT:
         raise ManifestError("Invalid current pointer format")
     revision = _safe_revision(document["revision"])
-    if document["version_path"] != f"{RELEASES_NAME}/{revision}" or document["manifest_path"] != f"{RELEASES_NAME}/{revision}/{MANIFEST_NAME}":
+    if document["version_path"] in ("current", "live"):
+        pass
+    elif document["version_path"] != f"{RELEASES_NAME}/{revision}" or document["manifest_path"] != f"{RELEASES_NAME}/{revision}/{MANIFEST_NAME}":
         raise ManifestError("Invalid current pointer path")
     if type(document["generation"]) is not int or document["generation"] < 1:
         raise ManifestError("Invalid current generation")

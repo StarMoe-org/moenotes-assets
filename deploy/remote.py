@@ -471,44 +471,211 @@ def _assemble_links(root: Path, staging: Path, store_cache: Path, *,
     return linked, inode_cache
 
 
+LIVE_DIR_NAME = "current"
+LIVE_STATE_NAME = ".publish-state.json"
+
+
+def _live_identity(owner: str | None, group: str | None, serve_group: str | None) -> tuple[int | None, int | None, int | None]:
+    uid = pwd.getpwnam(owner).pw_uid if owner and pwd else None
+    gid = grp.getgrnam(group).gr_gid if group and grp else None
+    sgid = grp.getgrnam(serve_group).gr_gid if serve_group and grp else None
+    return uid, gid, sgid
+
+
+def _apply_live_perm(target: Path, directory: bool, ids: tuple[int | None, int | None, int | None]) -> None:
+    uid, gid, sgid = ids
+    want_mode = 0o2755 if directory else 0o644
+    if stat.S_IMODE(target.lstat().st_mode) != want_mode:
+        target.chmod(want_mode)
+    if getattr(os, "geteuid", lambda: -1)() == 0 and (uid is not None or gid is not None or sgid is not None):
+        want_uid = uid if uid is not None else -1
+        want_gid = sgid if sgid is not None else gid
+        st = target.lstat()
+        if (want_uid != -1 and st.st_uid != want_uid) or (want_gid is not None and st.st_gid != want_gid):
+            os.chown(target, want_uid if want_uid != -1 else st.st_uid, want_gid if want_gid is not None else st.st_gid)
+
+
+def _live_mkdir(target: Path, root: Path, ids: tuple[int | None, int | None, int | None]) -> None:
+    missing = []
+    cursor = target
+    while cursor != root and not cursor.exists():
+        missing.append(cursor)
+        cursor = cursor.parent
+    target.mkdir(parents=True, exist_ok=True)
+    for path in reversed(missing):
+        _apply_live_perm(path, True, ids)
+
+
+def _publish_live_delta(root: Path, staging: Path, store_cache: Path, args: argparse.Namespace) -> dict:
+    """Update the single current/ directory in place from links.json without version snapshots."""
+    import hashlib
+    build_raw, build_doc = _read_delta_build(staging)
+    links_document = _read_links(staging)
+    site_root = _safe_path(build_doc["siteRoot"])
+    site_prefix = site_root + "/"
+    links = {}
+    for dest_rel, src_rel in links_document["links"].items():
+        dest_clean = _safe_path(dest_rel)
+        src_clean = _safe_path(src_rel)
+        if not src_clean.startswith("store/"):
+            raise ManifestError(f"Delta link source must live under store/: {src_clean}")
+        if not dest_clean.startswith(site_prefix):
+            raise ManifestError(f"Delta link is outside siteRoot: {dest_clean}")
+        links[dest_clean[len(site_prefix):]] = src_clean
+    nonlinks = {}
+    for path in sorted(staging.rglob("*")):
+        if path.is_symlink():
+            raise ManifestError("Symlinks are not allowed in delta staging")
+        if not path.is_file():
+            continue
+        rel = path.relative_to(staging).as_posix()
+        if rel in (LINKS_NAME, "build.json", ".storage.lock"):
+            continue
+        clean = _safe_path(rel)
+        if not clean.startswith(site_prefix):
+            raise ManifestError(f"Non-link file outside siteRoot: {clean}")
+        nonlinks[clean[len(site_prefix):]] = path
+    total_files = len(links) + len(nonlinks)
+    if total_files < 1 or total_files > args.max_files:
+        raise ManifestError("Live release exceeds file budget")
+
+    store_root = store_cache.resolve()
+    sources: dict[str, Path] = {}
+    for rel, src_clean in links.items():
+        src = store_root.joinpath(*src_clean.split("/"))
+        if src.is_symlink() or not src.is_file() or not src.resolve().is_relative_to(store_root):
+            raise ManifestError(f"Missing store-cache blob for delta link: {src_clean}")
+        sources[rel] = src
+
+    ids = _live_identity(args.upload_owner, args.upload_group, args.serve_group)
+    current_dir = root / CURRENT_LINK_NAME
+    if current_dir.is_symlink():
+        # Flatten legacy symlink into a plain current/ directory via atomic rename on same filesystem.
+        target = current_dir.resolve()
+        current_dir.unlink()
+        target.chmod(0o2755)
+        os.rename(target, current_dir)
+    else:
+        _live_mkdir(current_dir, root, ids)
+    _apply_live_perm(current_dir, True, ids)
+
+    state_path = current_dir / LIVE_STATE_NAME
+    prev_paths: set[str] = set()
+    if state_path.is_file():
+        try:
+            prev_paths = set(json.loads(state_path.read_bytes()).get("paths", []))
+        except Exception:
+            prev_paths = set()
+
+    linked_new = 0
+    unchanged = 0
+    replaced_meta = 0
+    for rel, src in sources.items():
+        dst = current_dir.joinpath(*rel.split("/"))
+        st_src = src.stat()
+        if dst.exists() and not dst.is_symlink():
+            st_dst = dst.stat()
+            if st_dst.st_ino == st_src.st_ino and st_dst.st_dev == st_src.st_dev:
+                unchanged += 1
+                continue
+        _live_mkdir(dst.parent, current_dir, ids)
+        tmp = dst.with_name(f".tmp-link-{os.getpid()}-{hash(rel) & 0xffffffff:x}")
+        tmp.unlink(missing_ok=True)
+        os.link(src, tmp)
+        if os.name == "nt" and dst.exists():
+            dst.chmod(0o666)
+        _apply_live_perm(tmp, False, ids)
+        os.replace(tmp, dst)
+        linked_new += 1
+
+    for rel, src in nonlinks.items():
+        dst = current_dir.joinpath(*rel.split("/"))
+        data = src.read_bytes()
+        if dst.exists() and not dst.is_symlink() and dst.read_bytes() == data:
+            continue
+        _live_mkdir(dst.parent, current_dir, ids)
+        tmp = dst.with_name(f".tmp-meta-{os.getpid()}")
+        tmp.write_bytes(data)
+        _apply_live_perm(tmp, False, ids)
+        if os.name == "nt" and dst.exists():
+            dst.chmod(0o666)
+        os.replace(tmp, dst)
+        replaced_meta += 1
+
+    build_changed = not (current_dir / "build.json").exists() or (current_dir / "build.json").read_bytes() != build_raw
+    top_build = current_dir / "build.json"
+    if not top_build.exists() or top_build.read_bytes() != build_raw:
+        tmp = current_dir / f".tmp-build-{os.getpid()}"
+        tmp.write_bytes(build_raw)
+        _apply_live_perm(tmp, False, ids)
+        if os.name == "nt" and top_build.exists():
+            top_build.chmod(0o666)
+        os.replace(tmp, top_build)
+
+    current_paths = set(links) | set(nonlinks) | {"build.json"}
+    removed = 0
+    for old_rel in prev_paths - current_paths:
+        target = current_dir.joinpath(*old_rel.split("/")) if _is_safe_live_rel(old_rel) else None
+        if target is not None and target.is_file() and not target.is_symlink():
+            if os.name == "nt":
+                target.chmod(0o666)
+            target.unlink()
+            removed += 1
+            cursor = target.parent
+            while cursor != current_dir and cursor.is_dir():
+                try:
+                    cursor.rmdir()
+                except OSError:
+                    break
+                cursor = cursor.parent
+
+    if os.name == "nt" and state_path.exists():
+        state_path.chmod(0o666)
+    _atomic_write(state_path, (json.dumps({"siteRoot": site_root, "paths": sorted(current_paths)}, sort_keys=True)).encode())
+
+    try:
+        previous = read_current(root)
+    except ManifestError:
+        previous = None
+    if previous and not build_changed and linked_new == 0 and replaced_meta == 0 and removed == 0:
+        shutil.rmtree(staging, ignore_errors=True)
+        return {"published": False, "unchanged": True, "revision": previous["revision"],
+                "generation": previous["generation"], "linked_files": 0, "unchanged_files": unchanged, "removed": 0}
+    generation = previous["generation"] + 1 if previous else 1
+    revision = hashlib.sha256(build_raw + json.dumps(sorted(current_paths)).encode()).hexdigest()
+    manifest_sha = hashlib.sha256(nonlinks["index.json"].read_bytes()).hexdigest() if "index.json" in nonlinks else revision
+    pointer = {
+        "format": "moenotes.static-current/1",
+        "revision": revision,
+        "generation": generation,
+        "version_path": "current",
+        "manifest_path": "current/build.json",
+        "manifest_sha256": manifest_sha,
+        "file_count": total_files,
+        "total_bytes": sum(src.stat().st_size for src in nonlinks.values()),
+    }
+    _atomic_write(root / CURRENT_NAME, (json.dumps(pointer, sort_keys=True, separators=(",", ":")) + "\n").encode())
+    shutil.rmtree(staging, ignore_errors=True)
+    return {"published": True, "revision": revision, "generation": generation,
+            "linked_files": linked_new, "unchanged_files": unchanged, "updated_metadata": replaced_meta, "removed": removed}
+
+
+def _is_safe_live_rel(rel: str) -> bool:
+    try:
+        _safe_path(rel)
+        return rel != LIVE_STATE_NAME
+    except ManifestError:
+        return False
+
+
 def publish_delta(args: argparse.Namespace) -> dict:
     root = _real_directory(args.root, create=True)
     _real_directory(root / "incoming", create=True)
-    _real_directory(root / RELEASES_NAME, create=True)
-    store_cache = _real_directory(args.store_cache if args.store_cache else root / "store-cache")
-    staging_id = _staging_id(args.revision)
     with _publish_lock(root):
-        staging = root / "incoming" / staging_id
-        if not _version_directory(staging):
+        staging = root / "incoming" / _staging_id(args.revision)
+        if not staging.is_dir() or staging.is_symlink():
             raise RuntimeError("missing staged delta release")
-        _remove_store_lock(staging)
-        links_document = _read_links(staging)
-        build_bytes, _ = _read_delta_build(staging)
-        current = read_current(root)
-        if current is not None:
-            _, staged_files = _tree(staging)
-            if _unchanged_delta(root, staging, current, links_document, build_bytes, staged_files):
-                _discard_upload(staging)
-                return {"published": False, "unchanged": True, "revision": current["revision"],
-                        "generation": current["generation"], "linked_files": 0, "removed": []}
-        linked, inode_cache = _assemble_links(root, staging, store_cache, document=links_document)
-        manifest = write_manifest(
-            staging,
-            source=args.source or "delta",
-            entrypoint="build.json",
-            max_files=args.max_files,
-            max_bytes=args.max_bytes,
-            inode_cache=inode_cache,
-        )
-        revision = manifest["revision"]
-        target_staging = root / "incoming" / revision
-        if target_staging != staging:
-            if _version_directory(target_staging):
-                _discard_upload(target_staging)
-            os.replace(staging, target_staging)
-        result = _publish_locked(root, revision, args, inode_cache=inode_cache)
-        result["linked_files"] = linked
-        return result
+        return _publish_live_delta(root, staging, _real_directory(args.store_cache or root / "store-cache"), args)
 
 
 def status(args: argparse.Namespace) -> dict:
@@ -517,6 +684,11 @@ def status(args: argparse.Namespace) -> dict:
         current = read_current(root)
         if current is None:
             return {"published": False, "revision": None}
+        if current["version_path"] in ("current", "live"):
+            live = root / "current"
+            if not live.is_dir() or not (live / "build.json").is_file():
+                return {"published": False, **current, "valid": False}
+            return {"published": True, **current, "valid": True}
         version = root / current["version_path"]
         summary = validate_release(version, expected_revision=current["revision"], max_files=args.max_files,
                                   max_bytes=args.max_bytes)

@@ -159,10 +159,10 @@ class RemotePublicationTests(unittest.TestCase):
         result = remote.publish_delta(delta_args)
         self.assertTrue(result["published"])
         self.assertEqual(result["linked_files"], 2)
-        version = self.root / "versions" / result["revision"]
+        version = self.root / "current"
         self.assertFalse((version / "links.json").exists())
-        a = version / "versions" / "v1" / "zh-Hans" / "Image" / "a.png"
-        b = version / "versions" / "v1" / "zh-Hant" / "Image" / "a.png"
+        a = version / "zh-Hans" / "Image" / "a.png"
+        b = version / "zh-Hant" / "Image" / "a.png"
         self.assertEqual(a.read_bytes(), b"png-bytes")
         self.assertEqual(a.stat().st_ino, blob_path.stat().st_ino)
         self.assertEqual(b.stat().st_ino, blob_path.stat().st_ino)
@@ -543,3 +543,59 @@ class PoolInfrastructureTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LivePublishDeltaTests(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        self.enterContext = getattr(self, "enterContext", None)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    def run_delta(self, staging_id, links_map, nonlinks_map):
+        import hashlib, json
+        from unittest.mock import patch
+        store_cache = self.root / "store-cache"
+        staging = self.root / "incoming" / staging_id
+        staging.mkdir(parents=True, exist_ok=True)
+        (staging / "build.json").write_text(json.dumps({"siteRoot": "versions/index1"}), encoding="utf-8")
+        links = {}
+        for rel, data in links_map.items():
+            sha = hashlib.sha256(data).hexdigest()
+            src_rel = f"store/{sha[:2]}/{sha}.bin"
+            blob = store_cache / src_rel
+            blob.parent.mkdir(parents=True, exist_ok=True)
+            if not blob.exists():
+                blob.write_bytes(data)
+            links[f"versions/index1/{rel}"] = src_rel
+        for rel, data in nonlinks_map.items():
+            p = staging / "versions" / "index1" / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(data, encoding="utf-8")
+        (staging / "links.json").write_text(json.dumps({"format": "moenotes.site-links/1", "links": links}), encoding="utf-8")
+        args = argparse.Namespace(command="publish-delta", revision=staging_id, root=self.root, store_cache=store_cache,
+                                  source="test", keep=3, max_files=100, max_bytes=1 << 20,
+                                  upload_owner=None, upload_group=None, serve_group=None)
+        return remote.publish_delta(args)
+
+    def test_live_publish_updates_in_place_prunes_removed_and_reuses_unchanged_inodes(self):
+        r1 = self.run_delta("a" * 32, {"a/1.mp4": b"v1"}, {"browser/index.json": '{"v":1}'})
+        self.assertTrue(r1["published"])
+        self.assertTrue((self.root / "current").is_dir() and not (self.root / "current").is_symlink())
+        self.assertEqual((self.root / "current" / "a" / "1.mp4").read_bytes(), b"v1")
+        first_inode = (self.root / "current" / "a" / "1.mp4").stat().st_ino
+        self.assertEqual(read_current(self.root)["version_path"], "current")
+        self.assertEqual(remote.status(argparse.Namespace(root=self.root, max_files=100, max_bytes=1 << 20))["valid"], True)
+
+        r2 = self.run_delta("b" * 32, {"a/1.mp4": b"v2"}, {"browser/index.json": '{"v":2}'})
+        self.assertEqual((self.root / "current" / "a" / "1.mp4").read_bytes(), b"v2")
+        self.assertNotEqual((self.root / "current" / "a" / "1.mp4").stat().st_ino, first_inode)
+        self.assertEqual(r2["generation"], 2)
+        self.assertFalse((self.root / "versions" / r1["revision"]).exists())
+
+        r3 = self.run_delta("c" * 32, {}, {"browser/index.json": '{"v":3}'})
+        self.assertFalse((self.root / "current" / "a" / "1.mp4").exists())
+        self.assertFalse((self.root / "current" / "a").exists())
+        self.assertEqual(r3["removed"], 1)
+
