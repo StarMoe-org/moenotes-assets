@@ -676,12 +676,24 @@ def base_player_inputs_fingerprint(catalog_snapshots, master_root, apk_data, *, 
     return digest(encode(document))
 
 
-def _read_fingerprint_state(store):
-    item = store.read(FINGERPRINT_STATE_KEY)
+def _player_receipt_key(revision, inputs):
+    identity = digest(encode(["moenotes.player-receipt/1", revision, inputs]))
+    return f"state/playerreceipt/{identity}.json"
+
+
+def _read_fingerprint_state(store, *, revision=None, inputs=None):
+    key = _player_receipt_key(revision, inputs) if revision else FINGERPRINT_STATE_KEY
+    item = store.read(key)
     if not item:
         return None
     try:
         document = json.loads(item[0])
+        if revision:
+            payload = document["state"]
+            if (document["digest"] != digest(encode(payload)) or not isinstance(payload, dict)
+                    or payload.get("player_revision") != revision or payload.get("inputs_sha256") != inputs):
+                return None
+            document = payload
         if not isinstance(document, dict) or document.get("format") != FINGERPRINT_FORMAT:
             return None
         checked_hash(document.get("inputs_sha256"))
@@ -691,13 +703,20 @@ def _read_fingerprint_state(store):
         player_site.validate_counts(document.get("counts"))
         if not isinstance(document.get("skip_stories"), bool):
             return None
-    except (ValueError, UnicodeDecodeError, TypeError, IntegrityError):
+    except (ValueError, UnicodeDecodeError, TypeError, KeyError, IntegrityError):
         return None
     return document
 
 
 def _write_fingerprint_state(store, document):
     data = encode(document)
+    # Keep each successful version/input pair independently recoverable if a later
+    # build updates the mutable pointer but fails before switching the root.
+    receipt = _player_receipt_key(document["player_revision"], document["inputs_sha256"])
+    encoded = encode({"state": document, "digest": digest(data)})
+    prior = store.read(receipt)
+    if not prior or prior[0] != encoded:
+        store.write(receipt, encoded, prior[1] if prior else None)
     for _ in range(2):
         existing = store.read(FINGERPRINT_STATE_KEY)
         try:
@@ -724,6 +743,12 @@ def _reusable_player(backend, prior_root, *, inputs_sha256, force_rebuild, skip_
     if inputs_sha256 is None and base_inputs_sha256 is None:
         return miss("inputs-unavailable")
     state = _read_fingerprint_state(backend)
+    if inputs_sha256 and (state is None or state["player_revision"] != prior_player
+                          or state["inputs_sha256"] != inputs_sha256):
+        recovered = _read_fingerprint_state(backend, revision=prior_player, inputs=inputs_sha256)
+        print(f"[player] bound_receipt={'matched' if recovered else 'absent-or-invalid'}", file=sys.stderr, flush=True)
+        if recovered:
+            state = recovered
     if state is None:
         return miss("invalid-fingerprint" if backend.read(FINGERPRINT_STATE_KEY) else "missing-fingerprint")
     previous = state.get("component_sha256")

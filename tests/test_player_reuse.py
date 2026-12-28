@@ -240,6 +240,27 @@ class ProductionPlayerReuseTests(unittest.TestCase):
                 assembly_sha256=options.pop("assembly_sha256", ASSEMBLY),
                 master_root=master, **options)
 
+    def test_version_bound_receipt_survives_interrupted_pointer_and_archive(self):
+        from deploy import store_cache
+        base, store, _, apk, master, player_src, source = self.setup_environment()
+        first = self.build(source, store, apk, player_src, master)
+        set_root(store, {"jackets": "0" * 64, "scores": "1" * 64,
+                         "player": first["revision"], "companions": first["companions_revision"]})
+        state = production_player._read_fingerprint_state(store)
+        other = dict(state, player_revision="f" * 64)
+        production_player._write_fingerprint_state(store, other)
+        arc = base / "archive.tar.gz"
+        sha, size = store_cache._build_state_archive(base / "store", arc)
+        shutil.rmtree(base / "store" / "state")
+        store_cache._unpack_state_archive(base / "store", arc, sha, size)
+        self.assertTrue(self.build(source, store, apk, player_src, master)["player_reused"])
+        self.assertEqual(source.calls, 1)
+        key = production_player._player_receipt_key(first["revision"], state["inputs_sha256"])
+        self.assertIsNone(production_player._read_fingerprint_state(store, revision=first["revision"], inputs="e" * 64))
+        (base / "store" / key).write_bytes(b"{}")
+        self.assertFalse(self.build(source, store, apk, player_src, master)["player_reused"])
+        self.assertEqual(source.calls, 2)
+
     def test_component_diagnostics_are_optional_and_do_not_invalidate_legacy_state(self):
         import io
         from contextlib import redirect_stderr
