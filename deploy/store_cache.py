@@ -6,6 +6,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -345,12 +346,164 @@ def _collect_companion_meta_blobs(store: Path) -> list[str]:
     return sorted(needed)
 
 
+_ARCHIVE_REL = "metadata/state-archive.tar.gz"
+_ARCHIVE_PTR_REL = "metadata/state-archive.json"
+_STATE_MEMBER_RE = re.compile(r"^state/(?:[a-z]+/[0-9a-f]{64}|player-build-fingerprint)\.json$")
+
+
+def _build_state_archive(store: Path, dest: Path) -> tuple[str, int]:
+    """Write all immutable state checkpoints and player fingerprint into a gzip tar archive."""
+    import io
+    import tarfile
+    members = sorted(store.glob("state/*/*.json")) + [store / "state" / "player-build-fingerprint.json"]
+    state_root = (store / "state").resolve()
+    with tarfile.open(dest, "w:gz", format=tarfile.PAX_FORMAT) as archive:
+        for path in members:
+            if not path.is_file() or path.is_symlink():
+                continue
+            name = path.relative_to(store).as_posix()
+            if not _STATE_MEMBER_RE.match(name):
+                continue
+            if not path.resolve().is_relative_to(state_root):
+                continue
+            data = path.read_bytes()
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            info.mtime = 0
+            info.mode = 0o644
+            import io
+            archive.addfile(info, io.BytesIO(data))
+    raw = dest.read_bytes()
+    return hashlib.sha256(raw).hexdigest(), len(raw)
+
+
+def _unpack_state_archive(store: Path, archive_path: Path, expected_sha256: str, expected_bytes: int) -> int:
+    """Verify the downloaded archive and extract missing immutable checkpoints into state/."""
+    import tarfile
+    raw_sha = hashlib.sha256()
+    total_bytes = 0
+    with open(archive_path, "rb") as fh:
+        while chunk := fh.read(1 << 20):
+            raw_sha.update(chunk)
+            total_bytes += len(chunk)
+    if raw_sha.hexdigest() != expected_sha256 or total_bytes != expected_bytes:
+        raise RuntimeError("state archive sha256/size mismatch")
+    extracted = 0
+    state_root = (store / "state").resolve()
+    with tarfile.open(archive_path, "r:gz") as archive:
+        for member in archive:
+            if not member.isfile() or not _STATE_MEMBER_RE.match(member.name):
+                continue
+            parts = member.name.split("/")
+            target = (store / parts[0] / parts[1] / parts[2]) if parts[1] != "player-build-fingerprint.json" else (store / "state" / parts[1])
+            target_resolved = target.resolve()
+            if not target_resolved.is_relative_to(state_root):
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            src = archive.extractfile(member)
+            if src is None:
+                continue
+            data = src.read(member.size)
+            is_fingerprint = parts[1] == "player-build-fingerprint.json"
+            if not is_fingerprint and target.is_file():
+                continue
+            tmp = target.with_name(target.name + f".tmp{os.getpid()}")
+            tmp.write_bytes(data)
+            os.replace(tmp, target)
+            extracted += 1
+    return extracted
+
+
+def _rsync_file_run(command: list[str]) -> bool:
+    """Run an rsync single-file command without raising, returning whether it succeeded."""
+    result = subprocess.run(command, check=False, capture_output=True)
+    return result.returncode == 0
+
+
+def _try_pull_state_archive(store: Path, args: argparse.Namespace, ssh: str, work_dir: Path) -> bool:
+    """Fetch the archived state bundle if present. Returns True when local state/ is populated from it."""
+    work_dir.mkdir(parents=True, exist_ok=True)
+    ptr_local = work_dir / "state-archive.json"
+    ptr_cmd = [
+        "rsync", "-rltp", "--rsync-path=store-pull", "-e", ssh,
+        f"{args.user}@{args.host}:{_ARCHIVE_PTR_REL}", str(ptr_local),
+    ]
+    if not _rsync_file_run(ptr_cmd) or not ptr_local.is_file():
+        return False
+    try:
+        ptr = json.loads(ptr_local.read_bytes())
+        sha = ptr["sha256"]
+        size = int(ptr["bytes"])
+        if not isinstance(sha, str) or len(sha) != 64 or size <= 0 or size > 8 * (1 << 30):
+            return False
+    except Exception:
+        return False
+    archive_local = work_dir / "state-archive.tar.gz"
+    archive_local.unlink(missing_ok=True)
+    arc_cmd = [
+        "rsync", "-rltp", "--partial", "--rsync-path=store-pull", "-e", ssh,
+        f"{args.user}@{args.host}:{_ARCHIVE_REL}", str(archive_local),
+    ]
+    if not _rsync_file_run(arc_cmd) or not archive_local.is_file():
+        return False
+    count = _unpack_state_archive(store, archive_local, sha, size)
+    print(f"[store-cache] restored {count} state checkpoints from archive ({size} bytes)", file=sys.stderr, flush=True)
+    return True
+
+
+def _push_state_archive(store: Path, args: argparse.Namespace, ssh: str) -> None:
+    """Merge remote state archive into local state/, then publish a fresh archive plus its pointer."""
+    with tempfile.TemporaryDirectory(prefix="store-state-archive-") as tmp:
+        tmp_dir = Path(tmp)
+        # Merge checkpoints already published by another concurrent runner so our archive does not drop them.
+        try:
+            remote_ptr = tmp_dir / "remote-state-archive.json"
+            ptr_cmd = ["rsync", "-rltp", "--rsync-path=store-pull", "-e", ssh,
+                       f"{args.user}@{args.host}:{_ARCHIVE_PTR_REL}", str(remote_ptr)]
+            remote_arc = tmp_dir / "remote-state-archive.tar.gz"
+            arc_cmd = ["rsync", "-rltp", "--partial", "--rsync-path=store-pull", "-e", ssh,
+                       f"{args.user}@{args.host}:{_ARCHIVE_REL}", str(remote_arc)]
+            if _rsync_file_run(ptr_cmd) and remote_ptr.is_file():
+                ptr = json.loads(remote_ptr.read_bytes())
+                if _rsync_file_run(arc_cmd) and remote_arc.is_file():
+                    _unpack_state_archive(store, remote_arc, str(ptr["sha256"]), int(ptr["bytes"]))
+        except Exception as error:
+            print(f"[store-cache] could not merge previous state archive ({type(error).__name__}); continuing with local state", file=sys.stderr, flush=True)
+        archive_local = tmp_dir / "state-archive.tar.gz"
+        sha, size = _build_state_archive(store, archive_local)
+        ptr_local = tmp_dir / "state-archive.json"
+        ptr_local.write_text(json.dumps({"sha256": sha, "bytes": size}, sort_keys=True) + "\n", encoding="utf-8")
+        stage = tmp_dir / "upload"
+        (stage / "metadata").mkdir(parents=True)
+        shutil.copyfile(archive_local, stage / _ARCHIVE_REL)
+        shutil.copyfile(ptr_local, stage / _ARCHIVE_PTR_REL)
+        # Upload archive first, then pointer so readers never see a pointer without its archive bytes.
+        arc_cmd = [
+            "rsync", "-rltp", "--partial", "--checksum", "--rsync-path=store-push", "-e", ssh,
+            str(archive_local), f"{args.user}@{args.host}:{_ARCHIVE_REL}",
+        ]
+        _run(arc_cmd)
+        ptr_cmd = [
+            "rsync", "-rltp", "--checksum", "--rsync-path=store-push", "-e", ssh,
+            str(ptr_local), f"{args.user}@{args.host}:{_ARCHIVE_PTR_REL}",
+        ]
+        _run(ptr_cmd)
+
+
 def pull_meta(args: argparse.Namespace) -> None:
-    """Pull only lightweight metadata (~350 MB): published/, state/, and exact referenced small store blobs."""
+    """Pull only lightweight metadata: published/, archived (or loose) state/, and referenced small store blobs."""
     store = args.store.resolve()
     store.mkdir(parents=True, exist_ok=True)
     ssh = _ssh_cmd(args)
-    # Step 1: pull published/ and state/ without walking the 40k+ file store/ tree.
+    used_archive = False
+    if os.environ.get("MOENOTES_STORE_CACHE_NO_ARCHIVE") != "1":
+        with tempfile.TemporaryDirectory(prefix="pull-state-arc-") as probe:
+            try:
+                used_archive = _try_pull_state_archive(store, args, ssh, Path(probe))
+            except Exception as error:
+                print(f"[store-cache] state archive pull failed ({type(error).__name__}), falling back to loose state", file=sys.stderr, flush=True)
+                used_archive = False
+    # Step 1: pull published/ (and loose state/ only when no state archive was applied).
     meta_cmd = [
         "rsync",
         "-rltpz",
@@ -358,14 +511,17 @@ def pull_meta(args: argparse.Namespace) -> None:
         "--info=stats2",
         "--rsync-path=store-pull",
         "--include=published/***",
-        "--include=state/***",
+    ]
+    if not used_archive:
+        meta_cmd.append("--include=state/***")
+    meta_cmd += [
         "--exclude=*",
         "-e",
         ssh,
         f"{args.user}@{args.host}:./",
         str(store) + os.sep,
     ]
-    print(f"[store-cache] pulling lightweight metadata (published/state) from {args.host} -> {store}", file=sys.stderr, flush=True)
+    print(f"[store-cache] pulling lightweight metadata (published{' + state' if not used_archive else ''}) from {args.host} -> {store}", file=sys.stderr, flush=True)
     _run(meta_cmd)
     # Step 2: pull the exact referenced music/replay/facts/score/jacket-thumb (and optionally
     # recognition card-thumbnail) blobs via --files-from (no store/ scan).
@@ -404,7 +560,9 @@ def push(args: argparse.Namespace) -> None:
         raise RuntimeError(f"Store directory does not exist: {store}")
     ssh = _ssh_cmd(args)
     target = f"{args.user}@{args.host}:./"
-    # Phase 1: push immutable blobs/checkpoints/revisions first (skip already-present immutable files).
+    use_archive = os.environ.get("MOENOTES_STORE_CACHE_NO_ARCHIVE") != "1"
+    # Phase 1: push immutable store blobs first (skip already-present immutable files).
+    # When pushing state via archive, exclude loose state/ so neither side walks 50k+ tiny checkpoint files on HDD.
     immutable_cmd = [
         "rsync",
         "-rltp",
@@ -413,6 +571,10 @@ def push(args: argparse.Namespace) -> None:
         "--exclude=published/",
         "--exclude=tmp/",
         "--exclude=state/player-build-fingerprint.json",
+    ]
+    if use_archive:
+        immutable_cmd.append("--exclude=state/")
+    immutable_cmd += [
         "--info=stats2",
         "--rsync-path=store-push",
         "-e",
@@ -425,7 +587,7 @@ def push(args: argparse.Namespace) -> None:
     # Phase 2: push mutable pointers under published/ (and mutable player fingerprint state)
     # only after all referenced immutable objects exist remotely.
     fingerprint = store / "state" / "player-build-fingerprint.json"
-    if fingerprint.is_file() and not fingerprint.is_symlink():
+    if fingerprint.is_file() and not fingerprint.is_symlink() and not use_archive:
         fp_cmd = [
             "rsync",
             "-rltp",
@@ -456,6 +618,17 @@ def push(args: argparse.Namespace) -> None:
         ]
         print(f"[store-cache] pushing published pointers to {args.host}", file=sys.stderr, flush=True)
         _run(ptr_cmd)
+    if use_archive:
+        print(f"[store-cache] pushing state checkpoint archive to {args.host}", file=sys.stderr, flush=True)
+        _push_state_archive(store, args, ssh)
+    # Always push loose mutable fingerprint so non-archive legacy readers also see fresh player state.
+    fingerprint = store / "state" / "player-build-fingerprint.json"
+    if fingerprint.is_file() and not fingerprint.is_symlink() and use_archive:
+        fp_cmd = [
+            "rsync", "-rltp", "--checksum", "--rsync-path=store-push", "-e", ssh,
+            str(fingerprint), f"{args.user}@{args.host}:state/player-build-fingerprint.json",
+        ]
+        _run(fp_cmd)
 
 
 def main(argv: list[str] | None = None) -> int:

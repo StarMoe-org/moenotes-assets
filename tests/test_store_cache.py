@@ -1,6 +1,8 @@
 """Synthetic tests for deploy.store_cache recognition thumbnail file lists."""
 import argparse
 import json
+import os
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -127,7 +129,8 @@ class StoreCacheRecognitionTests(unittest.TestCase):
         args = argparse.Namespace(command="push", store=self.root, host="example.test",
                                   user="moenotes-assets-deploy", port=22,
                                   identity=Path("identity"), known_hosts=Path("known_hosts"))
-        with patch.object(store_cache, "_run", commands.append):
+        with patch.dict("os.environ", {"MOENOTES_STORE_CACHE_NO_ARCHIVE": "1"}), \
+             patch.object(store_cache, "_run", commands.append):
             store_cache.push(args)
         self.assertEqual(len(commands), 3)
         self.assertIn("--ignore-existing", commands[0])
@@ -139,6 +142,86 @@ class StoreCacheRecognitionTests(unittest.TestCase):
         self.assertTrue(commands[1][-1].endswith(":state/"))
         self.assertNotIn("--ignore-existing", commands[2])
         self.assertIn("--checksum", commands[2])
+
+    def test_push_and_pull_meta_roundtrip_via_state_archive_without_walking_loose_state(self):
+        sha = "c" * 64
+        record = {"identity": sha, "key": "demo"}
+        payload = json.dumps({"record": record, "sha256": digest(json.dumps(record, sort_keys=True, separators=(",", ":")).encode())}).encode()
+        write(self.root, f"state/asset/{sha}.json", payload)
+        write(self.root, "state/player-build-fingerprint.json", b'{"format":"moenotes.player-fingerprint/1"}')
+        root_doc = b'{"format":"moenotes.root/1","collections":{}}'
+        root_sha = digest(root_doc)
+        write(self.root, f"published/root/versions/{root_sha}.json", root_doc)
+        write(self.root, "published/root/current.json", json.dumps({"revision": root_sha}).encode())
+
+        remote_dir = Path(self.enterContext(tempfile.TemporaryDirectory())) / "remote"
+        remote_dir.mkdir()
+
+        remote_dir = Path(self.enterContext(tempfile.TemporaryDirectory())) / "remote"
+        remote_dir.mkdir()
+
+        def sync_push(src: Path, dst_rel: str):
+            target = remote_dir / dst_rel.lstrip("./")
+            if src.is_dir():
+                for item in src.rglob("*"):
+                    if item.is_file():
+                        t = target / item.relative_to(src)
+                        t.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copyfile(item, t)
+            elif src.is_file():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(src, target)
+
+        def local_push(command):
+            src = Path(command[-2])
+            dst_rel = command[-1].split(":", 1)[1]
+            sync_push(src, dst_rel)
+
+        push_args = argparse.Namespace(command="push", store=self.root, host="example.test",
+                                       user="moenotes-assets-deploy", port=22,
+                                       identity=Path("identity"), known_hosts=Path("known_hosts"))
+        with patch.object(store_cache, "_run", local_push),              patch.object(store_cache, "_rsync_file_run", lambda cmd: False):
+            store_cache.push(push_args)
+
+        self.assertTrue((remote_dir / "metadata" / "state-archive.tar.gz").is_file())
+        self.assertTrue((remote_dir / "metadata" / "state-archive.json").is_file())
+
+        dest_root = Path(self.enterContext(tempfile.TemporaryDirectory())) / "dest-store"
+
+        def local_pull(command):
+            src_rel = command[-2].split(":", 1)[1]
+            dst = Path(command[-1])
+            src_path = remote_dir / src_rel.lstrip("./")
+            if not src_path.exists():
+                return
+            if src_path.is_dir():
+                for item in src_path.rglob("*"):
+                    if item.is_file():
+                        t = dst / item.relative_to(src_path)
+                        t.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copyfile(item, t)
+            else:
+                target = (dst / src_path.name) if dst.exists() and dst.is_dir() else dst
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(src_path, target)
+
+        def fake_rsync_file(cmd):
+            local_pull(cmd)
+            # for single-file pull to non-existing target, ensure filename matches
+            target = Path(cmd[-1])
+            src_rel = cmd[-2].split(":", 1)[1]
+            return (remote_dir / src_rel.lstrip("./")).is_file()
+
+        pull_args = argparse.Namespace(command="pull-meta", store=dest_root, host="example.test",
+                                       user="moenotes-assets-deploy", port=22,
+                                       identity=Path("identity"), known_hosts=Path("known_hosts"),
+                                       include_recognition_thumbs=False)
+        with patch.object(store_cache, "_run", local_pull),              patch.object(store_cache, "_rsync_file_run", fake_rsync_file):
+            store_cache.pull_meta(pull_args)
+
+        restored = (dest_root / "state" / "asset" / f"{sha}.json").read_bytes()
+        self.assertEqual(json.loads(restored)["record"], record)
+        self.assertTrue((dest_root / "state" / "player-build-fingerprint.json").is_file())
 
     def test_companion_metadata_selection_keeps_jp_story_indexes_over_size_limit(self):
         self.assertTrue(store_cache._companion_metadata_selected("jp/stories.json", 5_000_000))
