@@ -564,14 +564,24 @@ class BuildReleaseSpecsTests(unittest.TestCase):
                 assembly="asm.dll", config="cfg.toml", source_opener=opener,
             )
             self.assertEqual(calls["plans"], [("tw", "zh-Hant"), ("tw", "zh-Hans"), ("jp", "ja")])
-            # Only IDs ready in EVERY selected region are skipped (555 is missing in jp, so not skipped).
+            # With skip_tw_covered_jp=True (default), tw-ready IDs are already covered for both regions and skipped.
             self.assertEqual(calls["build"], {
-                "story_skip_ids": [777], "story_batch_limit": 5, "story_regions": ["tw", "jp"],
+                "story_skip_ids": [555, 777], "story_batch_limit": 5, "story_regions": ["tw", "jp"],
                 "isolate_story_errors": True,
             })
             self.assertEqual({(s["region"], s["advId"]) for s in specs}, {("tw", 101), ("jp", 201)})
             self.assertEqual(specs[0]["siteDir"], str(built.resolve()))
             self.assertEqual(specs[1]["siteDir"], str((built / "jp").resolve()))
+
+            # With skip_tw_covered_jp=False, only IDs ready in EVERY selected region are skipped (555 is missing in jp).
+            build_release_story_specs(
+                pool_dir, ["tw", "jp"], max_stories=5, master_root=master, apk_data=apk,
+                assembly="asm.dll", config="cfg.toml", source_opener=opener, skip_tw_covered_jp=False,
+            )
+            self.assertEqual(calls["build"], {
+                "story_skip_ids": [777], "story_batch_limit": 5, "story_regions": ["tw", "jp"],
+                "isolate_story_errors": True,
+            })
 
             # JP-only run plans ONLY the JP catalog scope and passes story_regions=["jp"] to C#.
             calls["plans"].clear()
@@ -786,6 +796,17 @@ class StoryPoolExitAndScopeTests(unittest.TestCase):
                 )
             self.assertIsNone(calls[-1]["story_skip_ids"])
 
+            # Multi-region tw,jp batch with max_stories > 0 skips all tw-ready IDs (not just tw∩jp) so batches advance.
+            with release_story_specs(
+                pool, ["tw", "jp"], max_stories=50, master_root=master, apk_data=apk,
+                assembly="MoenotesAssets.dll", config="c.toml", source_opener=fake_opener,
+            ) as specs:
+                self.assertEqual(
+                    [(s["region"], s["advId"]) for s in specs],
+                    [("tw", 10000), ("tw", 10002), ("jp", 11999)],
+                )
+            self.assertEqual(calls[-1]["story_skip_ids"], [10000, 10001])
+
             # Opt-out flag preserves duplicate JP episodes when explicitly requested.
             with release_story_specs(
                 pool, ["jp"], max_stories=0, master_root=master, apk_data=apk,
@@ -793,6 +814,18 @@ class StoryPoolExitAndScopeTests(unittest.TestCase):
                 skip_tw_covered_jp=False,
             ) as specs:
                 self.assertEqual([(s["region"], s["advId"]) for s in specs], [("jp", 10000), ("jp", 11999)])
+            self.assertIsNone(calls[-1]["story_skip_ids"])
+
+            # Opt-out multi-region batch keeps intersection semantics (empty jp ready set -> empty skip_ids).
+            with release_story_specs(
+                pool, ["tw", "jp"], max_stories=50, master_root=master, apk_data=apk,
+                assembly="MoenotesAssets.dll", config="c.toml", source_opener=fake_opener,
+                skip_tw_covered_jp=False,
+            ) as specs:
+                self.assertEqual(
+                    [(s["region"], s["advId"]) for s in specs],
+                    [("tw", 10000), ("tw", 10002), ("jp", 10000), ("jp", 11999)],
+                )
             self.assertIsNone(calls[-1]["story_skip_ids"])
 
 

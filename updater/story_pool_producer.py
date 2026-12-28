@@ -369,10 +369,13 @@ def release_story_specs(
     C# story builds isolate per-episode failures (`isolate_story_errors=True`); isolated failures reported by C#
     are appended to `story_failures` when a list is supplied so `main()` can report exit 1 after sync/push.
 
-    For `max_stories > 0`, only advIds already ready in EVERY requested region are skipped (intersection, not union),
-    so an episode ready in `tw` but missing in `jp` is never skipped during multi-region backfill. When
-    `skip_tw_covered_jp` is true (the default, matching `nnnotes/story-site.yml` and moenotes' `mergeStorySiteEntries`),
-    advIds already ready in `tw` are skipped for `jp` so JP runs only build JP-exclusive episodes.
+    For `max_stories > 0`:
+    - When `skip_tw_covered_jp` is true (the default, matching `nnnotes/story-site.yml` and moenotes'
+      `mergeStorySiteEntries`), advIds already ready in `tw` are skipped for `jp` too. So for `["jp"]` runs (even when
+      `max_stories == 0`) `tw`-ready IDs are added to `story_skip_ids`, and for `["tw", "jp"]` batches with
+      `max_stories > 0` every `tw`-ready episode is already complete in both regions and skipped up front.
+    - When `skip_tw_covered_jp` is false, only advIds already ready in EVERY requested region are skipped
+      (intersection, not union), so an episode ready in `tw` but missing in `jp` is never skipped during backfill.
     """
     if type(max_stories) is not int or max_stories < 0:
         raise StoryPoolError("max_stories must be a non-negative integer")
@@ -388,9 +391,12 @@ def release_story_specs(
 
     skip_ids: set[int] = set()
     if max_stories > 0:
-        per_region = [_ready_adv_ids(pool, reg) for reg in selected_regions]
-        if per_region:
-            skip_ids = set.intersection(*per_region)
+        if skip_tw_covered_jp and "tw" in selected_regions and "jp" in selected_regions:
+            skip_ids |= tw_ready_ids
+        else:
+            per_region = [_ready_adv_ids(pool, reg) for reg in selected_regions]
+            if per_region:
+                skip_ids |= set.intersection(*per_region)
     if selected_regions == ["jp"] and tw_ready_ids:
         skip_ids |= tw_ready_ids
 
