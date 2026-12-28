@@ -642,14 +642,7 @@ def push(args: argparse.Namespace) -> None:
     if use_archive:
         print(f"[store-cache] pushing state checkpoint archive to {args.host}", file=sys.stderr, flush=True)
         _push_state_archive(store, args, ssh)
-    # Always push loose mutable fingerprint so non-archive legacy readers also see fresh player state.
-    fingerprint = store / "state" / "player-build-fingerprint.json"
-    if fingerprint.is_file() and not fingerprint.is_symlink() and use_archive:
-        fp_cmd = [
-            "rsync", "-rltp", "--checksum", *_push_rsarg(), "-e", ssh,
-            str(fingerprint), _remote_target(args, "state/player-build-fingerprint.json"),
-        ]
-        _run(fp_cmd)
+
 
 
 def main(argv: list[str] | None = None) -> int:
