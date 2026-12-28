@@ -11,13 +11,14 @@ import brotli
 from nnnotes import musicdata
 from PIL import Image
 
+from . import demand
 from .master import REGIONS
 from .music import decode_facts
 from .music_compact import COMPACT_RECIPE, VALIDATORS
 from .pipeline import SOURCES
 from .publication import ROOT, IntegrityError, Publication, checked_hash, digest, encode, root_collections, root_pointer
 from .replay import TYPES
-from .scores import ScorePublication, document_task
+from .scores import ScorePublication, document_task, validated_facts
 from .storage import Conflict, LocalStore, _validate_key
 
 
@@ -59,7 +60,7 @@ def check_source(language, scores, jackets):
         raise IntegrityError("Expected a current music document with deck, BGM and replay")
 
 
-def check_music(pub, scope, doc):
+def check_music(pub, scope, doc, *, validated=None):
     source = scope["source"]
     p = doc["provenance"]
     catalog = p["catalog"]
@@ -92,7 +93,7 @@ def check_music(pub, scope, doc):
         for chart in song["charts"]:
             sid = str(chart["scoreId"])
             record = scope["facts"][sid]
-            facts = decode_facts(record, pub.load(record["file"]), int(sid))
+            facts = validated[sid] if validated is not None else decode_facts(record, pub.load(record["file"]), int(sid))
             if (sid in seen or not set(musicdata.DECK_CHART_KEYS) <= chart["deck"].keys()
                     or chart != dict(facts, difficulty=chart["difficulty"], deck=chart["deck"])):
                 raise IntegrityError(f"Invalid music chart: {sid}")
@@ -137,6 +138,58 @@ def covers(pub, scope, songs):
     if len({name.casefold() for name in files}) != len(files):
         raise IntegrityError("Conflicting jacket names")
     return files
+
+
+def validation_summary(scores, jackets, language):
+    """Validate only dependencies without a successful receipt; return a small site projection.
+
+    The language-level proof excludes release numbers and unconsumed display fields. Changes
+    to a single image, replay binding or fact do not invalidate unrelated content checks.
+    """
+    scope, images = selected(scores, language), selected(jackets, language)
+    check_source(language, scope, images)
+    for pub, current in ((scores, scope), (jackets, images)):
+        pub.validate({language: current}, verify=False, changed=False)
+    record = scope["document"]
+    _runtime_refs(record)
+    source = scope["source"]
+    deps = [language, record["file"], record["identity"], scope["recipe"],
+            {key: source.get(key) for key in (*CATALOG, "client_version", "master_version")},
+            scope["bgm"]["lengths"], sorted(scope["bgm"]["sheets"]), scope["facts"]]
+    store = scores.store
+    summary = demand.receipt(store, "document", deps)
+    if summary is None:
+        demand.require_refs(scores, [record["file"]], "music-document-validation")
+        raw = scores.load(record["file"])
+        doc = json.loads(raw)
+        facts = validated_facts(scores, scope["facts"])
+        check_music(scores, scope, doc, validated=facts)
+        summary = dict(provenance=doc["provenance"], replay=doc["replay"],
+                       songs=len(doc["songs"]), jackets=sorted({song["jacket"] for song in doc["songs"]}))
+        demand.remember(store, "document", deps, summary)
+    names = summary["jackets"]
+    if len(set(name.casefold() for name in names)) != len(names):
+        raise IntegrityError("Conflicting jacket names")
+    pending = {}
+    for name in names:
+        entry = images["entries"].get("Image/Jacket/" + name, {})
+        ref = entry.get("music", {}).get("file", {})
+        if not re.fullmatch(r"[\w-][\w.-]*", name) or ref.get("media_type") != "image/webp":
+            raise IntegrityError(f"Missing music thumbnail: {name}")
+        if demand.receipt(store, "cover", ref) is not True:
+            pending[name] = ref
+    demand.require_refs(jackets, pending.values(), "music-cover-validation")
+    if pending:
+        covers(jackets, images, [{"jacket": name} for name in pending])
+        for ref in pending.values():
+            demand.remember(store, "cover", ref, True)
+    # Media types and engine/package names were checked above even on a content hit.
+    replay = [ref for ref in record["replay_files"].values() if demand.receipt(store, "replay", ref) is not True]
+    demand.require_refs(scores, replay, "music-replay-validation")
+    for ref in replay:
+        scores.load(ref)
+        demand.remember(store, "replay", ref, True)
+    return summary
 
 
 def verified_music(scores, jackets, language, *, verify_blobs=True):
@@ -209,7 +262,8 @@ def site_music_bundle(scores, jackets, language, root_revision, *, verify_blobs=
     """
     cache_key = (scores.revision, jackets.revision, language, root_revision, bool(verify_blobs),
                  bool(include_legacy_music_data))
-    cached = _BUNDLE_CACHE.get(cache_key)
+    lazy = not verify_blobs and demand.enabled(scores.store)
+    cached = None if lazy else _BUNDLE_CACHE.get(cache_key)
     if cached is not None:
         return dict(links=dict(cached["links"]), data=dict(cached["data"]), marker=json.loads(json.dumps(cached["marker"])))
 
@@ -219,10 +273,15 @@ def site_music_bundle(scores, jackets, language, root_revision, *, verify_blobs=
     for pub, selected_scope in ((scores, scope), (jackets, images)):
         pub.validate({language: selected_scope}, verify=verify_blobs, changed=False)
     record = scope["document"]
-    raw = scores.load(record["file"])
-    doc = json.loads(raw)
-    check_music(scores, scope, doc)
-    jacket_files = covers(jackets, images, doc["songs"])
+    if lazy:
+        doc = validation_summary(scores, jackets, language)
+        song_count, jacket_count = doc["songs"], len(doc["jackets"])
+    else:
+        raw = scores.load(record["file"])
+        doc = json.loads(raw)
+        check_music(scores, scope, doc)
+        jacket_files = covers(jackets, images, doc["songs"])
+        song_count, jacket_count = len(doc["songs"]), len(jacket_files)
 
     prefix = f"replay/{checked_hash(doc['replay']['sha256'])}/"
     links = {}
@@ -244,9 +303,9 @@ def site_music_bundle(scores, jackets, language, root_revision, *, verify_blobs=
                                    sha256=ref["sha256"], bytes=ref["bytes"])
 
     p = doc["provenance"]
-    marker = dict(format="moenotes.music-data-build/1", file=FILE, sha256=digest(raw), bytes=len(raw),
-                  replay=doc["replay"], songs=len(doc["songs"]), charts=len(scope["facts"]),
-                  jackets=len(jacket_files),
+    marker = dict(format="moenotes.music-data-build/1", file=FILE, sha256=record["file"]["sha256"], bytes=record["file"]["bytes"],
+                  replay=doc["replay"], songs=song_count, charts=len(scope["facts"]),
+                  jackets=jacket_count,
                   inputs=dict(language=language, scores=scores.revision, jackets=jackets.revision),
                   provenance=dict(region=p["region"], client=p["client"], masterVersion=p["master"]["version"],
                                   deckCommit=p["deck"]["commit"], exporterVersion=p["exporter"]["version"]),

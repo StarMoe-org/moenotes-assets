@@ -4,6 +4,7 @@ import copy
 import gzip
 import io
 import json
+import os
 import shutil
 import subprocess
 import tempfile
@@ -192,12 +193,11 @@ class PullMetaCompanionTests(unittest.TestCase):
                                   user="moenotes-assets-deploy", port=22,
                                   identity=Path("identity"), known_hosts=Path("known_hosts"),
                                   include_recognition_thumbs=False)
-        with patch.object(store_cache, "_run", fake_run):
+        with patch.object(store_cache, "_run", fake_run), patch.object(store_cache, "_try_pull_state_archive", return_value=True):
             store_cache.pull_meta(args)
-        self.assertEqual(len(commands), 2)
+        self.assertEqual(len(commands), 1)
         self.assertFalse(any("store/companions/***" in item for item in commands[0]))
-        self.assertEqual(file_lists, [expected[1:]])
-        self.assertFalse(any("b" * 64 in rel or "c" * 64 in rel for rel in file_lists[0]))
+        self.assertEqual(file_lists, [])  # historical blobs require an actual consumer
 
 
 class IncrementalStoryCompanionTests(unittest.TestCase):
@@ -281,12 +281,36 @@ class IncrementalStoryCompanionTests(unittest.TestCase):
             upload_owner=None, upload_group=None, serve_group=None))
         self.assertTrue(result["published"])
         self.assertGreaterEqual(result["linked_files"], len(companion_links))
-        version_root = server / "versions" / result["revision"]
+        version_root = server / "current"
         for name, target in companion_links.items():
-            published = version_root.joinpath(*name.split("/"))
+            published = version_root / name.removeprefix(marker["siteRoot"] + "/")
             original = server_store_cache.joinpath(*target.split("/"))
             self.assertEqual(published.read_bytes(), original.read_bytes())
             self.assertEqual(published.stat().st_ino, original.stat().st_ino)
+
+    def test_sparse_local_songs_keep_story_and_recognition_without_historical_reads(self):
+        base = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        store = LocalStore(base / "store")
+        previous = base / "previous"
+        previous.mkdir()
+        merge_story_trees(previous, [(1, "m1", "001", "first")], jp=False)
+        songs_tree(previous, player_commit="a" * 40)
+        pins, _ = recognition_tree(previous)
+        with synthetic_pins(pins):
+            revision = companions.stage(store, previous)
+            files, metadata = companions.restore(store, revision, verify_blobs=False)
+        shutil.rmtree(base / "store/store")
+        local = base / "local"
+        local.mkdir()
+        songs_tree(local, player_commit="b" * 40)
+        with patch.dict(os.environ, MOENOTES_LAZY_STORE="1", MOENOTES_LAZY_ROOT=str(base / "store")), \
+                patch.object(store_cache, "ensure_blobs", side_effect=AssertionError("unexpected history request")):
+            updated = companions.stage_incremental(store, local, revision)
+            new_files, new_meta = companions.restore(store, updated, verify_blobs=False)
+        self.assertEqual(new_meta["songs"]["player_commit"], "b" * 40)
+        self.assertEqual(new_meta["counts"], metadata["counts"])
+        for name in ("stories.json", "recognition/current.json", "stories/1.json"):
+            self.assertEqual(new_files[name], files[name])
 
     def test_skip_stories_preserves_previous_story_site_while_updating_songs_and_recognition(self):
         base = Path(self.enterContext(tempfile.TemporaryDirectory()))

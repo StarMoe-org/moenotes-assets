@@ -25,6 +25,7 @@ from io import BytesIO
 from collections import Counter
 from pathlib import Path
 
+from . import demand
 from .publication import IntegrityError, checked_hash, digest, encode, read_version, version_key
 from .storage import Conflict, _reject_links, _validate_key
 
@@ -1964,6 +1965,7 @@ def blob_key(sha):
 
 def load(store, sha):
     checked_hash(sha)
+    demand.require(store, [blob_key(sha)], "companion-required-descriptor")
     item = store.read(blob_key(sha))
     if not item or len(item[0]) > MAX_FILE_BYTES or digest(item[0]) != sha:
         raise CompanionError("Missing or damaged companion SHA object")
@@ -2222,6 +2224,9 @@ def _read_previous_story_roots(store, prev_files, prev_sizes, prev_meta):
     prefixes = _story_prefixes(prev_meta)
     if not prefixes:
         return result
+    demand.require(store, (blob_key(prev_files[prefix + index]) for prefix in prefixes
+                           for index in ("stories.json", "models.json", "charts.json") if prefix + index in prev_files),
+                   "story-merge-indexes")
     def read_prev(name):
         if name not in prev_files:
             raise CompanionError(f"Missing previous companion file: {name}")
@@ -2230,6 +2235,9 @@ def _read_previous_story_roots(store, prev_files, prev_sizes, prev_meta):
         indexes = _story_index_documents(prefix, read_prev, prev_files)
         stories_doc, stories_bytes = indexes["stories.json"]
         models_doc, models_bytes = indexes["models.json"]
+        names = [prefix + path_name(row["manifest"]) for row in stories_doc["stories"] + models_doc["models"]]
+        demand.require(store, (blob_key(prev_files[name]) for name in names if name in prev_files),
+                       "story-merge-reachable-manifests")
         pages = _story_pages(prefix, prev_files, prev_sizes, read_prev)
         files = _story_closure_files(prefix, stories_doc, models_doc, prev_files, read_prev,
                                      prev_files, prev_sizes, pages)
@@ -2323,12 +2331,21 @@ def stage_incremental(store, root, previous):
     local_families = _family_set(local_meta)
     if not (set(prev_meta["game_ui"]) <= set(local_meta["game_ui"])):
         raise CompanionError("Missing previously included companion family or region")
+    carry_recognition = (demand.enabled(store) and "recognition" in prev_families
+                         and "recognition" not in local_families)
     missing = (prev_families - {"story_site"}) - local_families
+    if carry_recognition:
+        missing.discard("recognition")
     if missing:
         raise CompanionError("Missing previously included companion family or region")
 
-    prev_story = _read_previous_story_roots(store, prev_files, prev_sizes, prev_meta) if "story_site" in prev_families else {}
     local_has_story = "story_site" in local_families
+    # Stories and recognition share the assets/ namespace. When neither is being
+    # replaced, their verified union can be carried by reference without rewalking it.
+    carry_union = (demand.enabled(store) and not local_has_story and prev_sizes is not None
+                   and (carry_recognition or "recognition" not in prev_families))
+    prev_story = (_read_previous_story_roots(store, prev_files, prev_sizes, prev_meta)
+                  if "story_site" in prev_families and not carry_union else {})
     local_story_files = {}
     generated = {}
     final_files = {}
@@ -2488,6 +2505,27 @@ def stage_incremental(store, root, previous):
         story_counts = (total_stories, total_models)
         story_roots = tuple(prefixes)
 
+    if carry_union:
+        story_roots = _story_prefixes(prev_meta)
+        story_counts = (prev_meta["counts"].get("stories", 0), prev_meta["counts"].get("models", 0))
+    if carry_union or carry_recognition:
+        old_story_names = {name for info in prev_story.values() for name in info["files"]}
+        for name, sha in prev_files.items():
+            if name in _SONG_FILES or name.startswith(("songs/", "slidepuzzle/", "game-ui/")) or name == "build.json":
+                continue
+            if not carry_union and name in old_story_names:
+                continue
+            if name in final_files:
+                if final_files[name] != sha:
+                    raise CompanionError(f"Conflicting carried companion file: {name}")
+                continue
+            final_files[name] = sha
+            final_sizes[name] = prev_sizes[name] if prev_sizes is not None else len(load(store, sha))
+        if carry_recognition:
+            counts = dict(local_meta["counts"])
+            counts.update({k: v for k, v in prev_meta["counts"].items() if k.startswith("recognition")})
+            local_meta = dict(local_meta, counts=counts,
+                              roots=sorted(set(local_meta["roots"]) | {"recognition/current.json"}))
     metadata = _combine_metadata(local_meta, story_counts, story_roots,
                                  bool(story_roots), len(final_files), sum(final_sizes.values()))
     _validate_metadata(metadata, final_files)
@@ -2621,6 +2659,7 @@ def published_story_ids(store, revision):
     if set(roots) != {"", "jp/"}:
         return set()
     found = []
+    demand.require(store, (blob_key(files[prefix + "stories.json"]) for prefix in roots), "story-existing-id-index")
     for prefix in ("", "jp/"):
         name = prefix + "stories.json"
         data = load(store, files[name])

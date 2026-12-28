@@ -8,7 +8,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from . import chart_pack, companions, player_site
+from . import chart_pack, companions, demand, player_site
 from .pipeline import SOURCES
 from .publication import (ROOT, IntegrityError, checked_hash, digest, encode, read_version,
                           root_collections, root_pointer)
@@ -444,7 +444,11 @@ def _stage_story_companions(backend, root, previous=None, *, skip_stories=False,
         if previous is not None:
             _, prior_metadata = companions.restore(backend, previous, verify_blobs=False)
             prior_families = _family_set(prior_metadata)
-            if skip_stories:
+            if (demand.enabled(backend) and "recognition" in prior_families
+                    and "recognition" not in _family_set(new_metadata)
+                    and prior_families - {"story_site", "recognition"} <= _family_set(new_metadata)):
+                use_incremental = True
+            elif skip_stories:
                 if "story_site" in prior_families:
                     prior_non_story = prior_families - {"story_site"}
                     local_families = _family_set(new_metadata)

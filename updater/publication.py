@@ -132,6 +132,10 @@ class Snapshot:
     def load(self, ref):
         key = object_key(ref)
         result = self.read(key)
+        if not result:
+            from .demand import require
+            require(self.store, [key], f"{self.collection}-required-content-validation")
+            result = self.read(key)
         if not result or len(result[0]) != ref["bytes"] or digest(result[0]) != ref["sha256"]:
             raise IntegrityError(f"Missing or damaged asset: {key}")
         self.verified.add(key)

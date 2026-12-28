@@ -6,6 +6,7 @@ import zlib
 
 from nnnotes import deckdata
 
+from . import demand
 from .bgm import CueSheets, validate_bgm
 from .diagnostics import debug_fail_fast_limit, emit
 from .master import MasterError
@@ -69,6 +70,23 @@ def check_pair(raw, decoded):
 
 def original(asset):
     return asset.get("raw") or next(iter(asset["files"].values()))
+
+
+def validated_facts(pub, records):
+    facts = {}
+    missing = {}
+    for sid, record in records.items():
+        previous = demand.receipt(pub.store, "facts", [sid, record])
+        if previous is not None:
+            facts[sid] = previous
+        else:
+            missing[sid] = record
+    demand.require_refs(pub, (record["file"] for record in missing.values()), "score-facts-validation")
+    for sid, record in missing.items():
+        fact = decode_facts(record, pub.load(record["file"]), int(sid))
+        facts[sid] = fact
+        demand.remember(pub.store, "facts", [sid, record], fact)
+    return facts
 
 
 def document_task(scope):
@@ -265,6 +283,7 @@ class ScoreUpdater(Pipeline):
         cached = self.cached("facts", identity, self.facts)
         if cached:
             return cached
+        demand.require_refs(self.pub, [ref], "score-reconvert-new-input")
         raw = self.pub.load(ref)
         self.metrics["conversions"] += 1
         data = self.encoder.facts(row, key, raw)
@@ -273,9 +292,38 @@ class ScoreUpdater(Pipeline):
         self.facts[identity] = self.pub.checkpoint("facts", identity, record)
         return record
 
+    def _restore_runtime(self, scope, facts):
+        # A deck run consumes every current chart. Recover matching parsed records from
+        # the previous replay deck only if an actual full model/replay build needs them.
+        wanted = {}
+        for sid, item in facts.items():
+            asset = item["asset"]
+            key = asset["key"]
+            identity = sid, key, asset["sha256"]
+            ref = original(scope["entries"][key]["asset"])
+            if identity not in self.records and not (self.pub.store._root / object_key(ref)).is_file():
+                wanted[identity] = ref
+        for prior in self.pub.languages.values():
+            if not wanted or prior.get("recipe", {}).get("facts") != scope["recipe"].get("facts"):
+                continue
+            deck = prior.get("document", {}).get("replay_files", {}).get("deck-data.json")
+            matched = {identity for identity in wanted if prior.get("facts", {}).get(str(identity[0]), {}).get("input") == identity[2]}
+            if not deck or len(matched) < 2:
+                continue
+            demand.require_refs(self.pub, [deck], "score-model-rebuild-runtime-records")
+            for chart in json.loads(self.pub.load(deck))["charts"]:
+                asset = chart["asset"]
+                identity = chart["scoreId"], asset["key"], asset["sha256"]
+                if identity in matched:
+                    self.records[identity] = chart
+                    wanted.pop(identity, None)
+        demand.require_refs(self.pub, wanted.values(), "score-model-rebuild-unavailable-records")
+
     def runtime(self, scope, facts):
         records = []
         total = len(facts)
+        if demand.enabled(self.pub.store):
+            self._restore_runtime(scope, facts)
         for index, sid in enumerate(sorted(facts), 1):
             asset = facts[sid]["asset"]
             key = asset["key"]
@@ -304,6 +352,7 @@ class ScoreUpdater(Pipeline):
         if cached:
             emit("stage.cache-hit", pipeline="scores", region=scope["source"]["region"],
                  locale=scope["source"]["locale"], stage="deck")
+            demand.require_refs(self.pub, [cached["file"]], "score-deck-result")
             data = self.pub.load(cached["file"])
             return json.loads(data, parse_float=deckdata._Num), None
         started = time.monotonic()
@@ -334,10 +383,12 @@ class ScoreUpdater(Pipeline):
         emit("stage.start", pipeline="scores", region=scope["source"]["region"],
              locale=scope["source"]["locale"], stage="document")
         facts = {}
+        pending = {sid: record for sid, record in scope["facts"].items() if record["identity"] not in self.converted}
+        restored = validated_facts(self.pub, pending)
         for sid, record in scope["facts"].items():
             key = record["identity"]
             if key not in self.converted:
-                self.converted[key] = decode_facts(record, self.pub.load(record["file"]), int(sid))
+                self.converted[key] = restored[sid]
             facts[int(sid)] = self.converted[key]
         stats = pending = None
         if self.encoder.deck:

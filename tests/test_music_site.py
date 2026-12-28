@@ -1,5 +1,6 @@
 import gzip
 import io
+import os
 import json
 import subprocess
 import sys
@@ -97,6 +98,43 @@ class MusicSiteTests(unittest.TestCase):
         thumb = self.jackets["entries"][JACKET]["music"]
         thumb["file"] = Publication(self.store).blob(webp("blue"), "image/webp")
         self.activate(Publication, self.jackets)
+
+    def test_sparse_validation_reuses_verified_dependencies_only(self):
+        from updater import release
+        from deploy import store_cache
+        requests = []
+        def restore(root, keys, group):
+            for key in keys:
+                requests.append(key)
+                (root / key).write_bytes(originals[key])
+        def validate():
+            scores, jackets = ScorePublication(self.store), Publication(self.store)
+            release.validate(jackets, scores, verify_blobs=False)
+            return music_site.site_music_bundle(scores, jackets, LANGUAGE, "b" * 64, verify_blobs=False)
+        with patch.dict(os.environ, MOENOTES_LAZY_STORE="1", MOENOTES_LAZY_ROOT=str(self.root)), \
+                patch.object(store_cache, "ensure_blobs", side_effect=restore):
+            first = validate()
+            self.assertEqual(requests, [])  # local generated inputs win
+            originals = {path.relative_to(self.root).as_posix(): path.read_bytes()
+                         for path in (self.root / "store").rglob("*") if path.is_file()}
+            for key in originals:
+                (self.root / key).unlink()
+            self.assertEqual(validate(), first)
+            self.assertEqual(requests, [])
+            self.scores["source"]["probe"] = "new-display-value"
+            self.activate(ScorePublication, self.scores)
+            validate()
+            self.assertEqual(requests, [])
+            self.change_cover()
+            validate()
+            self.assertEqual(requests, [])  # replacement already produced on this runner
+            for path in (self.root / "state/music-validation").glob("*.json"):
+                path.write_bytes(b"bad")
+            validate()
+            record = self.scores["document"]
+            expected = [record["file"], self.scores["facts"]["11"]["file"], *record["replay_files"].values()]
+            self.assertEqual(set(requests), {object_key(ref) for ref in expected})
+            self.assertEqual(len(requests), len(set(requests)))
 
     def test_cli_and_compatible_site(self):
         command = [sys.executable, "-B", "-m", "updater.music_site", "--store", str(self.root),

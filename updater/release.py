@@ -4,9 +4,9 @@ import json
 import sys
 from pathlib import Path
 
-from . import companions, player_site
+from . import companions, demand, player_site
 from .assets import AssetPublication
-from .music_site import CATALOG, verified_music
+from .music_site import CATALOG, validation_summary, verified_music
 from .publication import (ROOT, ROOT_FORMAT, IntegrityError, Publication, checked_hash, digest, encode,
                           root_collections, root_pointer, version_key)
 from .scores import ScorePublication
@@ -39,7 +39,10 @@ def validate(jackets, scores, assets=None, companions=None, *, verify_blobs=True
     if not languages or languages != jackets.languages.keys():
         raise IntegrityError("Expected matching, nonempty jacket and score languages")
     for language in languages:
-        verified_music(scores, jackets, language, verify_blobs=verify_blobs)
+        if not verify_blobs and demand.enabled(scores.store):
+            validation_summary(scores, jackets, language)
+        else:
+            verified_music(scores, jackets, language, verify_blobs=verify_blobs)
     validate_assets(scores, assets, verify_blobs=verify_blobs)
     if companions is not None and companions.revision is None:
         raise IntegrityError("Missing pinned companion revision")

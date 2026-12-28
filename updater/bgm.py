@@ -145,6 +145,10 @@ class CueSheets:
         total = len(cues)
         started = time.monotonic()
         emit("stage.start", pipeline="scores", region=region, locale=locale, stage="bgm.lengths", total=total)
+        from .demand import require_refs
+        require_refs(self.pipeline.pub, (sheets[sheet]["file"] for sheet, cue in cues
+                                         if (sheets[sheet]["file"]["sha256"], cue) not in self.lengths),
+                     "score-new-cue-lengths")
         for index, (sheet, cue) in enumerate(cues, 1):
             ref = sheets[sheet]["file"]
             key = ref["sha256"], cue
