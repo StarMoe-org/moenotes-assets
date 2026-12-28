@@ -346,8 +346,9 @@ def _collect_companion_meta_blobs(store: Path) -> list[str]:
     return sorted(needed)
 
 
-_ARCHIVE_REL = "metadata/state-archive.tar.gz"
-_ARCHIVE_PTR_REL = "metadata/state-archive.json"
+# Store directly in store-cache root: restricted rrsync does not create non-existent parent directories.
+_ARCHIVE_REL = "state-archive.tar.gz"
+_ARCHIVE_PTR_REL = "state-archive.json"
 _STATE_MEMBER_RE = re.compile(r"^state/(?:[a-z]+/[0-9a-f]{64}|player-build-fingerprint)\.json$")
 
 

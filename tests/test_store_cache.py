@@ -183,8 +183,8 @@ class StoreCacheRecognitionTests(unittest.TestCase):
         with patch.object(store_cache, "_run", local_push),              patch.object(store_cache, "_rsync_file_run", lambda cmd: False):
             store_cache.push(push_args)
 
-        self.assertTrue((remote_dir / "metadata" / "state-archive.tar.gz").is_file())
-        self.assertTrue((remote_dir / "metadata" / "state-archive.json").is_file())
+        self.assertTrue((remote_dir / "state-archive.tar.gz").is_file())
+        self.assertTrue((remote_dir / "state-archive.json").is_file())
 
         dest_root = Path(self.enterContext(tempfile.TemporaryDirectory())) / "dest-store"
 
