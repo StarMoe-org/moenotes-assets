@@ -112,7 +112,11 @@ jobs:
       - name: Build MoenotesAssets CLI
         run: |
           dotnet restore MoenotesAssets.slnx --locked-mode
-          dotnet build MoenotesAssets.slnx -c Release --no-restore -warnaserror
+          # Keep the full DLL fingerprint stable across unrelated repository commits.
+          CSHARP_TREE="$(git rev-parse HEAD:CSharp)"
+          echo "release_commit=$GITHUB_SHA csharp_tree=$CSHARP_TREE"
+          dotnet build MoenotesAssets.slnx -c Release --no-restore -warnaserror \
+            -p:ContinuousIntegrationBuild=true -p:EnableSourceLink=false -p:SourceRevisionId="$CSHARP_TREE"
 
       - name: Run incremental update, push delta blobs, and hardlink-publish
         env:
