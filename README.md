@@ -298,6 +298,8 @@ missing or damaged outputs fail explicitly and existing data is retained for rep
 
 ## Static release deployment
 
+[静态资源流水线：工程交接与验收账本](docs/ASSET_PIPELINE_STATUS.md)
+
 Use [Release Static Assets](.github/workflows/release-assets.yml) on GitHub Actions, manually or via `repository_dispatch` (`assets-release`). Only one production writer is supported. GitHub serializes active runs; do not run separate cache writers. The five Catalog sources are TW Simplified, TW Traditional, EN, KR and JP. The runner builds replay, media, player and companion data; the storage host does not extract APKs or transcode assets. The original APK is not public.
 
 Before enabling the workflow, update the server helper, SSH gate, sudoers and protocol together using [install-server.sh](deploy/install-server.sh) with the deployment public key. Verify the non-root deployment account can read and update `store-cache`, the cache and live tree share a filesystem, and the web server can read linked assets. Review [the Nginx snippet](deploy/moenotes-assets.nginx.conf) and validate the configuration before reload. Configure GitHub Actions secrets `MOENOTES_ASSET_DEPLOY_KEY_B64` and `MOENOTES_JP_VERSION_BROKER_TOKEN`. Independently verify the pinned `MOENOTES_ASSET_DEPLOY_HOST_KEY` before rollout.
