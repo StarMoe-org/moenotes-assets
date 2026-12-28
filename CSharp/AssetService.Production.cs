@@ -289,8 +289,9 @@ public sealed partial class AssetService
 
     private async Task<object> BuildProductionPlayer(IReadOnlyDictionary<(string Region, string Locale), Snapshot> pinned, bool skipStories,
         long[]? storyIds = null, long[]? storySkipIds = null, int? storyBatchLimit = null, bool storiesOnly = false,
-        string[]? storyRegions = null, bool isolateStoryErrors = false)
+        string[]? storyRegions = null, bool isolateStoryErrors = false, Dictionary<string, string>? priorItems = null)
     {
+        Require(priorItems == null || skipStories && !storiesOnly, "Partial player receipts require a base-only build");
         Require(!storiesOnly || !skipStories, "Stories-only build conflicts with skip_stories");
         Require(storiesOnly || storyRegions == null, "story_regions requires stories_only");
         Require(!isolateStoryErrors || storiesOnly, "isolate_story_errors requires stories_only");
@@ -391,12 +392,26 @@ public sealed partial class AssetService
             PlayerStoryPlan[] storyPlans = skipStories ? [] : ProductionStories(sources);
             Console.Error.WriteLine($"[player] planned {charts.Length} charts, {models.Length} models and {storyPlans.Length} story episodes (skip_stories={skipStories})");
 
-            var site = new ChartSite(ChartSiteRoot, await EnsureChartBase(token), HardLink.TryCreate);
-            if (site.IsPackage) site.ImportBase(); // Validate the package; a local site's charts are templates only.
-            var baseIdentity = Config.ChartBaseUrl.Length > 0 ? Config.ChartBaseSha256 : site.LocalBaseIdentity();
+            // A pinned package's content hash is available before download. Local templates
+            // have no external identity and must be inspected even on a complete hit.
+            var remoteBase = Config.ChartBaseUrl.Length > 0;
+            ChartSite? site = remoteBase ? null : new ChartSite(ChartSiteRoot, await EnsureChartBase(token), HardLink.TryCreate);
+            var baseIdentity = remoteBase ? Config.ChartBaseSha256 : site!.LocalBaseIdentity();
             var locale = snapshots[0].Locale;
+            var plan = PlanPlayerItems(charts, models, priorItems,
+                item => PlayerChartIdentity(item, baseIdentity, locale, classDataIdentity,
+                    Config.ForSnapshot(item.Source.Snapshot).CriKey.ToString(System.Globalization.CultureInfo.InvariantCulture)),
+                item => PlayerModelIdentity(item, names[item.Source.Region].GetValueOrDefault(item.Key), classDataIdentity));
+            var changedCharts = charts.Where(item => !plan.Reused.Contains(ChartPath(item))).ToArray();
+            var changedModels = models.Where(item => !plan.Reused.Contains(ModelPath(item))).ToArray();
+            Console.Error.WriteLine($"[player] building charts={changedCharts.Length}/{charts.Length} models={changedModels.Length}/{models.Length} reused={plan.Reused.Count}");
+            if (changedCharts.Length > 0)
+            {
+                site ??= new ChartSite(ChartSiteRoot, await EnsureChartBase(token), HardLink.TryCreate);
+                if (site.IsPackage) site.ImportBase();
+            }
             int builtCharts = 0, builtModels = 0;
-            foreach (var group in charts.GroupBy(c => (c.Source, c.Chart.MusicId)))
+            foreach (var group in changedCharts.GroupBy(c => (c.Source, c.Chart.MusicId)))
             {
                 token.ThrowIfCancellationRequested();
                 var source = group.Key.Source;
@@ -409,13 +424,13 @@ public sealed partial class AssetService
                     {
                         var id = ChartSite.ChartId(input.MusicId, input.Difficulty);
                         PlayerOrigin(input.Facts, source, group.Single(c => c.Chart.Difficulty == input.Difficulty).Regions);
-                        site.Build(input with { Inputs = inputs[id] });
-                        if (++builtCharts % 20 == 0) Console.Error.WriteLine($"[player] charts {builtCharts}/{charts.Length}");
+                        site!.Build(input with { Inputs = inputs[id] });
+                        if (++builtCharts % 20 == 0) Console.Error.WriteLine($"[player] charts {builtCharts}/{changedCharts.Length}");
                     }
                 }
                 catch (Exception error) when (!token.IsCancellationRequested) { throw PlayerFailure(source, $"music/{group.Key.MusicId}", error); }
             }
-            await Parallel.ForEachAsync(models, new ParallelOptions { MaxDegreeOfParallelism = Config.Workers, CancellationToken = token }, async (item, ct) =>
+            await Parallel.ForEachAsync(changedModels, new ParallelOptions { MaxDegreeOfParallelism = Config.Workers, CancellationToken = token }, async (item, ct) =>
             {
                 var source = item.Source;
                 try
@@ -424,13 +439,16 @@ public sealed partial class AssetService
                     await BuildModel(source.Snapshot, source.Catalog, item.Id, item.Key, inputs, item.Apk.Directory, names[source.Region].GetValueOrDefault(item.Key), ct);
                     RecordModelOrigin(ChartSiteRoot, item);
                     var done = Interlocked.Increment(ref builtModels);
-                    if (done % 20 == 0) Console.Error.WriteLine($"[player] models {done}/{models.Length}");
+                    if (done % 20 == 0) Console.Error.WriteLine($"[player] models {done}/{changedModels.Length}");
                 }
                 catch (Exception error) when (!ct.IsCancellationRequested) { throw PlayerFailure(source, $"model/{item.Id}", error); }
             });
-            var index = site.WriteIndex();
-            Require(charts.Length > 0 && (int)index["charts"]! == charts.Length, "Incomplete player chart index");
-            Require(models.Length > 0 && (int)index["models"]! == models.Length, "Incomplete player model index");
+            // The response carries live totals, but the temporary tree contains only the
+            // freshly built rows. The caller merges it with verified prior manifests.
+            Directory.CreateDirectory(Path.Combine(ChartSiteRoot, ModelSite.ModelsDir));
+            var index = ChartSite.WriteIndex(ChartSiteRoot);
+            Require(charts.Length > 0 && (int)index["charts"]! == changedCharts.Length, "Incomplete player chart index");
+            Require(models.Length > 0 && (int)index["models"]! == changedModels.Length, "Incomplete player model index");
             if (skipStories)
             {
                 VerifyNoRawPlayerApk(ChartSiteRoot, international.Sha256, japan.Sha256);
@@ -439,6 +457,8 @@ public sealed partial class AssetService
                     path = ChartSiteRoot,
                     charts = charts.Length,
                     models = models.Length,
+                    item_inputs = plan.Inputs,
+                    reused_items = plan.Reused.Order(StringComparer.Ordinal).ToArray(),
                     story_count = 0,
                     story_models = 0,
                     apk_sha256 = international.Sha256,

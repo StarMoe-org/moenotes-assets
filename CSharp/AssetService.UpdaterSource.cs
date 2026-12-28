@@ -92,7 +92,7 @@ public sealed partial class AssetService
     internal sealed record SourceRequest(string Action, string? Region = null, string? Locale = null, string? Key = null, string? Known = null,
         string Scope = "jackets", string[]? Keys = null, string? Prefix = null, string? Converter = null, bool SkipStories = false,
         long[]? StoryIds = null, long[]? StorySkipIds = null, int? StoryBatchLimit = null, bool StoriesOnly = false,
-        string[]? StoryRegions = null, bool IsolateStoryErrors = false);
+        string[]? StoryRegions = null, bool IsolateStoryErrors = false, Dictionary<string, string>? PriorItems = null);
     internal sealed record SourceAsset(string Key, string Identity, string[] Dependencies, string Profile, string? Converter = null);
     internal sealed record CatalogAssetGroup(string Converter, SourceAsset[] Items);
     internal sealed record CatalogInventory(Dictionary<string, int> Converters, Dictionary<string, List<string>> DelegatedKeys,
@@ -295,7 +295,7 @@ public sealed partial class AssetService
                         stage = "player.build";
                         result = await BuildProductionPlayer(pinned, request.SkipStories, request.StoryIds,
                             request.StorySkipIds, request.StoryBatchLimit, request.StoriesOnly, request.StoryRegions,
-                            request.IsolateStoryErrors);
+                            request.IsolateStoryErrors, request.PriorItems);
                         break;
                     case "finish":
                         var current = await ReadSourceVersions();
