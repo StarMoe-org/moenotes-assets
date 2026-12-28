@@ -336,6 +336,7 @@ public class AssetUpdaterSourceTests
         Assert.Equal("assets-catalog-plan/2", AssetService.CatalogPlanVersion(skipStories: false));
         Assert.StartsWith("assets-catalog-plan/2-no-story/", AssetService.CatalogPlanVersion(skipStories: true));
         Assert.NotEqual("assets-catalog-plan/2-no-story/2", AssetService.CatalogPlanVersion(skipStories: true));
+        Assert.NotEqual("assets-catalog-plan/2-no-story/3", AssetService.CatalogPlanVersion(skipStories: true));
     }
 
     [Fact]

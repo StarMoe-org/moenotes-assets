@@ -569,7 +569,7 @@ public sealed partial class AssetService
     // Bump the no-story revision whenever deferral rules change so prior inventories with a matching
     // remote catalog hash cannot be reused via `unchanged` and fail the new audit rules.
     internal static string CatalogPlanVersion(bool skipStories) =>
-        skipStories ? "assets-catalog-plan/2-no-story/3" : "assets-catalog-plan/2";
+        skipStories ? "assets-catalog-plan/2-no-story/4" : "assets-catalog-plan/2";
 
     internal (CatalogInventory Inventory, CatalogAssetGroup[] Groups) DescribeCatalogAssets(Snapshot snapshot, Catalog catalog, bool skipStories = false)
     {
