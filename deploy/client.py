@@ -1,4 +1,4 @@
-"""Prepare and publish a combined static site to the restricted asset host."""
+"""Publish a link-manifest static delta site to the restricted asset host."""
 from __future__ import annotations
 
 import argparse
@@ -10,7 +10,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from .protocol import ManifestError, validate_release, write_manifest
+from .protocol import ManifestError
 
 
 class DeployError(RuntimeError):
@@ -19,12 +19,6 @@ class DeployError(RuntimeError):
 
 DEFAULT_MAX_FILES = 2_000_000
 DEFAULT_MAX_BYTES = 300 * 1024 * 1024 * 1024
-
-
-def _revision(value: str) -> str:
-    if len(value) != 64 or any(char not in "0123456789abcdef" for char in value):
-        raise DeployError("invalid release revision")
-    return value
 
 
 def _run(command: list[str], *, quiet: bool = False) -> subprocess.CompletedProcess:
@@ -48,6 +42,7 @@ def _ssh_base(args: argparse.Namespace) -> list[str]:
         "-o", "BatchMode=yes",
         "-o", "IdentitiesOnly=yes",
         "-o", "StrictHostKeyChecking=yes",
+        "-o", "ConnectTimeout=30",
         "-o", "ServerAliveInterval=30",
         "-o", "ServerAliveCountMax=6",
     ]
@@ -61,18 +56,6 @@ def _ssh_base(args: argparse.Namespace) -> list[str]:
         command += ["-o", option]
     command.append(f"{args.user}@{args.host}")
     return command
-
-
-def prepare(args: argparse.Namespace) -> dict:
-    if args.input.is_symlink():
-        raise DeployError("input must not be a symlink")
-    source = args.input.resolve()
-    if not source.is_dir():
-        raise DeployError("input must be a real combined site directory")
-    manifest = write_manifest(source, source=args.source, entrypoint=args.entrypoint,
-                              max_files=args.max_files, max_bytes=args.max_bytes)
-    summary = validate_release(source, expected_revision=manifest["revision"], max_files=args.max_files, max_bytes=args.max_bytes)
-    return summary
 
 
 def publish_delta(args: argparse.Namespace) -> dict:
@@ -97,27 +80,27 @@ def publish_delta(args: argparse.Namespace) -> dict:
     metadata = {p.relative_to(site).as_posix(): p.read_bytes() for p in site.rglob("*") if p.is_file()}
     staging_id = delta_digest(build, links_file.read_bytes(), metadata)
     ssh = _ssh_base(args)
-    if not getattr(args, "force_repair", False):
+    force_repair = getattr(args, "force_repair", False)
+    if not force_repair:
         check = _run(ssh + [f"check-delta {staging_id}"], quiet=True)
         report = json.loads(check.stdout)
         if report.get("unchanged") is True and report.get("revision") == staging_id:
             return {"staging_id": staging_id, "remote": report}
     # rrsync -wo confines uploads to UPLOAD_ROOT (incoming/), so --link-dest pointing at versions/ would be rejected.
     # Use wire compression (-z, allowed by rrsync) plus server-side reuse of unchanged non-link files in remote.py.
-    rsync = [
-        "rsync",
-        "-rltp",
-        "-z",
-        "-c",
-        "--partial",
-        "--info=stats2",
+    # -O avoids directory-time warnings; -p is omitted so client 0600 modes never propagate to the server.
+    # A fresh staging_id directory needs no per-file checksum; only forced repair re-uploads into an existing staging dir.
+    rsync = ["rsync", "-rltO", "-z", "--timeout=180", "--partial", "--info=stats2"]
+    if force_repair:
+        rsync.append("-c")
+    rsync += [
         "-e",
         " ".join(shlex.quote(part) for part in ssh[:-1]),
         str(source_dir) + os.sep,
         f"{ssh[-1]}:{staging_id}/",
     ]
     _run(rsync)
-    action = "repair-delta" if getattr(args, "force_repair", False) else "publish-delta"
+    action = "repair-delta" if force_repair else "publish-delta"
     remote_cmd = ssh + [f"{action} {staging_id} {args.source}"]
     result = _run(remote_cmd, quiet=True)
     try:
@@ -127,66 +110,29 @@ def publish_delta(args: argparse.Namespace) -> dict:
     return {"staging_id": staging_id, "remote": report}
 
 
-def publish_local(args: argparse.Namespace) -> dict:
-    from . import remote
-
-    summary = prepare(args)
-    target = args.remote_root.resolve()
-    target.mkdir(parents=True, exist_ok=True)
-    staging = target / "incoming" / summary["revision"]
-    staging.parent.mkdir(parents=True, exist_ok=True)
-    if staging.is_symlink():
-        raise DeployError("local staging path must not be a symlink")
-    shutil.copytree(args.input.resolve(), staging, dirs_exist_ok=True)
-    remote_args = argparse.Namespace(
-        command="publish",
-        revision=summary["revision"],
-        root=target,
-        keep=args.keep,
-        max_files=args.max_files,
-        max_bytes=args.max_bytes,
-        upload_owner=None,
-        upload_group=None,
-        serve_group=None,
-    )
-    return {"local": summary, "remote": remote.publish(remote_args)}
-
-
 def parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("prepare", "publish-delta", "publish-local"):
-        command = sub.add_parser(name)
-        command.add_argument("--input", type=Path, required=True, help="combined site directory")
-        command.add_argument("--source", default="combined")
-        command.add_argument("--entrypoint", default="build.json")
-        command.add_argument("--max-files", type=int, default=DEFAULT_MAX_FILES)
-        command.add_argument("--max-bytes", type=int, default=DEFAULT_MAX_BYTES)
-        command.add_argument("--keep", type=int, default=3)
-        if name == "publish-local":
-            command.add_argument("--remote-root", required=True, type=Path)
-        elif name == "publish-delta":
-            command.add_argument("--remote-root", default="/mnt/storage/moenotes-assets", help="Expected server-side deployment root")
-        if name == "publish-delta":
-            command.add_argument("--force-repair", action="store_true", help="Skip preflight and reconcile every link")
-            command.add_argument("--host", required=True)
-            command.add_argument("--user", default="moenotes-assets-deploy")
-            command.add_argument("--port", type=int, default=22)
-            command.add_argument("--identity", type=Path, default=os.environ.get("MOENOTES_ASSET_DEPLOY_KEY"))
-            command.add_argument("--known-hosts", type=Path, default=os.environ.get("MOENOTES_ASSET_DEPLOY_KNOWN_HOSTS"))
-            command.add_argument("--ssh-option", action="append", default=[])
+    command = sub.add_parser("publish-delta")
+    command.add_argument("--input", type=Path, required=True, help="combined site directory")
+    command.add_argument("--source", default="combined")
+    command.add_argument("--max-files", type=int, default=DEFAULT_MAX_FILES)
+    command.add_argument("--max-bytes", type=int, default=DEFAULT_MAX_BYTES)
+    command.add_argument("--remote-root", default="/mnt/storage/moenotes-assets", help="Expected server-side deployment root")
+    command.add_argument("--force-repair", action="store_true", help="Skip preflight and reconcile every link")
+    command.add_argument("--host", required=True)
+    command.add_argument("--user", default="moenotes-assets-deploy")
+    command.add_argument("--port", type=int, default=22)
+    command.add_argument("--identity", type=Path, default=os.environ.get("MOENOTES_ASSET_DEPLOY_KEY"))
+    command.add_argument("--known-hosts", type=Path, default=os.environ.get("MOENOTES_ASSET_DEPLOY_KNOWN_HOSTS"))
+    command.add_argument("--ssh-option", action="append", default=[])
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
     try:
-        if args.command == "prepare":
-            result = prepare(args)
-        elif args.command == "publish-delta":
-            result = publish_delta(args)
-        else:
-            result = publish_local(args)
+        result = publish_delta(args)
     except (DeployError, ManifestError, OSError, ValueError) as error:
         print(f"asset deploy aborted ({type(error).__name__}): {error}", file=sys.stderr)
         return 2

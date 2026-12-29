@@ -3,6 +3,7 @@ import argparse
 import json
 import os
 import shutil
+import stat
 import tempfile
 import unittest
 from pathlib import Path
@@ -244,77 +245,66 @@ class PublishDeltaShortPathTests(unittest.TestCase):
         self.assertEqual(pointer["total_bytes"], len(b"png-bytes"))
 
 
-class SetTreePermissionTests(unittest.TestCase):
-    def test_skips_matching_mode_and_fixes_wrong_mode_and_owner(self):
-        import stat as stat_module
+class LivePermissionTests(unittest.TestCase):
+    def _apply(self, directory, ids, *, mode, uid=0, gid=0, nlink=1):
         base = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        root = base / "tree"
-        root.mkdir()
-        file_ok = write(root, "ok.bin", b"ok")
-        file_new = write(root, "new.bin", b"new")
-        dir_ok = root / "sub"
-        dir_ok.mkdir()
-        real_root_stat = root.lstat()
-        real_ok_stat = file_ok.lstat()
-        real_new_stat = file_new.lstat()
-        real_dir_stat = dir_ok.lstat()
-        modes = {
-            root.resolve(): stat_module.S_IFDIR | 0o550,
-            file_ok.resolve(): stat_module.S_IFREG | 0o440,
-            file_new.resolve(): stat_module.S_IFREG | 0o660,
-            dir_ok.resolve(): stat_module.S_IFDIR | 0o550,
-        }
-        real_lstat = Path.lstat
-        objects = {root.resolve(): real_root_stat, file_ok.resolve(): real_ok_stat,
-                   file_new.resolve(): real_new_stat, dir_ok.resolve(): real_dir_stat}
-
-        def fake_lstat(path):
-            resolved = Path(path).resolve()
-            real = real_lstat(Path(path))
-            mode = modes.get(resolved, real.st_mode)
-            return SimpleNamespace(st_mode=mode, st_uid=real.st_uid, st_gid=real.st_gid, st_nlink=real.st_nlink)
-
-        chmod_calls = []
+        target = base / ("dir" if directory else "file")
+        if directory:
+            target.mkdir()
+        else:
+            target.write_bytes(b"x")
+        fake = SimpleNamespace(st_mode=mode, st_uid=uid, st_gid=gid, st_nlink=nlink)
+        chmod_calls, chown_calls = [], []
         original_chmod = Path.chmod
 
-        def tracked_chmod(path, mode, *args, **kwargs):
-            chmod_calls.append((Path(path).resolve(), mode))
-            return original_chmod(path, mode, *args, **kwargs)
+        def tracked_chmod(path, value, *args, **kwargs):
+            chmod_calls.append((path, value))
+            return original_chmod(path, value, *args, **kwargs)
 
-        with patch.object(Path, "lstat", fake_lstat), patch.object(Path, "chmod", tracked_chmod):
-            remote._set_tree(root, frozen=True, owner=None, group=None, serve_group=None)
-        self.assertEqual([item[0] for item in chmod_calls], [file_new.resolve()])
-        self.assertEqual(chmod_calls[0][1], 0o440)
-
-        # Wrong owner/group triggers chown; matching owner/group does not.
-        chown_calls = []
-        file_ok_stat = SimpleNamespace(st_mode=stat_module.S_IFREG | 0o440, st_uid=1000, st_gid=1000, st_nlink=1)
-        file_new_stat = SimpleNamespace(st_mode=stat_module.S_IFREG | 0o440, st_uid=0, st_gid=1000, st_nlink=1)
-        root_stat = SimpleNamespace(st_mode=stat_module.S_IFDIR | 0o550, st_uid=0, st_gid=1000, st_nlink=1)
-        dir_stat = SimpleNamespace(st_mode=stat_module.S_IFDIR | 0o550, st_uid=0, st_gid=1000, st_nlink=1)
-
-        def lstat_for_owner(path):
-            resolved = Path(path).resolve()
-            if resolved == root.resolve():
-                return root_stat
-            if resolved == file_ok.resolve():
-                return file_ok_stat
-            if resolved == file_new.resolve():
-                return file_new_stat
-            return dir_stat
-
-        def fake_chown(path, uid, gid):
-            chown_calls.append((Path(path).resolve(), uid, gid))
-
-        existing_identities = remote._identities
-        with patch.object(Path, "lstat", lstat_for_owner), \
+        with patch.object(Path, "lstat", return_value=fake), \
                 patch.object(Path, "chmod", tracked_chmod), \
-                patch.object(remote.os, "chown", fake_chown, create=True), \
-                patch.object(remote.os, "geteuid", return_value=0, create=True), \
-                patch.object(remote, "_identities", return_value=(1000, 1000, None)):
-            remote._set_tree(root, frozen=True, owner="u", group="g", serve_group=None)
-        # frozen targets uid=0, gid=1000; only file_ok has a mismatched uid.
-        self.assertEqual(chown_calls, [(file_ok.resolve(), 0, 1000)])
+                patch.object(remote.os, "chown", lambda path, u, g: chown_calls.append((path, u, g)), create=True), \
+                patch.object(remote.os, "geteuid", return_value=0, create=True):
+            remote._apply_live_perm(target, directory, ids)
+        return target, chmod_calls, chown_calls
+
+    def test_shared_hardlink_keeps_upload_group_and_readable_mode(self):
+        ids = (1000, 1001, 33)
+        # A shared store-cache inode polluted to www-data (33) is restored to upload_group (1001), not serve_group.
+        _, chmod_calls, chown_calls = self._apply(
+            False, ids, mode=stat.S_IFREG | 0o600, uid=1000, gid=33, nlink=2)
+        self.assertEqual([mode for _, mode in chmod_calls], [0o644])
+        self.assertEqual(len(chown_calls), 1)
+        self.assertEqual(chown_calls[0][1:], (1000, 1001))
+
+    def test_shared_hardlink_with_matching_upload_owner_group_is_not_chowned(self):
+        ids = (1000, 1001, 33)
+        _, chmod_calls, chown_calls = self._apply(
+            False, ids, mode=stat.S_IFREG | 0o644, uid=1000, gid=1001, nlink=2)
+        self.assertEqual(chmod_calls, [])
+        self.assertEqual(chown_calls, [])
+
+    def test_shared_hardlink_without_upload_group_never_gets_serve_group(self):
+        _, chmod_calls, chown_calls = self._apply(
+            False, (1000, None, 33), mode=stat.S_IFREG | 0o644, uid=1000, gid=1001, nlink=2)
+        self.assertEqual(chmod_calls, [])
+        self.assertEqual(chown_calls, [])
+
+    def test_nonlink_metadata_file_uses_serve_group_and_0644(self):
+        ids = (1000, 1001, 33)
+        _, chmod_calls, chown_calls = self._apply(
+            False, ids, mode=stat.S_IFREG | 0o600, uid=0, gid=0, nlink=1)
+        self.assertEqual([mode for _, mode in chmod_calls], [0o644])
+        self.assertEqual(len(chown_calls), 1)
+        self.assertEqual(chown_calls[0][1:], (1000, 33))
+
+    def test_directory_uses_2755_and_serve_group(self):
+        ids = (1000, 1001, 33)
+        _, chmod_calls, chown_calls = self._apply(
+            True, ids, mode=stat.S_IFDIR | 0o755, uid=0, gid=0, nlink=2)
+        self.assertEqual([mode for _, mode in chmod_calls], [0o2755])
+        self.assertEqual(len(chown_calls), 1)
+        self.assertEqual(chown_calls[0][1:], (1000, 33))
 
 
 

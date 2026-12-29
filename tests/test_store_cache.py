@@ -144,6 +144,8 @@ class StoreCacheRecognitionTests(unittest.TestCase):
             store_cache.pull_meta(args(False))
         self.assertEqual(len(commands), 1)
         self.assertFalse(any("--files-from=" in item for item in commands[0]))
+        for command in commands:
+            self.assertEqual(command.count("--timeout=180"), 1)
 
         commands.clear()
         file_lists.clear()
@@ -152,6 +154,8 @@ class StoreCacheRecognitionTests(unittest.TestCase):
         self.assertEqual(len(commands), 2)
         self.assertEqual(file_lists, [expected])
         self.assertTrue(any(item.startswith("--files-from=") for item in commands[1]))
+        for command in commands:
+            self.assertEqual(command.count("--timeout=180"), 1)
 
     def test_collect_meta_blobs_includes_deck_state_checkpoints(self):
         deck_payload = b'{"charts":[]}'
@@ -188,6 +192,8 @@ class StoreCacheRecognitionTests(unittest.TestCase):
         self.assertTrue(commands[1][-1].endswith(":state/"))
         self.assertNotIn("--ignore-existing", commands[2])
         self.assertIn("--checksum", commands[2])
+        for command in commands:
+            self.assertEqual(command.count("--timeout=180"), 1)
 
     def test_push_and_pull_meta_roundtrip_via_state_archive_without_walking_loose_state(self):
         sha = "c" * 64
@@ -275,6 +281,36 @@ class StoreCacheRecognitionTests(unittest.TestCase):
         self.assertIn("ConnectTimeout=30", command)
         self.assertIn("ServerAliveInterval=30", command)
         self.assertIn("ServerAliveCountMax=6", command)
+
+    def test_with_timeout_adds_single_timeout_to_rsync_only(self):
+        self.assertEqual(store_cache._with_timeout(["rsync", "-rltO", "src", "dst"]),
+                         ["rsync", "--timeout=180", "-rltO", "src", "dst"])
+        self.assertEqual(store_cache._with_timeout(["rsync", "--timeout=180", "-rltO", "src", "dst"]),
+                         ["rsync", "--timeout=180", "-rltO", "src", "dst"])
+        self.assertEqual(store_cache._with_timeout(["ssh", "host"]), ["ssh", "host"])
+
+    def test_run_never_duplicates_timeout_and_pull_carries_transport_options(self):
+        completed = store_cache.subprocess.CompletedProcess(["rsync"], 0)
+        with patch.object(store_cache.subprocess, "run", return_value=completed) as run:
+            store_cache._run(["rsync", "--timeout=180", "-rltO", "src", "dst"])
+        self.assertEqual(run.call_args.args[0].count("--timeout=180"), 1)
+        with patch.object(store_cache.subprocess, "run", return_value=completed) as run:
+            store_cache._run(["rsync", "-rltO", "src", "dst"])
+        self.assertEqual(run.call_args.args[0].count("--timeout=180"), 1)
+
+        args = argparse.Namespace(command="pull", store=self.root, host="example.test",
+                                  user="moenotes-assets-deploy", port=22,
+                                  identity=Path("identity"), known_hosts=Path("known_hosts"))
+        commands = []
+        with patch.object(store_cache, "_run", commands.append):
+            store_cache.pull(args)
+        self.assertEqual(len(commands), 1)
+        self.assertIn("--timeout=180", commands[0])
+        self.assertIn("-rltO", commands[0])
+        ssh = commands[0][commands[0].index("-e") + 1]
+        self.assertIn("ConnectTimeout=30", ssh)
+        self.assertIn("ServerAliveInterval=30", ssh)
+        self.assertIn("ServerAliveCountMax=6", ssh)
 
     def test_archive_errors_classify_stage_and_do_not_log_raw_stderr(self):
         for name, code, error, expected in (
@@ -560,6 +596,139 @@ class StoreCacheRecognitionTests(unittest.TestCase):
         self.assertTrue(store_cache._companion_metadata_selected("jp/stories/10000.json", 5_000_000))
         self.assertFalse(store_cache._companion_metadata_selected("jp/assets/" + "a" * 64 + ".m4a", 10_000))
         self.assertFalse(store_cache._companion_metadata_selected("jp/assets/" + "a" * 64 + ".json", 5_000_000))
+
+    def test_public_relpath_rejects_unsafe_and_allows_site_relative_paths(self):
+        self.assertEqual(store_cache._safe_public_relpath("/zh-Hans/MemberCard/1/x.webp"),
+                         "zh-Hans/MemberCard/1/x.webp")
+        self.assertEqual(store_cache._safe_public_relpath("en/en/a.webp"), "en/en/a.webp")
+        for value in (None, "", "../escape", "a/../b", "https://evil.test/x", "//evil.test/x",
+                      "C:/x", "a\\b", "a?x=1", "a#frag", "a//b", "a/./b"):
+            with self.subTest(value=value):
+                self.assertIsNone(store_cache._safe_public_relpath(value))
+
+    def test_ensure_blobs_prefers_public_cdn_and_falls_back_on_errors(self):
+        import io
+        import sys
+        import urllib.error
+
+        class FakeResponse:
+            def __init__(self, data, status=200):
+                self._data, self.status = data, status
+
+            def read(self, limit=-1):
+                return self._data[:limit] if limit and limit > 0 else self._data
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def key(payload):
+            sha = digest(payload)
+            return f"store/{sha[:2]}/{sha}.webp"
+
+        hit, missing, corrupt, unmapped = (key(v) for v in (b"cdn-hit", b"cdn-404", b"cdn-corrupt", b"hdd-only"))
+        originals = {hit: b"cdn-hit", missing: b"cdn-404", corrupt: b"cdn-corrupt", unmapped: b"hdd-only"}
+        env = {
+            "MOENOTES_LAZY_STORE": "1", "MOENOTES_LAZY_ROOT": str(self.root),
+            "MOENOTES_PUBLIC_CDN_BASE": "https://cdn.example.test/moenotes-assets/current/",
+            "MOENOTES_ASSET_DEPLOY_HOST": "example.test", "MOENOTES_LAZY_HOSTS": "hosts",
+            "MOENOTES_LAZY_KEY": "key",
+        }
+        requests = []
+
+        def fake_urlopen(request, timeout=30):
+            requests.append((request.full_url, request.get_header("User-agent"), timeout))
+            if request.full_url.endswith("/zh-Hans/hit.webp"):
+                return FakeResponse(b"cdn-hit")
+            if request.full_url.endswith("/en/en/missing.webp"):
+                raise urllib.error.HTTPError(request.full_url, 404, "Not Found", {}, None)
+            if request.full_url.endswith("/kr/ko/corrupt.webp"):
+                return FakeResponse(b"corrupt")
+            raise AssertionError(f"unexpected URL: {request.full_url}")
+
+        pulled = []
+
+        def pull(root, args, ssh, paths, **kw):
+            pulled.append(list(paths))
+            for path in paths:
+                write(root, path, originals[path])
+
+        public_urls = {hit: "/zh-Hans/hit.webp", missing: "en/en/missing.webp",
+                       corrupt: "kr/ko/corrupt.webp"}
+        stderr = io.StringIO()
+        with patch.dict(os.environ, env), \
+                patch.object(store_cache.urllib.request, "urlopen", side_effect=fake_urlopen), \
+                patch.object(store_cache, "_pull_exact_files", pull), \
+                patch.object(sys, "stderr", stderr):
+            store_cache.ensure_blobs(self.root, [hit, missing, corrupt, unmapped], "test",
+                                     public_urls=public_urls)
+        self.assertEqual({url for url, _, _ in requests}, {
+            "https://cdn.example.test/moenotes-assets/current/zh-Hans/hit.webp",
+            "https://cdn.example.test/moenotes-assets/current/en/en/missing.webp",
+            "https://cdn.example.test/moenotes-assets/current/kr/ko/corrupt.webp",
+        })
+        self.assertTrue(all(agent == "moenotes-assets-updater/1" and timeout == 30
+                            for _, agent, timeout in requests))
+        self.assertEqual(len(pulled), 1)
+        self.assertEqual(set(pulled[0]), {missing, corrupt, unmapped})
+        for rel, data in originals.items():
+            self.assertEqual((self.root / rel).read_bytes(), data)
+        tracker = (self.root / "tmp" / ".synced-store-blobs.txt").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(set(tracker), set(originals))
+        log = stderr.getvalue()
+        self.assertIn("cdn_downloaded=1", log)
+        self.assertIn(f"cdn_bytes={len(b'cdn-hit')}", log)
+        self.assertIn("hdd_downloaded=3", log)
+        self.assertIn(f"hdd_bytes={sum(len(v) for v in originals.values()) - len(b'cdn-hit')}", log)
+        with patch.dict(os.environ, {**env, "MOENOTES_PUBLIC_CDN_BASE": "http://cdn.example.test/current"}):
+            with self.assertRaisesRegex(ValueError, "https"):
+                store_cache.ensure_blobs(self.root, [key(b"new-missing")], "test")
+
+    def test_checkpoint_sparse_skips_body_verification_but_checks_metadata(self):
+        from updater.publication import IntegrityError, Publication, check_record_metadata, encode, object_key
+        from updater.storage import LocalStore
+
+        store = LocalStore(self.root)
+        pub = Publication(store)
+        body = b"checkpoint-body"
+        ref = pub.blob(body, "application/json")
+        record = dict(identity="a" * 64, file=ref)
+        self.assertEqual(pub.checkpoint("document", record["identity"], record), record)
+        (self.root / object_key(ref)).unlink()
+        env = {"MOENOTES_LAZY_STORE": "1", "MOENOTES_LAZY_ROOT": str(self.root)}
+        reader = Publication(store)
+        with patch.dict(os.environ, env), \
+                patch.object(store_cache, "ensure_blobs", side_effect=AssertionError("unexpected history request")), \
+                patch.object(Publication, "verify", side_effect=AssertionError("unexpected body verification")):
+            self.assertEqual(reader.checkpoint("document", record["identity"]), record)
+        # Outside sparse mode verify() still reads and hashes the body.
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("MOENOTES_LAZY_STORE", None)
+            with self.assertRaises(IntegrityError):
+                Publication(store).checkpoint("document", record["identity"])
+        # Metadata-only validation rejects corrupt references even with a valid checkpoint digest.
+        for bad_ref in (dict(ref, bytes=0), dict(ref, media_type="image/gif"), dict(ref, sha256="bad")):
+            bad = dict(identity=record["identity"], file=bad_ref)
+            key = f"state/document/{record['identity']}.json"
+            write(self.root, key, encode({"record": bad, "sha256": digest(encode(bad))}))
+            with patch.dict(os.environ, env), \
+                    patch.object(store_cache, "ensure_blobs", side_effect=AssertionError("unexpected history request")):
+                with self.assertRaises(IntegrityError):
+                    Publication(store).checkpoint("document", record["identity"])
+        # files/raw/music_texture references are checked purely from metadata.
+        base = dict(sha256="b" * 64, bytes=3, media_type="image/webp")
+        png = dict(sha256="c" * 64, bytes=3, media_type="image/png")
+        self.assertEqual(check_record_metadata({"files": {"cover.webp": base}}), {"files": {"cover.webp": base}})
+        self.assertEqual(check_record_metadata({"file": base, "texture": "c" * 64, "music_texture": png}),
+                         {"file": base, "texture": "c" * 64, "music_texture": png})
+        for bad_record in ({"files": {"cover.webp": dict(base, bytes=0)}},
+                           {"file": base, "raw": dict(base, media_type="bad")},
+                           {"file": base, "texture": "c" * 64,
+                            "music_texture": dict(png, media_type="bad")}):
+            with self.subTest(record=bad_record), self.assertRaises(IntegrityError):
+                check_record_metadata(bad_record)
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@ import argparse
 import gzip
 import io
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -16,7 +17,7 @@ from .master import REGIONS
 from .music import decode_facts
 from .music_compact import COMPACT_RECIPE, VALIDATORS
 from .pipeline import SOURCES
-from .publication import ROOT, IntegrityError, Publication, checked_hash, digest, encode, root_collections, root_pointer
+from .publication import ROOT, IntegrityError, Publication, checked_hash, digest, encode, object_key, root_collections, root_pointer
 from .replay import TYPES
 from .scores import ScorePublication, document_task, validated_facts
 from .storage import Conflict, LocalStore, _validate_key
@@ -140,6 +141,27 @@ def covers(pub, scope, songs):
     return files
 
 
+def _record_summary(record):
+    """Return the lightweight document summary embedded in a current record, if any."""
+    summary = record.get("summary")
+    if summary is None:
+        return None
+    if not isinstance(summary, dict):
+        raise IntegrityError("Invalid music document summary")
+    provenance, replay = summary.get("provenance"), summary.get("replay")
+    songs, jackets = summary.get("songs"), summary.get("jackets")
+    if (not isinstance(provenance, dict) or not isinstance(replay, dict)
+            or type(songs) is not int or songs <= 0
+            or not isinstance(jackets, list) or not jackets
+            or any(not isinstance(name, str) or not re.fullmatch(r"[\w-][\w.-]*", name) for name in jackets)):
+        raise IntegrityError("Invalid music document summary")
+    try:
+        checked_hash(replay.get("sha256"))
+    except IntegrityError:
+        raise IntegrityError("Invalid music document summary") from None
+    return summary
+
+
 def validation_summary(scores, jackets, language):
     """Validate only dependencies without a successful receipt; return a small site projection.
 
@@ -151,15 +173,20 @@ def validation_summary(scores, jackets, language):
     for pub, current in ((scores, scope), (jackets, images)):
         pub.validate({language: current}, verify=False, changed=False)
     record = scope["document"]
-    _runtime_refs(record)
+    runtime_refs = _runtime_refs(record)
     source = scope["source"]
     deps = [language, record["file"], record["identity"], scope["recipe"],
             {key: source.get(key) for key in (*CATALOG, "client_version", "master_version")},
             scope["bgm"]["lengths"], sorted(scope["bgm"]["sheets"]), scope["facts"]]
     store = scores.store
-    summary = demand.receipt(store, "document", deps)
+    force = os.environ.get("MOENOTES_FORCE_VALIDATION") == "1"
+    sparse = demand.enabled(store)
+    summary = None if force else _record_summary(record)
     if summary is None:
-        demand.require_refs(scores, [record["file"]], "music-document-validation")
+        summary = demand.receipt(store, "document", deps)
+    if summary is None:
+        demand.require_refs(scores, [record["file"]], "music-document-validation",
+                            public_urls={object_key(record["file"]): f"music/{language}/music-data.json"})
         raw = scores.load(record["file"])
         doc = json.loads(raw)
         facts = validated_facts(scores, scope["facts"])
@@ -167,28 +194,47 @@ def validation_summary(scores, jackets, language):
         summary = dict(provenance=doc["provenance"], replay=doc["replay"],
                        songs=len(doc["songs"]), jackets=sorted({song["jacket"] for song in doc["songs"]}))
         demand.remember(store, "document", deps, summary)
+    manifest = record["replay_files"].get("manifest.json")
+    if isinstance(manifest, dict) and manifest.get("sha256") != summary["replay"]["sha256"]:
+        raise IntegrityError("Music document replay differs from its replay bundle")
     names = summary["jackets"]
     if len(set(name.casefold() for name in names)) != len(names):
         raise IntegrityError("Conflicting jacket names")
+    trust_media = sparse and not force
     pending = {}
     for name in names:
-        entry = images["entries"].get("Image/Jacket/" + name, {})
-        ref = entry.get("music", {}).get("file", {})
-        if not re.fullmatch(r"[\w-][\w.-]*", name) or ref.get("media_type") != "image/webp":
+        entry = images["entries"].get("Image/Jacket/" + name)
+        music = entry.get("music") if isinstance(entry, dict) else None
+        ref = music.get("file") if isinstance(music, dict) else None
+        if (not re.fullmatch(r"[\w-][\w.-]*", name) or not isinstance(ref, dict)
+                or ref.get("media_type") != "image/webp"):
             raise IntegrityError(f"Missing music thumbnail: {name}")
-        if demand.receipt(store, "cover", ref) is not True:
+        try:
+            checked_hash(ref.get("sha256"))
+        except IntegrityError:
+            raise IntegrityError(f"Invalid music thumbnail: {name}") from None
+        if type(ref.get("bytes")) is not int or ref["bytes"] <= 0:
+            raise IntegrityError(f"Invalid music thumbnail: {name}")
+        if not trust_media and demand.receipt(store, "cover", ref) is not True:
             pending[name] = ref
-    demand.require_refs(jackets, pending.values(), "music-cover-validation")
-    if pending:
-        covers(jackets, images, [{"jacket": name} for name in pending])
-        for ref in pending.values():
-            demand.remember(store, "cover", ref, True)
+    if not trust_media:
+        demand.require_refs(jackets, pending.values(), "music-cover-validation")
+        if pending:
+            covers(jackets, images, [{"jacket": name} for name in pending])
+            for ref in pending.values():
+                demand.remember(store, "cover", ref, True)
     # Media types and engine/package names were checked above even on a content hit.
-    replay = [ref for ref in record["replay_files"].values() if demand.receipt(store, "replay", ref) is not True]
-    demand.require_refs(scores, replay, "music-replay-validation")
-    for ref in replay:
-        scores.load(ref)
-        demand.remember(store, "replay", ref, True)
+    if not trust_media:
+        replay = [ref for ref in record["replay_files"].values()
+                  if demand.receipt(store, "replay", ref) is not True]
+        replay_sha = checked_hash(summary["replay"]["sha256"])
+        prefix = f"music/{language}/replay/{replay_sha}/"
+        public_urls = {object_key(ref): prefix + name
+                       for name, ref in record["replay_files"].items() if name in runtime_refs}
+        demand.require_refs(scores, replay, "music-replay-validation", public_urls=public_urls)
+        for ref in replay:
+            scores.load(ref)
+            demand.remember(store, "replay", ref, True)
     return summary
 
 
@@ -238,11 +284,21 @@ def outputs(scores, jackets, language, root_revision=None, *, verify_blobs=True)
 def _runtime_refs(record):
     """Validate replay recipe binding and return runtime replay refs (no charts/*.json, no .gz/.br)."""
     refs = record["replay_files"]
+    if not isinstance(refs, dict) or not refs:
+        raise IntegrityError("Missing replay bundle")
+    if len({name.casefold() for name in refs}) != len(refs):
+        raise IntegrityError("Conflicting replay names")
     engines = {}
     for name, ref in refs.items():
         _validate_key(name)
-        if TYPES.get(Path(name).suffix) != ref["media_type"]:
+        if not isinstance(ref, dict) or TYPES.get(Path(name).suffix) != ref.get("media_type"):
             raise IntegrityError(f"Invalid replay media type: {name}")
+        try:
+            checked_hash(ref.get("sha256"))
+        except IntegrityError:
+            raise IntegrityError(f"Invalid replay reference: {name}") from None
+        if type(ref.get("bytes")) is not int or ref["bytes"] <= 0:
+            raise IntegrityError(f"Invalid replay reference: {name}")
         if name.startswith(("engine/", "recommend/")):
             engines[name] = ref["sha256"]
     if engines != record["recipe"]["replay"]["engines"]:

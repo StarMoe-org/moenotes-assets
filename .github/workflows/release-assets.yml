@@ -74,6 +74,7 @@ jobs:
       MOENOTES_SLIDEPUZZLE_REF: master
       MOENOTES_UPDATER_DEBUG: "1"
       MOENOTES_ASSET_WORKERS: "6"
+      MOENOTES_PUBLIC_CDN_BASE: https://storage-next.bdon.moe/moenotes-assets/current
     steps:
       - name: Free runner disk space
         run: |

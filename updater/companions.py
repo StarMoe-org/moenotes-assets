@@ -1963,9 +1963,10 @@ def blob_key(sha):
     return f"store/companions/{checked_hash(sha)[:2]}/{sha}"
 
 
-def load(store, sha):
+def load(store, sha, public_url=None):
     checked_hash(sha)
-    demand.require(store, [blob_key(sha)], "companion-required-descriptor")
+    public_urls = {blob_key(sha): public_url} if public_url else None
+    demand.require(store, [blob_key(sha)], "companion-required-descriptor", public_urls=public_urls)
     item = store.read(blob_key(sha))
     if not item or len(item[0]) > MAX_FILE_BYTES or digest(item[0]) != sha:
         raise CompanionError("Missing or damaged companion SHA object")
@@ -2219,25 +2220,81 @@ def _story_closure_files(prefix, stories_doc, models_doc, available, read_bytes,
     return result
 
 
+def _previous_recognition_files(store, prev_files):
+    """Resolve the old recognition bundle's exact file set from only its two small JSON manifests."""
+    pointer_name = "recognition/current.json"
+    if pointer_name not in prev_files:
+        raise CompanionError("Previous recognition pointer is missing from its revision")
+    pointer_sha = prev_files[pointer_name]
+    pointer = _story_document_from_bytes(load(store, pointer_sha, public_url=pointer_name), pointer_name)
+    _object(pointer, "recognition pointer", ("format", "bundle"), exact=True)
+    if pointer["format"] != "moenotes.recognition-pointer/1":
+        raise CompanionError("Unknown recognition pointer format")
+    ref = _object(pointer["bundle"], "recognition bundle ref", ("sha256", "bytes"), exact=True)
+    bundle_sha = checked_hash(ref["sha256"])
+    _integer(ref["bytes"], "bundle size", 1, MAX_JSON_BYTES)
+    bundle_name = f"assets/{bundle_sha}.json"
+    if bundle_name not in prev_files or prev_files[bundle_name] != bundle_sha:
+        raise CompanionError("Previous recognition bundle is missing from its revision")
+    bundle_data = load(store, bundle_sha, public_url=bundle_name)
+    if len(bundle_data) != ref["bytes"]:
+        raise CompanionError("Previous recognition bundle size differs")
+    bundle = _story_document_from_bytes(bundle_data, bundle_name)
+    _object(bundle, "recognition bundle", ("format", "inputsSha256", "previous", "entries", "counts", "files"), exact=True)
+    if bundle["format"] != "moenotes.recognition-bundle/2":
+        raise CompanionError("Unknown recognition bundle format")
+    checked_hash(bundle["inputsSha256"])
+    if bundle["previous"] is not None:
+        previous = _object(bundle["previous"], "previous identity", ("sha256", "bytes"), exact=True)
+        checked_hash(previous["sha256"])
+        _integer(previous["bytes"], "previous bundle size", 1)
+    entries = _object(bundle["entries"], "recognition entries", ("gallery", "models"), exact=True)
+    records = _object(bundle["files"], "recognition files")
+    counts = _object(bundle["counts"], "recognition counts", ("member", "snap"), exact=True)
+    for kind in ("member", "snap"):
+        _integer(counts[kind], f"recognition {kind} count", 1, MAX_FILES)
+    for role, expected in (("gallery", "gallery/manifest.json"), ("models", "models/manifest.json")):
+        if entries[role] != expected or entries[role] not in records:
+            raise CompanionError("Missing recognition entry")
+    names = {pointer_name, bundle_name}
+    for logical, record in records.items():
+        path_name(logical)
+        _object(record, "recognition file", ("path", "sha256", "bytes", "contentType"), exact=True)
+        path = record["path"]
+        match = _ASSET.fullmatch(path) if isinstance(path, str) else None
+        if not match or match[1] != checked_hash(record["sha256"]):
+            raise CompanionError("Unpinned recognition file path or redirect URL")
+        _integer(record["bytes"], "recognition file size", 1, MAX_FILE_BYTES)
+        if not isinstance(record["contentType"], str) or record["contentType"].split(";", 1)[0] != _MIME[match[2]]:
+            raise CompanionError("Unexpected recognition file content type")
+        if path not in prev_files or prev_files[path] != record["sha256"]:
+            raise CompanionError(f"Previous recognition file differs from its revision: {path}")
+        names.add(path)
+    return names
+
+
 def _read_previous_story_roots(store, prev_files, prev_sizes, prev_meta):
     result = {}
     prefixes = _story_prefixes(prev_meta)
     if not prefixes:
         return result
-    demand.require(store, (blob_key(prev_files[prefix + index]) for prefix in prefixes
-                           for index in ("stories.json", "models.json", "charts.json") if prefix + index in prev_files),
-                   "story-merge-indexes")
+    index_names = [prefix + index for prefix in prefixes
+                   for index in ("stories.json", "models.json", "charts.json") if prefix + index in prev_files]
+    demand.require(store, (blob_key(prev_files[name]) for name in index_names), "story-merge-indexes",
+                   public_urls={blob_key(prev_files[name]): name for name in index_names})
     def read_prev(name):
         if name not in prev_files:
             raise CompanionError(f"Missing previous companion file: {name}")
-        return load(store, prev_files[name])
+        return load(store, prev_files[name], public_url=name)
     for prefix in prefixes:
         indexes = _story_index_documents(prefix, read_prev, prev_files)
         stories_doc, stories_bytes = indexes["stories.json"]
         models_doc, models_bytes = indexes["models.json"]
         names = [prefix + path_name(row["manifest"]) for row in stories_doc["stories"] + models_doc["models"]]
-        demand.require(store, (blob_key(prev_files[name]) for name in names if name in prev_files),
-                       "story-merge-reachable-manifests")
+        reachable = [name for name in names if name in prev_files]
+        demand.require(store, (blob_key(prev_files[name]) for name in reachable),
+                       "story-merge-reachable-manifests",
+                       public_urls={blob_key(prev_files[name]): name for name in reachable})
         pages = _story_pages(prefix, prev_files, prev_sizes, read_prev)
         files = _story_closure_files(prefix, stories_doc, models_doc, prev_files, read_prev,
                                      prev_files, prev_sizes, pages)
@@ -2344,8 +2401,16 @@ def stage_incremental(store, root, previous):
     # replaced, their verified union can be carried by reference without rewalking it.
     carry_union = (demand.enabled(store) and not local_has_story and prev_sizes is not None
                    and (carry_recognition or "recognition" not in prev_families))
+    # Rebuilding recognition on a sparse runner must not pull every previous story manifest:
+    # the old recognition owns exactly two small manifests plus its own asset paths, so the
+    # remaining previous revision is the complete story closure carried by SHA-256 reference.
+    carry_sparse_story = (demand.enabled(store) and not local_has_story and prev_sizes is not None
+                          and "story_site" in prev_families and not carry_recognition
+                          and "recognition" in prev_families)
+    old_recognition_names = (_previous_recognition_files(store, prev_files)
+                             if carry_sparse_story else set())
     prev_story = (_read_previous_story_roots(store, prev_files, prev_sizes, prev_meta)
-                  if "story_site" in prev_families and not carry_union else {})
+                  if "story_site" in prev_families and not carry_union and not carry_sparse_story else {})
     local_story_files = {}
     generated = {}
     final_files = {}
@@ -2423,7 +2488,7 @@ def stage_incremental(store, root, previous):
             if prev_sizes is not None and name in prev_sizes:
                 return prev_sizes[name]
             if name in prev_files:
-                return len(load(store, prev_files[name]))
+                return len(load(store, prev_files[name], public_url=name))
             return None
 
         merged_docs = {}
@@ -2450,7 +2515,7 @@ def stage_incremental(store, root, previous):
                 if name in local_files:
                     return read_file(root, name)
                 if name in prev_files:
-                    return load(store, prev_files[name])
+                    return load(store, prev_files[name], public_url=name)
                 raise CompanionError(f"Missing story dependency: {name}")
 
             # Local story pages replace old ones when local provides them; otherwise carry previous pages.
@@ -2508,6 +2573,19 @@ def stage_incremental(store, root, previous):
     if carry_union:
         story_roots = _story_prefixes(prev_meta)
         story_counts = (prev_meta["counts"].get("stories", 0), prev_meta["counts"].get("models", 0))
+    if carry_sparse_story:
+        story_roots = _story_prefixes(prev_meta)
+        story_counts = (prev_meta["counts"].get("stories", 0), prev_meta["counts"].get("models", 0))
+        for name, sha in prev_files.items():
+            if (name in _SONG_FILES or name.startswith(("songs/", "slidepuzzle/", "game-ui/"))
+                    or name == "build.json" or name in old_recognition_names):
+                continue
+            if name in final_files:
+                if final_files[name] != sha:
+                    raise CompanionError(f"Conflicting carried companion file: {name}")
+                continue
+            final_files[name] = sha
+            final_sizes[name] = prev_sizes[name]
     if carry_union or carry_recognition:
         old_story_names = {name for info in prev_story.values() for name in info["files"]}
         for name, sha in prev_files.items():
@@ -2520,7 +2598,7 @@ def stage_incremental(store, root, previous):
                     raise CompanionError(f"Conflicting carried companion file: {name}")
                 continue
             final_files[name] = sha
-            final_sizes[name] = prev_sizes[name] if prev_sizes is not None else len(load(store, sha))
+            final_sizes[name] = prev_sizes[name] if prev_sizes is not None else len(load(store, sha, public_url=name))
         if carry_recognition:
             counts = dict(local_meta["counts"])
             counts.update({k: v for k, v in prev_meta["counts"].items() if k.startswith("recognition")})
@@ -2640,7 +2718,7 @@ def restore(store, revision, *, verify_blobs=True):
     files, metadata, sizes = _read_revision(store, revision)
     if not verify_blobs:
         return files, metadata
-    actual, verified, actual_sizes = _verify_full(lambda name: load(store, files[name]), files)
+    actual, verified, actual_sizes = _verify_full(lambda name: load(store, files[name], public_url=name), files)
     if actual != files or verified != metadata:
         raise CompanionError("Companion snapshot metadata or closure differs")
     if sizes is not None and actual_sizes != sizes:
@@ -2659,10 +2737,12 @@ def published_story_ids(store, revision):
     if set(roots) != {"", "jp/"}:
         return set()
     found = []
-    demand.require(store, (blob_key(files[prefix + "stories.json"]) for prefix in roots), "story-existing-id-index")
+    index_names = [prefix + "stories.json" for prefix in roots]
+    demand.require(store, (blob_key(files[name]) for name in index_names), "story-existing-id-index",
+                   public_urls={blob_key(files[name]): name for name in index_names})
     for prefix in ("", "jp/"):
         name = prefix + "stories.json"
-        data = load(store, files[name])
+        data = load(store, files[name], public_url=name)
         if digest(data) != files[name]:
             raise CompanionError("Damaged previous story index")
         doc = _story_document_from_bytes(data, name)

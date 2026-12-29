@@ -103,7 +103,7 @@ class MusicSiteTests(unittest.TestCase):
         from updater import release
         from deploy import store_cache
         requests = []
-        def restore(root, keys, group):
+        def restore(root, keys, group, *, public_urls=None):
             for key in keys:
                 requests.append(key)
                 (root / key).write_bytes(originals[key])
@@ -132,7 +132,125 @@ class MusicSiteTests(unittest.TestCase):
                 path.write_bytes(b"bad")
             validate()
             record = self.scores["document"]
-            expected = [record["file"], self.scores["facts"]["11"]["file"], *record["replay_files"].values()]
+            # Sparse default trusts immutable covers and replay packages: only the legacy
+            # document and fact bodies without embedded summary are fetched again.
+            expected = [record["file"], self.scores["facts"]["11"]["file"]]
+            self.assertEqual(set(requests), {object_key(ref) for ref in expected})
+            self.assertEqual(len(requests), len(set(requests)))
+            # Forced validation restores the full per-item body verification.
+            requests.clear()
+            originals.update({path.relative_to(self.root).as_posix(): path.read_bytes()
+                              for path in (self.root / "store").rglob("*") if path.is_file()})
+            for path in (self.root / "store").rglob("*"):
+                if path.is_file():
+                    path.unlink()
+            with patch.dict(os.environ, MOENOTES_FORCE_VALIDATION="1"):
+                validate()
+            forced = [record["file"], self.scores["facts"]["11"]["file"],
+                      *record["replay_files"].values(),
+                      self.jackets["entries"][JACKET]["music"]["file"]]
+            self.assertEqual(set(requests), {object_key(ref) for ref in forced})
+
+    def test_score_restore_runtime_passes_published_deck_url(self):
+        from updater import demand, scores as scores_module
+
+        record = self.scores["document"]
+        doc = json.loads(self.store.read(object_key(record["file"]))[0])
+        self.assertEqual(scores_module._replay_sha(record), doc["replay"]["sha256"])
+        deck_ref = Publication(self.store).blob(b'{"charts":[]}', "application/json")
+        replay_sha = "a" * 64
+        refs = [dict(sha256=c * 64, bytes=5, media_type=JSON) for c in "12"]
+        scope = {
+            "recipe": {"facts": {"stage": "test"}},
+            "entries": {f"k{i}": {"asset": {"files": {"x.json": ref}}}
+                        for i, ref in enumerate(refs)},
+        }
+        facts = {str(10 + i): {"asset": {"key": f"k{i}", "sha256": ref["sha256"]}}
+                 for i, ref in enumerate(refs)}
+        prior = {
+            "recipe": {"facts": {"stage": "test"}},
+            "facts": {"10": {"input": refs[0]["sha256"]}, "11": {"input": refs[1]["sha256"]}},
+            "document": {"replay_files": {
+                "deck-data.json": deck_ref,
+                "manifest.json": {"sha256": replay_sha, "bytes": 1, "media_type": JSON},
+            }},
+        }
+
+        store = self.store
+
+        class FakePub:
+            def __init__(self):
+                self.store = store
+                self.languages = {"ja-jp": prior}
+
+            def load(self, ref):
+                return self.store.read(object_key(ref))[0]
+
+        updater = type("FakeUpdater", (), {"pub": FakePub(), "records": {}})()
+        captured = []
+
+        def fake_require_refs(pub, refs, group, *, public_urls=None):
+            captured.append((group, list(refs), public_urls))
+
+        with patch.object(demand, "require_refs", fake_require_refs):
+            scores_module.ScoreUpdater._restore_runtime(updater, scope, facts)
+        runtime = [item for item in captured if item[0] == "score-model-rebuild-runtime-records"]
+        self.assertEqual(len(runtime), 1)
+        self.assertEqual(runtime[0][2], {
+            object_key(deck_ref): f"music/ja-jp/replay/{replay_sha}/deck-data.json"})
+
+    def test_embedded_summary_validates_without_historical_reads(self):
+        from deploy import store_cache
+        record = self.scores["document"]
+        doc = json.loads(self.store.read(object_key(record["file"]))[0])
+        record["summary"] = dict(provenance=doc["provenance"], replay=doc["replay"],
+                                 songs=len(doc["songs"]),
+                                 jackets=sorted({song["jacket"] for song in doc["songs"]}))
+        self.activate(ScorePublication, self.scores)
+        originals = {path.relative_to(self.root).as_posix(): path.read_bytes()
+                     for path in (self.root / "store").rglob("*") if path.is_file()}
+        requests = []
+        def restore(root, keys, group, *, public_urls=None):
+            for key in keys:
+                requests.append(key)
+                (root / key).write_bytes(originals[key])
+        def validate():
+            scores, jackets = ScorePublication(self.store), Publication(self.store)
+            return music_site.site_music_bundle(scores, jackets, LANGUAGE, "b" * 64, verify_blobs=False)
+        with patch.dict(os.environ, MOENOTES_LAZY_STORE="1", MOENOTES_LAZY_ROOT=str(self.root)), \
+                patch.object(store_cache, "ensure_blobs", side_effect=restore):
+            for key in originals:
+                (self.root / key).unlink()
+            first = validate()
+            self.assertEqual(requests, [])  # embedded summary needs no historical body at all
+            self.assertEqual(first["marker"]["replay"], doc["replay"])
+            # Legacy records without the summary still pull the document and facts.
+            saved = record.pop("summary")
+            self.activate(ScorePublication, self.scores)
+            validate()
+            self.assertEqual(set(requests), {object_key(record["file"]),
+                                             object_key(self.scores["facts"]["11"]["file"])})
+            record["summary"] = saved
+            self.activate(ScorePublication, self.scores)
+            # A malformed summary is rejected rather than silently trusted or bypassed.
+            bad = deepcopy(saved)
+            bad["songs"] = 0
+            record["summary"] = bad
+            self.activate(ScorePublication, self.scores)
+            with self.assertRaisesRegex(IntegrityError, "summary"):
+                validate()
+            record["summary"] = saved
+            self.activate(ScorePublication, self.scores)
+            # Forced validation reloads and re-hashes every referenced body.
+            requests.clear()
+            for path in (self.root / "store").rglob("*"):
+                if path.is_file():
+                    path.unlink()
+            with patch.dict(os.environ, MOENOTES_FORCE_VALIDATION="1"):
+                validate()
+            expected = [record["file"], self.scores["facts"]["11"]["file"],
+                        *record["replay_files"].values(),
+                        self.jackets["entries"][JACKET]["music"]["file"]]
             self.assertEqual(set(requests), {object_key(ref) for ref in expected})
             self.assertEqual(len(requests), len(set(requests)))
 

@@ -167,7 +167,7 @@ def _songs_source(root):
 
 _SONGS_SITE_ANCHOR = 'const site = new URL(q.get("site") || "../music-data/", location.href);'
 _SONGS_SITE_PATCH = ('const site = q.get("site") ? new URL(q.get("site"), location.href) : '
-                     '(/\\/versions\\/[^/]+\\/songs(?:\\/|$)/.test(location.pathname) ? new URL("../music/zh-cn/", location.href) '
+                     '(/\\/(?:versions\\/[^/]+|current)\\/songs(?:\\/|$)/.test(location.pathname) ? new URL("../music/zh-cn/", location.href) '
                      ': new URL("../music-data/", location.href));')
 
 _SONGS_APP_ANCHOR = """// ---------------------------------------------------------------- app

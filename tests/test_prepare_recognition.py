@@ -370,6 +370,37 @@ class RecognitionTests(unittest.TestCase):
         with self.assertRaisesRegex(recognition.RecognitionError, "digest mismatch"):
             recognition.load_asset_publication(bad_store)
 
+    def test_resolve_art_passes_public_cdn_paths_without_tw_prefix(self):
+        from deploy import store_cache
+
+        root = make_store(self.base / "store-public", {
+            "zh-cn": [("MemberCard/1/member_thumbnail", "square.webp", b"member-thumb-1")],
+            "en-us": [("SupportCard/1/snap_thumbnail", "snap_thumbnail.webp", b"snap-thumb-1")],
+        })
+        languages = recognition.load_asset_publication(root)
+        master = make_master(self.base / "master-public", {
+            "hk-tw-mo": default_region(member=[member_card(1, 1, 1)], snap=[]),
+            "en": default_region(member=[], snap=[snap_card(1, 1, [1])]),
+        })
+        cards, _ = recognition.catalog(recognition.master_sources(master, ("hk-tw-mo", "en")))
+        captured = {}
+
+        def fake_ensure(store, paths, group, *, public_urls=None):
+            captured.update(paths=list(paths), group=group, public_urls=dict(public_urls or {}))
+
+        with patch.object(store_cache, "ensure_blobs", fake_ensure):
+            resolved = recognition.resolve_art(cards, languages, root)
+        self.assertEqual(len(resolved), 2)
+        self.assertEqual(captured["group"], "recognition-encoder")
+        member_sha, snap_sha = digest(b"member-thumb-1"), digest(b"snap-thumb-1")
+        self.assertEqual(captured["public_urls"], {
+            f"store/{member_sha[:2]}/{member_sha}.webp":
+                "zh-Hans/MemberCard/1/member_thumbnail/square.webp",
+            f"store/{snap_sha[:2]}/{snap_sha}.webp":
+                "en/en/SupportCard/1/snap_thumbnail/snap_thumbnail.webp",
+        })
+        self.assertEqual(set(captured["paths"]), set(captured["public_urls"]))
+
     def test_reference_input_matches_encoder_shapes_and_steps(self):
         spec = synthetic_spec(synthetic_pin_data()[1])
         image = Image.new("RGB", (400, 600), (10, 20, 30))

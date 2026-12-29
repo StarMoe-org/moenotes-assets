@@ -46,6 +46,8 @@ TYPES = {"json": "application/json", "js": "text/javascript; charset=utf-8",
          "onnx": "application/octet-stream", "bin": "application/octet-stream",
          "webp": "image/webp", "png": "image/png"}
 ASSET_REGIONS = {"hk-tw-mo": "tw/zh-Hans", "en": "en/en", "kr": "kr/ko", "jp": "jp/ja"}
+PUBLIC_REGIONS = {"hk-tw-mo": "zh-Hans", "en": "en/en", "kr": "kr/ko", "jp": "jp/ja"}
+_PUBLIC_ASSET_PREFIXES = {ASSET_REGIONS[region]: PUBLIC_REGIONS[region] for region in ASSET_REGIONS}
 REGION_LANGUAGE = {"hk-tw-mo": "zh-cn", "en": "en-us", "kr": "ko-kr", "jp": "ja-jp"}
 DEFAULT_REGIONS = ("hk-tw-mo", "en", "kr", "jp")
 KINDS = {"member": {"table": "MasterMemberCard", "directory": "MemberCard", "label": "member_thumbnail",
@@ -679,12 +681,27 @@ def _require_production_complete(root, plan):
                 f"{label}: newly produced artwork is missing; refusing remote recovery")
 
 
+def _public_art_path(art):
+    asset_path = art.get("assetPath") if isinstance(art, dict) else None
+    if not isinstance(asset_path, str):
+        return None
+    for source_prefix, public_prefix in _PUBLIC_ASSET_PREFIXES.items():
+        if asset_path.startswith(source_prefix + "/"):
+            return public_prefix + asset_path[len(source_prefix):]
+    return None
+
+
 def resolve_art(cards, assets_languages, store_root):
     from deploy.store_cache import ensure_blobs
     root = Path(store_root).absolute()
     plan = _art_plan(cards, assets_languages, store_root)
     _require_production_complete(root, plan)
-    ensure_blobs(root, (path for _, path, _ in plan), "recognition-encoder")
+    public_urls = {}
+    for art, rel_path, _ in plan:
+        public = _public_art_path(art)
+        if public is not None:
+            public_urls[rel_path] = public
+    ensure_blobs(root, (path for _, path, _ in plan), "recognition-encoder", public_urls=public_urls)
     resolved = []
     for art, rel_path, label in plan:
         size, sha = art["bytes"], art["sha256"]

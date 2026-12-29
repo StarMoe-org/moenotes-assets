@@ -312,6 +312,89 @@ class IncrementalStoryCompanionTests(unittest.TestCase):
         for name in ("stories.json", "recognition/current.json", "stories/1.json"):
             self.assertEqual(new_files[name], files[name])
 
+    def test_sparse_recognition_rebuild_carries_story_without_reading_story_manifests(self):
+        base = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        store_root = base / "store"
+        store = LocalStore(store_root)
+        previous = base / "previous"
+        previous.mkdir()
+        merge_story_trees(previous, [(1, "m1", "001", "first")], jp=False)
+        songs_tree(previous, player_commit="a" * 40)
+        pins, _ = recognition_tree(
+            previous, mutate_models=lambda models, _pins: models.__setitem__("source", "old-source"))
+        with synthetic_pins(pins):
+            revision = companions.stage(store, previous)
+            files, metadata = companions.restore(store, revision, verify_blobs=False)
+        old_pointer = json.loads((previous / "recognition/current.json").read_bytes())
+        old_bundle_path = f"assets/{old_pointer['bundle']['sha256']}.json"
+        old_bundle = json.loads((previous / old_bundle_path).read_bytes())
+        old_recognition_only = old_bundle["files"]["models/manifest.json"]["path"]
+        old_recognition_names = {"recognition/current.json", old_bundle_path,
+                                 *(record["path"] for record in old_bundle["files"].values())}
+        self.assertIn(old_recognition_only, old_recognition_names)
+
+        # Simulate a metadata-only runner: keep checkpoint manifests, drop every store body.
+        blobs = {path.relative_to(store_root).as_posix(): path.read_bytes()
+                 for path in (store_root / "store").rglob("*") if path.is_file()}
+        shutil.rmtree(store_root / "store")
+
+        local = base / "local"
+        local.mkdir()
+        songs_tree(local, player_commit="b" * 40)
+        with synthetic_pins(pins):
+            recognition_tree(local)
+            new_pointer = json.loads((local / "recognition/current.json").read_bytes())
+            new_bundle_path = f"assets/{new_pointer['bundle']['sha256']}.json"
+            self.assertNotEqual(new_bundle_path, old_bundle_path)
+            local_hashes = {path.relative_to(local).as_posix(): digest(path.read_bytes())
+                            for path in local.rglob("*") if path.is_file()}
+            self.assertNotIn(old_recognition_only, local_hashes)
+            allowed = {
+                companions.blob_key(files["recognition/current.json"]): "recognition/current.json",
+                companions.blob_key(old_pointer["bundle"]["sha256"]): old_bundle_path,
+            }
+            requests = []
+
+            def restore(root, keys, group, *, public_urls=None):
+                keys = list(keys)
+                requests.append((keys, dict(public_urls or {})))
+                for key in keys:
+                    if key not in allowed:
+                        raise AssertionError(f"unexpected historical story request: {key}")
+                    write(root, key, blobs[key])
+
+            with patch.dict(os.environ, MOENOTES_LAZY_STORE="1", MOENOTES_LAZY_ROOT=str(store_root)), \
+                    patch.object(store_cache, "ensure_blobs", restore):
+                updated = companions.stage_incremental(store, local, revision)
+                new_files, new_meta = companions.restore(store, updated, verify_blobs=False)
+        # Only the pointer and bundle JSON are read; no stories.json/models.json/stories/*.json.
+        self.assertEqual(len(requests), 2)
+        requested = [key for keys, _ in requests for key in keys]
+        self.assertEqual(set(requested), set(allowed))
+        for keys, public_urls in requests:
+            for key in keys:
+                self.assertEqual(public_urls.get(key), allowed[key])
+        # Local recognition replaces the old one cleanly without residual old bundle assets.
+        self.assertEqual(new_files["recognition/current.json"], local_hashes["recognition/current.json"])
+        self.assertIn(new_bundle_path, new_files)
+        self.assertNotIn(old_bundle_path, new_files)
+        self.assertNotIn(old_recognition_only, new_files)
+        self.assertEqual(new_meta["counts"]["stories"], metadata["counts"]["stories"])
+        self.assertEqual(new_meta["counts"]["models"], metadata["counts"]["models"])
+        self.assertEqual(new_meta["families"], ["recognition", "songs", "story_site"])
+        self.assertTrue(set(local_hashes) <= set(new_files))
+        for name, sha in local_hashes.items():
+            self.assertEqual(new_files[name], sha)
+        # Every previous story closure file is retained by SHA-256 reference.
+        story_files = {name: sha for name, sha in files.items()
+                       if name not in old_recognition_names
+                       and name not in companions._SONG_FILES
+                       and not name.startswith(("songs/", "slidepuzzle/", "game-ui/"))
+                       and name != "build.json"}
+        self.assertTrue(story_files)
+        for name, sha in story_files.items():
+            self.assertEqual(new_files.get(name), sha)
+
     def test_skip_stories_preserves_previous_story_site_while_updating_songs_and_recognition(self):
         base = Path(self.enterContext(tempfile.TemporaryDirectory()))
         store_root = base / "store"

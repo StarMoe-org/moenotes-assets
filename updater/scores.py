@@ -100,6 +100,27 @@ def document_task(scope):
     return task
 
 
+def _replay_sha(record):
+    """Return the replay manifest digest bound by a prior document record, when available."""
+    if not isinstance(record, dict):
+        return None
+    candidates = []
+    replay_files = record.get("replay_files")
+    if isinstance(replay_files, dict):
+        manifest = replay_files.get("manifest.json")
+        if isinstance(manifest, dict):
+            candidates.append(manifest.get("sha256"))
+    summary = record.get("summary")
+    if isinstance(summary, dict) and isinstance(summary.get("replay"), dict):
+        candidates.append(summary["replay"].get("sha256"))
+    for value in candidates:
+        try:
+            return checked_hash(value)
+        except IntegrityError:
+            continue
+    return None
+
+
 class ScorePublication(Snapshot):
     collection = "scores"
     format = "moenotes.scores/1"
@@ -303,14 +324,21 @@ class ScoreUpdater(Pipeline):
             ref = original(scope["entries"][key]["asset"])
             if identity not in self.records and not (self.pub.store._root / object_key(ref)).is_file():
                 wanted[identity] = ref
-        for prior in self.pub.languages.values():
+        for prior_language, prior in self.pub.languages.items():
             if not wanted or prior.get("recipe", {}).get("facts") != scope["recipe"].get("facts"):
                 continue
-            deck = prior.get("document", {}).get("replay_files", {}).get("deck-data.json")
+            prior_document = prior.get("document") if isinstance(prior.get("document"), dict) else {}
+            prior_replay_files = prior_document.get("replay_files")
+            deck = (prior_replay_files.get("deck-data.json")
+                    if isinstance(prior_replay_files, dict) else None)
             matched = {identity for identity in wanted if prior.get("facts", {}).get(str(identity[0]), {}).get("input") == identity[2]}
             if not deck or len(matched) < 2:
                 continue
-            demand.require_refs(self.pub, [deck], "score-model-rebuild-runtime-records")
+            replay_sha = _replay_sha(prior_document)
+            public_urls = ({object_key(deck): f"music/{prior_language}/replay/{replay_sha}/deck-data.json"}
+                           if replay_sha else None)
+            demand.require_refs(self.pub, [deck], "score-model-rebuild-runtime-records",
+                                public_urls=public_urls)
             for chart in json.loads(self.pub.load(deck))["charts"]:
                 asset = chart["asset"]
                 identity = chart["scoreId"], asset["key"], asset["sha256"]
@@ -421,7 +449,11 @@ class ScoreUpdater(Pipeline):
                  locale=scope["source"]["locale"], stage="replay.bundle", count=len(files),
                  elapsed_ms=int((time.monotonic() - started) * 1000))
         self.metrics["documents"] += 1
-        record = dict(task, identity=identity, file=self.pub.blob(data, JSON))
+        doc = json.loads(data)
+        record = dict(task, identity=identity, file=self.pub.blob(data, JSON),
+                      summary=dict(provenance=doc["provenance"], replay=doc.get("replay"),
+                                   songs=len(doc["songs"]),
+                                   jackets=sorted({song["jacket"] for song in doc["songs"]})))
         if self.encoder.replay:
             record["replay_files"] = files
         if self.encoder.deck and lengths is not None:

@@ -29,14 +29,55 @@ def checked_hash(value):
     return value
 
 
+_MEDIA_EXTENSIONS = {
+    "image/png": "png", "image/webp": "webp", DELTA: "rgba.z",
+    "application/json": "json", "application/gzip": "gz",
+    "text/plain; charset=utf-8": "sus", "application/x-cri-acb": "acb",
+    "text/javascript": "js", "application/wasm": "wasm",
+    "audio/mp4": "m4a", "video/mp4": "mp4", "video/webm": "webm", "application/octet-stream": "bin",
+}
+
+
 def object_key(ref):
     sha = checked_hash(ref["sha256"])
-    ext = {"image/png": "png", "image/webp": "webp", DELTA: "rgba.z",
-           "application/json": "json", "application/gzip": "gz",
-           "text/plain; charset=utf-8": "sus", "application/x-cri-acb": "acb",
-           "text/javascript": "js", "application/wasm": "wasm",
-           "audio/mp4": "m4a", "video/mp4": "mp4", "video/webm": "webm", "application/octet-stream": "bin"}[ref["media_type"]]
+    ext = _MEDIA_EXTENSIONS.get(ref["media_type"])
+    if ext is None:
+        raise IntegrityError("Invalid media type")
     return f"store/{sha[:2]}/{sha}.{ext}"
+
+
+def check_record_metadata(record):
+    """Validate a checkpoint record's references without reading any asset body."""
+    if not isinstance(record, dict):
+        raise IntegrityError("Invalid checkpoint record")
+    if "files" in record:
+        files = record["files"]
+        if not isinstance(files, dict) or not files:
+            raise IntegrityError("Invalid checkpoint record")
+        refs = list(files.values())
+    elif "file" in record:
+        refs = [record["file"]]
+    else:
+        raise IntegrityError("Invalid checkpoint record")
+    if "raw" in record:
+        refs.append(record["raw"])
+    texture = record.get("music_texture")
+    if texture:
+        try:
+            music_input_id(record)
+        except IntegrityError:
+            raise
+        except (KeyError, TypeError) as error:
+            raise IntegrityError("Invalid music texture reference") from error
+        refs.append(texture)
+    for ref in refs:
+        if not isinstance(ref, dict):
+            raise IntegrityError("Invalid asset reference")
+        checked_hash(ref.get("sha256"))
+        if type(ref.get("bytes")) is not int or ref["bytes"] <= 0:
+            raise IntegrityError("Invalid asset size")
+        object_key(ref)
+    return record
 
 
 def music_input_id(asset):
@@ -195,10 +236,19 @@ class Snapshot:
         if saved is None:
             return None
         doc = json.loads(saved[0])
-        record = doc["record"]
-        if doc["sha256"] != digest(encode(record)) or record["identity"] != identity:
+        if not isinstance(doc, dict) or "record" not in doc:
             raise IntegrityError(f"Invalid checkpoint: {key}")
-        self.verify(record)
+        record = doc["record"]
+        if (not isinstance(record, dict) or doc.get("sha256") != digest(encode(record))
+                or record.get("identity") != identity):
+            raise IntegrityError(f"Invalid checkpoint: {key}")
+        from . import demand
+        if demand.enabled(self.store):
+            # Sparse runners must not pull historical asset bodies just to re-verify a
+            # checkpoint; downstream byte consumers call demand.require_refs explicitly.
+            check_record_metadata(record)
+        else:
+            self.verify(record)
         return record
 
     def stage(self, languages, *, verify=False):

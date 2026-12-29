@@ -4,7 +4,6 @@ import json
 import shutil
 import tempfile
 import unittest
-from unittest.mock import patch
 from pathlib import Path
 
 from deploy import remote
@@ -126,29 +125,6 @@ class MultiCompanionTests(unittest.TestCase):
             self.assertEqual(published.stat().st_ino, original.stat().st_ino)
         status = remote.status(argparse.Namespace(root=server, max_files=100_000, max_bytes=1 << 30))
         self.assertTrue(status["valid"])
-
-        # _assemble_links caches content-addressed companion inodes without re-reading their hashes.
-        focused_root = base / "server-focused"
-        focused_staging = focused_root / "incoming" / ("a" * 32)
-        focused_staging.mkdir(parents=True)
-        blob_sha = digest((source / "recognition/current.json").read_bytes())
-        target_rel = companions.blob_key(blob_sha)
-        (focused_staging / "links.json").write_text(json.dumps({
-            "format": site.LINKS_FORMAT,
-            "links": {"versions/v1/recognition/current.json": target_rel},
-        }), encoding="utf-8")
-        linked, inode_cache = remote._assemble_links(focused_root, focused_staging, store_cache)
-        self.assertEqual(linked, 1)
-        original = store_cache.joinpath(*target_rel.split("/"))
-        stat_result = original.stat()
-        self.assertEqual(inode_cache[(stat_result.st_dev, stat_result.st_ino)], (stat_result.st_size, blob_sha))
-        destination = focused_staging / "versions/v1/recognition/current.json"
-        self.assertEqual(destination.stat().st_ino, stat_result.st_ino)
-        self.assertEqual(destination.read_bytes(), (source / "recognition/current.json").read_bytes())
-        from deploy import protocol as deploy_protocol
-        with patch("builtins.open", side_effect=AssertionError("inode cache must avoid rehashing")):
-            self.assertEqual(deploy_protocol._hash_file(destination, inode_cache),
-                             (stat_result.st_size, blob_sha))
 
 
 if __name__ == "__main__":

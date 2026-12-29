@@ -1,75 +1,17 @@
 import argparse
+import hashlib
 import json
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from deploy import client, remote
-from deploy.protocol import (CURRENT_NAME, MANIFEST_NAME, ManifestError, _safe_path, build_manifest, digest, encode,
-                             read_current, validate_release, write_manifest)
+from deploy import client, protocol, remote
+from deploy.protocol import CURRENT_NAME, MANIFEST_NAME, ManifestError, _safe_path, read_current
 
 
-def make_site(root: Path, value: bytes) -> None:
-    (root / "versions" / "site-hash").mkdir(parents=True, exist_ok=True)
-    (root / "build.json").write_bytes(encode({"format": "moenotes.site/1", "siteRoot": "versions/site-hash"}))
-    (root / "versions" / "site-hash" / "index.json").write_bytes(value)
-    (root / ".storage.lock").touch()
-
-
-def args(root: Path, revision: str, *, keep: int = 3, max_files: int = 10, max_bytes: int = 1024) -> argparse.Namespace:
-    return argparse.Namespace(command="publish", revision=revision, root=root, keep=keep, max_files=max_files,
-                               max_bytes=max_bytes, upload_owner=None, upload_group=None, serve_group=None)
-
-
-class ManifestTests(unittest.TestCase):
-    def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name) / "site"
-        self.root.mkdir()
-        (self.root / "z.json").write_bytes(b"z")
-        (self.root / "build.json").write_bytes(b'{"siteRoot":"versions/abc"}')
-        (self.root / "a").mkdir()
-        (self.root / "a" / "one.bin").write_bytes(b"one")
-
-    def test_manifest_is_deterministic_and_covers_site_files(self):
-        first = build_manifest(self.root)
-        write_manifest(self.root)
-        second = json.loads((self.root / MANIFEST_NAME).read_bytes())
-        self.assertEqual(first, second)
-        summary = validate_release(self.root, expected_revision=first["revision"], max_files=3, max_bytes=100)
-        self.assertEqual(summary["file_count"], 3)
-        self.assertEqual(summary["total_bytes"], len(b"z") + len(b'{"siteRoot":"versions/abc"}') + len(b"one"))
-        self.assertEqual(summary["manifest_sha256"], digest((self.root / MANIFEST_NAME).read_bytes()))
-        self.assertEqual([item["path"] for item in first["files"]], ["a/one.bin", "build.json", "z.json"])
-
-    def test_detects_mutation_missing_extra_oversize_and_wrong_revision(self):
-        manifest = write_manifest(self.root)
-        (self.root / "z.json").write_bytes(b"changed")
-        with self.assertRaises(ManifestError):
-            validate_release(self.root)
-        (self.root / "z.json").write_bytes(b"z")
-        (self.root / "extra").write_bytes(b"x")
-        with self.assertRaisesRegex(ManifestError, "Unexpected"):
-            validate_release(self.root)
-        (self.root / "extra").unlink()
-        with self.assertRaises(ManifestError):
-            validate_release(self.root, expected_revision="0" * 64)
-        with self.assertRaises(ManifestError):
-            validate_release(self.root, max_bytes=1)
-        self.assertEqual(manifest["revision"], json.loads((self.root / MANIFEST_NAME).read_bytes())["revision"])
-
-    def test_rejects_symlinks_and_invalid_paths(self):
-        outside = self.root.parent / "outside"
-        outside.write_bytes(b"private")
-        try:
-            (self.root / "link").symlink_to(outside)
-        except OSError as error:
-            self.skipTest(f"Symlinks unavailable: {error}")
-        with self.assertRaises(ManifestError):
-            build_manifest(self.root)
-        (self.root / "link").unlink()
+class PathValidationTests(unittest.TestCase):
+    def test_rejects_invalid_paths(self):
         for path in ("../escape", "a//b", "a\\b", "/root/file", "CON.txt", "a/%2e%2e/b", "a/leading "):
             with self.subTest(path=path), self.assertRaises(ManifestError):
                 _safe_path(path)
@@ -84,133 +26,77 @@ class ManifestTests(unittest.TestCase):
                 self.assertEqual(_safe_path(path), path)
 
 
-class RemotePublicationTests(unittest.TestCase):
-    def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.base = Path(self.temp.name)
-        self.source = self.base / "site"
-        self.source.mkdir()
-        make_site(self.source, b"first")
-        self.summary = client.prepare(argparse.Namespace(input=self.source, source="test", entrypoint="build.json",
-                                                        max_files=10, max_bytes=1024))
-        self.root = self.base / "remote"
-        self.publish_local_args = argparse.Namespace(input=self.source, source="test", entrypoint="build.json",
-                                                     max_files=10, max_bytes=1024, keep=3, remote_root=self.root)
-
-    def test_publish_is_atomic_idempotent_and_rolls_back_to_retained_revision(self):
-        first = client.publish_local(self.publish_local_args)["remote"]
-        pointer = read_current(self.root)
-        self.assertEqual(pointer["revision"], first["revision"])
-        version = self.root / pointer["version_path"]
-        self.assertEqual((version / "versions/site-hash/index.json").read_bytes(), b"first")
-        self.assertFalse((version / ".storage.lock").exists())
-        self.assertFalse((version / MANIFEST_NAME).is_symlink())
-        self.assertEqual(remote.status(argparse.Namespace(root=self.root, max_files=10, max_bytes=1024))["valid"], True)
-
-        again = client.publish_local(self.publish_local_args)["remote"]
-        self.assertFalse(again["published"])
-        self.assertEqual(again["generation"], 1)
-
-        make_site(self.source, b"second")
-        second = client.publish_local(self.publish_local_args)["remote"]
-        self.assertTrue(second["published"])
-        self.assertEqual(read_current(self.root)["generation"], 2)
-        rollback = remote.publish(args(self.root, first["revision"]))
-        self.assertTrue(rollback["published"])
-        self.assertEqual(read_current(self.root)["revision"], first["revision"])
-        self.assertEqual(read_current(self.root)["generation"], 3)
-
-    def test_publish_delta_hardlinks_store_blobs_and_publishes_atomically(self):
-        import hashlib
-        store_cache = self.root / "store-cache"
-        payload = b"png-bytes"
-        sha = hashlib.sha256(payload).hexdigest()
-        rel_blob = f"store/{sha[:2]}/{sha}.png"
-        blob_path = store_cache / rel_blob
-        blob_path.parent.mkdir(parents=True, exist_ok=True)
-        blob_path.write_bytes(payload)
-
-        staging_id = "0123456789abcdef0123456789abcdef"
-        staging = self.root / "incoming" / staging_id
-        staging.mkdir(parents=True)
-        (staging / "build.json").write_bytes(b'{"siteRoot":"versions/v1"}')
-        (staging / "links.json").write_text(json.dumps({
-            "format": "moenotes.site-links/1",
-            "links": {
-                "versions/v1/zh-Hans/Image/a.png": rel_blob,
-                "versions/v1/zh-Hant/Image/a.png": rel_blob,
-            },
-        }), encoding="utf-8")
-
-        delta_args = argparse.Namespace(
-            command="publish-delta",
-            revision=staging_id,
-            root=self.root,
-            store_cache=store_cache,
-            source="gha:test",
-            keep=3,
-            max_files=10,
-            max_bytes=1024,
-            upload_owner=None,
-            upload_group=None,
-            serve_group=None,
-        )
-        result = remote.publish_delta(delta_args)
-        self.assertTrue(result["published"])
-        self.assertEqual(result["linked_files"], 2)
-        version = self.root / "current"
-        self.assertFalse((version / "links.json").exists())
-        a = version / "zh-Hans" / "Image" / "a.png"
-        b = version / "zh-Hant" / "Image" / "a.png"
-        self.assertEqual(a.read_bytes(), b"png-bytes")
-        self.assertEqual(a.stat().st_ino, blob_path.stat().st_ino)
-        self.assertEqual(b.stat().st_ino, blob_path.stat().st_ino)
-        self.assertEqual(remote.status(argparse.Namespace(root=self.root, max_files=10, max_bytes=1024))["valid"], True)
-
-    def test_corrupt_stage_does_not_change_live_pointer_and_can_retry(self):
-        client.publish_local(self.publish_local_args)
-        before = (self.root / CURRENT_NAME).read_bytes()
-        make_site(self.source, b"next")
-        summary = client.prepare(self.publish_local_args)
-        staging = self.root / "incoming" / summary["revision"]
-        staging.mkdir(parents=True)
-        client_path = self.source / "versions" / "site-hash" / "index.json"
-        (staging / "versions" / "site-hash").mkdir(parents=True)
-        (staging / "versions" / "site-hash" / "index.json").write_bytes(b"broken")
-        (staging / "build.json").write_bytes((self.source / "build.json").read_bytes())
-        (staging / MANIFEST_NAME).write_bytes((self.source / MANIFEST_NAME).read_bytes())
-        with self.assertRaises(ManifestError):
-            remote.publish(args(self.root, summary["revision"]))
-        self.assertEqual((self.root / CURRENT_NAME).read_bytes(), before)
-        (staging / "versions" / "site-hash" / "index.json").write_bytes(client_path.read_bytes())
-        result = remote.publish(args(self.root, summary["revision"]))
-        self.assertTrue(result["published"])
-        self.assertEqual(read_current(self.root)["revision"], summary["revision"])
-
-    def test_pointer_write_failure_keeps_previous_release_and_retry_is_safe(self):
-        client.publish_local(self.publish_local_args)
-        previous = read_current(self.root)
-        make_site(self.source, b"second")
-        summary = client.prepare(self.publish_local_args)
-        staging = self.root / "incoming" / summary["revision"]
-        staging.parent.mkdir(parents=True, exist_ok=True)
-        import shutil
-        shutil.copytree(self.source, staging, dirs_exist_ok=True)
-        with patch.object(remote, "_atomic_write", side_effect=OSError("disk error")), self.assertRaises(OSError):
-            remote.publish(args(self.root, summary["revision"]))
-        self.assertEqual(read_current(self.root), previous)
-        self.assertTrue((self.root / "versions" / summary["revision"]).is_dir())
-        result = remote.publish(args(self.root, summary["revision"]))
-        self.assertTrue(result["published"])
-
-    def test_publish_strips_local_store_lock_before_freezing_release(self):
-        client.publish_local(self.publish_local_args)
-        current = read_current(self.root)
-        self.assertFalse((self.root / current["version_path"] / ".storage.lock").exists())
-
-    def test_snapshot_upload_disabled(self):
+class RemovedLegacySurfaceTests(unittest.TestCase):
+    def test_snapshot_publication_surface_is_removed(self):
         self.assertFalse(hasattr(client, "publish"))
+        self.assertFalse(hasattr(client, "prepare"))
+        self.assertFalse(hasattr(client, "publish_local"))
+        for name in ("publish", "_publish_locked", "_set_tree", "_discard_upload", "_repair_failed_upload",
+                     "_prune_versions", "_update_current_symlink", "_unchanged_delta", "_assemble_links",
+                     "_version_directory", "_summary", "_tree", "_identities", "_remove_store_lock",
+                     "_content_addressed_sha"):
+            self.assertFalse(hasattr(remote, name), name)
+        for name in ("build_manifest", "write_manifest", "read_manifest", "validate_release", "current_document"):
+            self.assertFalse(hasattr(protocol, name), name)
+
+
+class LegacyPointerCompatibilityTests(unittest.TestCase):
+    REVISION = "a" * 64
+
+    def _write_legacy(self, root: Path) -> dict:
+        manifest = json.dumps({
+            "format": "moenotes.static-release/1",
+            "revision": self.REVISION,
+            "entrypoint": "build.json",
+            "file_count": 1,
+            "total_bytes": 1,
+            "files": [{"path": "build.json", "bytes": 1, "sha256": "c" * 64}],
+            "source": "legacy",
+        }, sort_keys=True, separators=(",", ":")).encode()
+        version = root / "versions" / self.REVISION
+        version.mkdir(parents=True)
+        (version / MANIFEST_NAME).write_bytes(manifest)
+        pointer = {
+            "format": "moenotes.static-current/1",
+            "revision": self.REVISION,
+            "generation": 1,
+            "version_path": f"versions/{self.REVISION}",
+            "manifest_path": f"versions/{self.REVISION}/{MANIFEST_NAME}",
+            "manifest_sha256": hashlib.sha256(manifest).hexdigest(),
+            "file_count": 1,
+            "total_bytes": 1,
+        }
+        (root / CURRENT_NAME).write_text(json.dumps(pointer), encoding="utf-8")
+        return pointer
+
+    def test_read_current_and_status_accept_legacy_versions_pointer(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            pointer = self._write_legacy(root)
+            self.assertEqual(read_current(root), pointer)
+            args = argparse.Namespace(root=root, max_files=10, max_bytes=1024)
+            self.assertEqual(remote.status(args), {"published": True, **pointer, "valid": True})
+            (root / "versions" / self.REVISION / MANIFEST_NAME).unlink()
+            self.assertFalse(remote.status(args)["valid"])
+
+    def test_legacy_status_rejects_tampered_manifest_digest(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            self._write_legacy(root)
+            manifest = root / "versions" / self.REVISION / MANIFEST_NAME
+            manifest.write_bytes(manifest.read_bytes() + b"\n")
+            args = argparse.Namespace(root=root, max_files=10, max_bytes=1024)
+            with self.assertRaisesRegex(ManifestError, "digest mismatch"):
+                remote.status(args)
+
+    def test_read_current_rejects_legacy_pointer_with_mismatched_manifest_path(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            pointer = self._write_legacy(root)
+            pointer["manifest_path"] = "versions/other/manifest.json"
+            (root / CURRENT_NAME).write_text(json.dumps(pointer), encoding="utf-8")
+            with self.assertRaises(ManifestError):
+                read_current(root)
 
 
 class StepFiveRsyncAndNginxTests(unittest.TestCase):
@@ -234,11 +120,48 @@ class StepFiveRsyncAndNginxTests(unittest.TestCase):
                     identity=Path("deploy.key"), known_hosts=Path("known_hosts"), ssh_option=[],
                 ))
             self.assertTrue(calls[0][-1].startswith("check-delta "))
+            ssh_cmd = calls[0]
+            self.assertIn("ConnectTimeout=30", ssh_cmd)
+            self.assertIn("ServerAliveInterval=30", ssh_cmd)
+            self.assertIn("ServerAliveCountMax=6", ssh_cmd)
             rsync_cmd = calls[1]
             self.assertIn("-z", rsync_cmd)
-            self.assertIn("-c", rsync_cmd)
+            self.assertIn("-rltO", rsync_cmd)
+            self.assertNotIn("-rltp", rsync_cmd)
+            self.assertIn("--timeout=180", rsync_cmd)
+            self.assertNotIn("-c", rsync_cmd)
+            ssh_arg = rsync_cmd[rsync_cmd.index("-e") + 1]
+            self.assertIn("ConnectTimeout=30", ssh_arg)
+            self.assertIn("ServerAliveInterval=30", ssh_arg)
+            self.assertIn("ServerAliveCountMax=6", ssh_arg)
             self.assertFalse(any(arg == "--link-dest" or arg.startswith("--link-dest=") for arg in rsync_cmd))
             self.assertFalse(any(arg.startswith("/mnt/storage/moenotes-assets/versions") for arg in rsync_cmd))
+
+    def test_force_repair_skips_preflight_and_checksums_existing_staging(self):
+        with tempfile.TemporaryDirectory() as temp:
+            source = Path(temp) / "delta"
+            source.mkdir()
+            (source / "links.json").write_bytes(b'{"format":"moenotes.site-links/1","links":{}}')
+            (source / "build.json").write_bytes(b'{"format":"moenotes.site/1","siteRoot":"versions/x"}')
+            calls = []
+
+            def fake_run(command, quiet=False):
+                calls.append(command)
+                return type("Result", (), {"stdout": json.dumps({"published": True, "revision": "a" * 64})})()
+
+            with patch.object(client.shutil, "which", return_value="/usr/bin/tool"), \
+                    patch.object(client, "_run", side_effect=fake_run):
+                client.publish_delta(argparse.Namespace(
+                    input=source, source="test", remote_root="/mnt/storage/moenotes-assets",
+                    host="asset.example", user="deploy", port=22,
+                    identity=Path("deploy.key"), known_hosts=Path("known_hosts"), ssh_option=[],
+                    force_repair=True,
+                ))
+            rsync_cmd = calls[0]
+            self.assertIn("-c", rsync_cmd)
+            self.assertIn("--timeout=180", rsync_cmd)
+            self.assertIn("-rltO", rsync_cmd)
+            self.assertTrue(calls[1][-1].startswith("repair-delta "))
 
     def test_ssh_gate_keeps_rrsync_write_only_confined_to_incoming(self):
         import os
@@ -496,34 +419,13 @@ class PoolInfrastructureTests(unittest.TestCase):
         pull_all = build_pool_pull_rsync_cmd(Path("/srv/pool"), host="109.110.170.39", exclude_assets=False)
         self.assertNotIn("--exclude=/story-pool/assets/", pull_all)
         self.assertIn("--exclude=/story-pool/packs/", pull_all)
-
-    def test_update_current_symlink_tracks_active_site_root_and_rejects_escape(self):
-        import os
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            rev = "a" * 64
-            site_dir = root / "versions" / rev / "versions" / ("b" * 64)
-            site_dir.mkdir(parents=True)
-            (root / "versions" / rev / "build.json").write_text(
-                json.dumps({"format": "moenotes.site/1", "siteRoot": f"versions/{'b' * 64}"}),
-                encoding="utf-8",
-            )
-            target = remote._update_current_symlink(root, rev)
-            if os.name != "nt" or target is not None:
-                self.assertEqual(target, f"versions/{rev}/versions/{'b' * 64}")
-                self.assertTrue((root / "current").is_symlink())
-                self.assertEqual(os.readlink(root / "current"), target)
-            # Traversal in siteRoot must be rejected by _safe_path.
-            (root / "versions" / rev / "build.json").write_text(
-                json.dumps({"format": "moenotes.site/1", "siteRoot": "../../etc"}),
-                encoding="utf-8",
-            )
-            with self.assertRaises(ManifestError):
-                remote._update_current_symlink(root, rev)
-
-
-if __name__ == "__main__":
-    unittest.main()
+        for command in (*cmds, pull, pull_all):
+            with self.subTest(command=command[-1]):
+                self.assertIn("--timeout=180", command)
+                ssh_str = command[command.index("-e") + 1]
+                self.assertIn("ConnectTimeout=30", ssh_str)
+                self.assertIn("ServerAliveInterval=30", ssh_str)
+                self.assertIn("ServerAliveCountMax=6", ssh_str)
 
 
 class LivePublishDeltaTests(unittest.TestCase):
@@ -580,6 +482,19 @@ class LivePublishDeltaTests(unittest.TestCase):
         self.assertFalse((self.root / "current" / "a").exists())
         self.assertEqual(r3["removed"], 1)
 
+    def test_live_publish_migrates_legacy_versions_pointer_without_touching_old_tree(self):
+        legacy = LegacyPointerCompatibilityTests()
+        legacy._write_legacy(self.root)
+        old_manifest = (self.root / "versions" / legacy.REVISION / MANIFEST_NAME).read_bytes()
+        result = self.run_delta("d" * 32, {"a/1.mp4": b"v1"}, {"browser/index.json": '{"v":1}'})
+        self.assertTrue(result["published"])
+        pointer = read_current(self.root)
+        self.assertEqual(pointer["version_path"], "current")
+        self.assertEqual(pointer["generation"], 2)
+        self.assertEqual((self.root / "versions" / legacy.REVISION / MANIFEST_NAME).read_bytes(), old_manifest)
+        self.assertTrue((self.root / "current").is_dir() and not (self.root / "current").is_symlink())
+        self.assertEqual(remote.status(argparse.Namespace(root=self.root, max_files=100, max_bytes=1 << 20))["valid"], True)
+
 
 class StageOneDeploymentContractTests(unittest.TestCase):
     REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -618,4 +533,8 @@ class StageOneDeploymentContractTests(unittest.TestCase):
             (root / CURRENT_NAME).write_text(json.dumps(pointer), encoding="utf-8")
             with self.assertRaises(ManifestError):
                 read_current(root)
+
+
+if __name__ == "__main__":
+    unittest.main()
 

@@ -12,18 +12,18 @@ def enabled(store):
             and store._root.resolve() == Path(os.environ["MOENOTES_LAZY_ROOT"]).resolve())
 
 
-def require(store, paths, group):
+def require(store, paths, group, *, public_urls=None):
     if not enabled(store):
         return
     # Call only after the producing stage is complete. Existing local output wins.
     missing = sorted({key for key in paths if not (store._root / key).is_file()})
     if missing:
         from deploy.store_cache import ensure_blobs
-        ensure_blobs(store._root, missing, group)
+        ensure_blobs(store._root, missing, group, public_urls=public_urls)
 
 
-def require_refs(pub, refs, group):
-    require(pub.store, (object_key(ref) for ref in refs), group)
+def require_refs(pub, refs, group, *, public_urls=None):
+    require(pub.store, (object_key(ref) for ref in refs), group, public_urls=public_urls)
 
 
 def _key(kind, inputs):

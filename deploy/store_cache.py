@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -12,9 +13,14 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 
 
 def _is_valid_known_hosts_line(line: str, host: str) -> bool:
@@ -103,9 +109,16 @@ def _ssh_cmd(args: argparse.Namespace) -> str:
     return " ".join(shlex.quote(p) for p in parts)
 
 
+def _with_timeout(command: list[str]) -> list[str]:
+    """Ensure every rsync invocation carries one --timeout=180 idle-I/O guard."""
+    if not command or command[0] != "rsync" or "--timeout=180" in command:
+        return command
+    return [command[0], "--timeout=180", *command[1:]]
+
+
 def _run(command: list[str]) -> None:
     started = time.monotonic()
-    result = subprocess.run(command, check=False)
+    result = subprocess.run(_with_timeout(command), check=False)
     elapsed = int(time.monotonic() - started)
     if result.returncode != 0:
         raise RuntimeError(f"rsync failed (exit={result.returncode}, elapsed_s={elapsed})")
@@ -118,6 +131,7 @@ def pull(args: argparse.Namespace) -> None:
     cmd = [
         "rsync",
         "-rltO",
+        "--timeout=180",
         "--partial",
         "--info=stats2",
         *_pull_rsarg(),
@@ -521,7 +535,7 @@ def _rsync_file_run(command: list[str]) -> bool:
     started = time.monotonic()
     print(f"[store-cache] {stage} start", file=sys.stderr, flush=True)
     # rsync timeout limits idle I/O, not the duration of an active transfer.
-    result = subprocess.run([command[0], "--timeout=180", *command[1:]], check=False, capture_output=True)
+    result = subprocess.run(_with_timeout(command), check=False, capture_output=True)
     elapsed = time.monotonic() - started
     detail = f"stage={stage}, elapsed_s={elapsed:.2f}"
     if result.returncode == 0:
@@ -568,7 +582,7 @@ def _try_pull_state_archive(store: Path, args: argparse.Namespace, ssh: str, wor
     work_dir.mkdir(parents=True, exist_ok=True)
     ptr_local = work_dir / "state-archive.json"
     ptr_cmd = [
-        "rsync", "-rltO", *_pull_rsarg(), "-e", ssh,
+        "rsync", "-rltO", "--timeout=180", *_pull_rsarg(), "-e", ssh,
         _remote_target(args, _ARCHIVE_PTR_REL), str(ptr_local),
     ]
     if not _rsync_file_run(ptr_cmd) or not ptr_local.is_file():
@@ -577,7 +591,7 @@ def _try_pull_state_archive(store: Path, args: argparse.Namespace, ssh: str, wor
     archive_local = work_dir / "state-archive.tar.gz"
     archive_local.unlink(missing_ok=True)
     arc_cmd = [
-        "rsync", "-rltO", "--partial", *_pull_rsarg(), "-e", ssh,
+        "rsync", "-rltO", "--timeout=180", "--partial", *_pull_rsarg(), "-e", ssh,
         _remote_target(args, slot), str(archive_local),
     ]
     if not _rsync_file_run(arc_cmd) or not archive_local.is_file():
@@ -596,7 +610,7 @@ def _push_state_archive(store: Path, args: argparse.Namespace, ssh: str) -> None
         remote_sha: str | None = None
         remote_size: int | None = None
         ptr_pull_cmd = [
-            "rsync", "-rltO", *_pull_rsarg(), "-e", ssh,
+            "rsync", "-rltO", "--timeout=180", *_pull_rsarg(), "-e", ssh,
             _remote_target(args, _ARCHIVE_PTR_REL), str(remote_ptr),
         ]
         slot = _ARCHIVE_ALT_REL
@@ -606,7 +620,7 @@ def _push_state_archive(store: Path, args: argparse.Namespace, ssh: str) -> None
             if remote_sha != last_sha:
                 remote_arc = tmp_dir / "remote-state-archive.tar.gz"
                 arc_pull_cmd = [
-                    "rsync", "-rltO", "--partial", *_pull_rsarg(), "-e", ssh,
+                    "rsync", "-rltO", "--timeout=180", "--partial", *_pull_rsarg(), "-e", ssh,
                     _remote_target(args, slot), str(remote_arc),
                 ]
                 if not _rsync_file_run(arc_pull_cmd):
@@ -626,12 +640,12 @@ def _push_state_archive(store: Path, args: argparse.Namespace, ssh: str) -> None
         ptr_local.write_text(json.dumps({"sha256": sha, "bytes": size, "file": next_slot}, sort_keys=True) + "\n", encoding="utf-8")
         # Upload archive first, then pointer so readers never see a pointer without its archive bytes.
         arc_cmd = [
-            "rsync", "-rltO", "-I", "-W", *_push_rsarg(), "-e", ssh,
+            "rsync", "-rltO", "--timeout=180", "-I", "-W", *_push_rsarg(), "-e", ssh,
             str(archive_local), _remote_target(args, next_slot),
         ]
         _run(arc_cmd)
         ptr_cmd = [
-            "rsync", "-rltO", "-I", *_push_rsarg(), "-e", ssh,
+            "rsync", "-rltO", "--timeout=180", "-I", *_push_rsarg(), "-e", ssh,
             str(ptr_local), _remote_target(args, _ARCHIVE_PTR_REL),
         ]
         _run(ptr_cmd)
@@ -663,7 +677,101 @@ def _pull_exact_files(store: Path, args: argparse.Namespace, ssh: str, paths: li
         os.unlink(flist_path)
 
 
-def ensure_blobs(store: Path, paths: Iterable[str], group: str) -> None:
+PUBLIC_CDN_WORKERS = 8
+PUBLIC_CDN_TIMEOUT = 30
+PUBLIC_CDN_MAX_BYTES = 256 << 20
+PUBLIC_CDN_USER_AGENT = "moenotes-assets-updater/1"
+
+
+def _public_cdn_base() -> str | None:
+    value = os.environ.get("MOENOTES_PUBLIC_CDN_BASE")
+    if value is None or not value.strip():
+        return None
+    value = value.strip()
+    parsed = urllib.parse.urlsplit(value)
+    if parsed.scheme != "https" or not parsed.netloc or parsed.query or parsed.fragment:
+        raise ValueError("MOENOTES_PUBLIC_CDN_BASE must be an https:// URL")
+    return value.rstrip("/")
+
+
+def _safe_public_relpath(value: object) -> str | None:
+    if not isinstance(value, str) or not value or "\\" in value or "\x00" in value or ".." in value:
+        return None
+    if "://" in value or value.startswith("//") or re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", value):
+        return None
+    if any(char in value for char in "?#"):
+        return None
+    parts = value.lstrip("/").split("/")
+    if not parts or any(part in ("", ".", "..") for part in parts):
+        return None
+    return "/".join(parts)
+
+
+def _download_public_blob(cdn_base: str, rel: str, expected_sha: str) -> bytes | None:
+    url = f"{cdn_base.rstrip('/')}/{rel.lstrip('/')}"
+    request = urllib.request.Request(url, headers={"User-Agent": PUBLIC_CDN_USER_AGENT})
+    try:
+        with urllib.request.urlopen(request, timeout=PUBLIC_CDN_TIMEOUT) as response:
+            status = getattr(response, "status", None)
+            if status is not None and status != 200:
+                return None
+            data = response.read(PUBLIC_CDN_MAX_BYTES + 1)
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError):
+        return None
+    if len(data) > PUBLIC_CDN_MAX_BYTES:
+        return None
+    if hashlib.sha256(data).hexdigest() != expected_sha:
+        return None
+    return data
+
+
+def _write_public_blob(root: Path, key: str, data: bytes) -> None:
+    target = root / key
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f".{target.name}.tmp{os.getpid()}.{threading.get_ident()}")
+    try:
+        with open(tmp, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, target)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def _fetch_public_blobs(root: Path, missing: list[str], expected: dict[str, str],
+                        cdn_base: str, public_urls: Mapping[str, str] | None) -> dict[str, int]:
+    """Download eligible missing keys over HTTPS; return key -> bytes for verified hits."""
+    tasks = []
+    for key in missing:
+        rel = _safe_public_relpath((public_urls or {}).get(key))
+        if rel is not None:
+            tasks.append((key, rel))
+    downloaded: dict[str, int] = {}
+    if not tasks:
+        return downloaded
+    with ThreadPoolExecutor(max_workers=PUBLIC_CDN_WORKERS) as pool:
+        futures = {pool.submit(_download_public_blob, cdn_base, rel, expected[key]): key for key, rel in tasks}
+        for future in as_completed(futures):
+            key = futures[future]
+            try:
+                data = future.result()
+            except Exception:
+                data = None
+            if data is None:
+                continue
+            _write_public_blob(root, key, data)
+            downloaded[key] = len(data)
+    return downloaded
+
+
+def ensure_blobs(store: Path, paths: Iterable[str], group: str, *,
+                 public_urls: Mapping[str, str] | None = None) -> None:
     """Fetch only explicitly requested missing content keys on an opted-in CI runner."""
     if os.environ.get("MOENOTES_LAZY_STORE") != "1":
         return
@@ -673,30 +781,42 @@ def ensure_blobs(store: Path, paths: Iterable[str], group: str) -> None:
         raise ValueError("lazy store root mismatch")
     requested = sorted(set(paths))
     missing = []
+    expected: dict[str, str] = {}
     for key in requested:
         match = re.fullmatch(r"store/(?:[a-z][a-z0-9_-]*/)?([0-9a-f]{2})/([0-9a-f]{64})(?:\.[a-zA-Z0-9.]+)?", key)
         if not match or not match[2].startswith(match[1]) or (root / key).resolve() != root / key:
             raise ValueError("invalid lazy store content key")
+        expected[key] = match[2]
         if not (root / key).is_file():
             missing.append(key)
-    total = 0
+    cdn_downloaded = cdn_bytes = hdd_downloaded = hdd_bytes = 0
     if missing:
-        args = argparse.Namespace(host=os.environ["MOENOTES_ASSET_DEPLOY_HOST"], user="moenotes-assets-deploy",
-                                  identity=Path(os.environ["MOENOTES_LAZY_KEY"]), port=22,
-                                  known_hosts=Path(os.environ["MOENOTES_LAZY_HOSTS"]))
-        print(f"[store-cache] source=historical-body group={group} reason=consumer-requires-bytes requested={len(requested)} missing={len(missing)}", file=sys.stderr, flush=True)
-        _pull_exact_files(root, args, _ssh_cmd(args), missing, compress=False)
-        for key in missing:
-            path = root / key
-            if not path.is_file() or path.resolve() != path:
-                raise RuntimeError("missing requested store object")
-            with path.open("rb") as stream:
-                if hashlib.file_digest(stream, "sha256").hexdigest() != path.name.split(".")[0]:
-                    raise RuntimeError("downloaded store object digest mismatch")
-            total += path.stat().st_size
+        cdn_base = _public_cdn_base()
+        cdn_hits = (_fetch_public_blobs(root, missing, expected, cdn_base, public_urls)
+                    if cdn_base else {})
+        for key, size in cdn_hits.items():
+            cdn_downloaded += 1
+            cdn_bytes += size
+        remaining = [key for key in missing if key not in cdn_hits]
+        if remaining:
+            args = argparse.Namespace(host=os.environ["MOENOTES_ASSET_DEPLOY_HOST"], user="moenotes-assets-deploy",
+                                      identity=Path(os.environ["MOENOTES_LAZY_KEY"]), port=22,
+                                      known_hosts=Path(os.environ["MOENOTES_LAZY_HOSTS"]))
+            print(f"[store-cache] source=historical-body group={group} reason=consumer-requires-bytes requested={len(requested)} missing={len(missing)}", file=sys.stderr, flush=True)
+            _pull_exact_files(root, args, _ssh_cmd(args), remaining, compress=False)
+            for key in remaining:
+                path = root / key
+                if not path.is_file() or path.resolve() != path:
+                    raise RuntimeError("missing requested store object")
+                with path.open("rb") as stream:
+                    if hashlib.file_digest(stream, "sha256").hexdigest() != expected[key]:
+                        raise RuntimeError("downloaded store object digest mismatch")
+                hdd_downloaded += 1
+                hdd_bytes += path.stat().st_size
         tracker = _tracker_file(root, ".synced-store-blobs.txt")
         _write_tracker(tracker, _read_tracker(tracker) | set(missing))
-    print(f"[store-cache] source=historical-body group={group} local={len(requested)-len(missing)} requested={len(requested)} downloaded={len(missing)} bytes={total} "
+    print(f"[store-cache] source=historical-body group={group} local={len(requested)-len(missing)} requested={len(requested)} downloaded={len(missing)} bytes={cdn_bytes + hdd_bytes} "
+          f"cdn_downloaded={cdn_downloaded} cdn_bytes={cdn_bytes} hdd_downloaded={hdd_downloaded} hdd_bytes={hdd_bytes} "
           f"elapsed_s={time.monotonic() - started:.2f}", file=sys.stderr, flush=True)
 
 
@@ -746,6 +866,7 @@ def pull_meta(args: argparse.Namespace) -> None:
     meta_cmd = [
         "rsync",
         "-rltOz",
+        "--timeout=180",
         "--partial",
         "--info=stats2",
         *_pull_rsarg(),
@@ -825,6 +946,7 @@ def push(args: argparse.Namespace) -> None:
                     blob_cmd = [
                         "rsync",
                         "-rltO",
+                        "--timeout=180",
                         "--partial",
                         "--ignore-existing",
                         "--info=stats2",
@@ -844,6 +966,7 @@ def push(args: argparse.Namespace) -> None:
             immutable_cmd = [
                 "rsync",
                 "-rltO",
+                "--timeout=180",
                 "--partial",
                 "--ignore-existing",
                 "--exclude=published/",
@@ -864,6 +987,7 @@ def push(args: argparse.Namespace) -> None:
         immutable_cmd = [
             "rsync",
             "-rltO",
+            "--timeout=180",
             "--partial",
             "--ignore-existing",
             "--exclude=published/",
@@ -885,6 +1009,7 @@ def push(args: argparse.Namespace) -> None:
         fp_cmd = [
             "rsync",
             "-rltO",
+            "--timeout=180",
             "--checksum",
             "--include=player-build-fingerprint.json",
             "--exclude=*",
@@ -913,6 +1038,7 @@ def push(args: argparse.Namespace) -> None:
                     versions_cmd = [
                         "rsync",
                         "-rltOz",
+                        "--timeout=180",
                         "--partial",
                         "--ignore-existing",
                         "--info=stats2",
@@ -932,6 +1058,7 @@ def push(args: argparse.Namespace) -> None:
             versions_cmd = [
                 "rsync",
                 "-rltOz",
+                "--timeout=180",
                 "--partial",
                 "--ignore-existing",
                 "--include=*/",
@@ -956,6 +1083,7 @@ def push(args: argparse.Namespace) -> None:
         ptr_cmd = [
             "rsync",
             "-rltOz",
+            "--timeout=180",
             "--checksum",
             "--include=*/",
             "--include=*/current.json",

@@ -339,6 +339,24 @@ class SongsPagePatchTests(unittest.TestCase):
             with self.assertRaises(production_player.PlayerBuildError):
                 production_player._patch_songs_page(Path(temp) / "does-not-exist.js")
 
+    def test_songs_site_patch_matches_versions_and_current_deploy_paths(self):
+        import re
+        match = re.search(r"\(/(.*?)/\.test\(location\.pathname\)", production_player._SONGS_SITE_PATCH)
+        self.assertIsNotNone(match)
+        pattern = re.compile(match.group(1).replace("\\/", "/"))
+        for path in (
+            "/versions/deadbeef/songs/",
+            "/versions/deadbeef/songs/songs.js",
+            "/moenotes-assets/current/songs/",
+            "/moenotes-assets/current/songs/songs.js",
+            "/current/songs/",
+        ):
+            with self.subTest(path=path):
+                self.assertIsNotNone(pattern.search(path))
+        for path in ("/songs/", "/songs/songs.js", "/current/songs-other/", "/currentmusic/songs/"):
+            with self.subTest(path=path):
+                self.assertIsNone(pattern.search(path))
+
     def test_companions_song_closure_and_url_policy_pass_on_patched_real_songs_js(self):
         self.assertTrue(REAL_UPSTREAM_SONGS_JS.is_file(), "Real upstream songs.js fixture is required")
         with tempfile.TemporaryDirectory() as temp:
@@ -448,6 +466,7 @@ const evalSite = (href, pathname, search) => {
 };
 const siteChecks = {
   versionsDefault: evalSite("https://cdn.invalid/versions/deadbeef/songs/", "/versions/deadbeef/songs/", ""),
+  currentDefault: evalSite("https://cdn.invalid/moenotes-assets/current/songs/", "/moenotes-assets/current/songs/", ""),
   nonVersionsDefault: evalSite("https://cdn.invalid/songs/", "/songs/", ""),
   explicitQuery: evalSite("https://cdn.invalid/versions/deadbeef/songs/", "/versions/deadbeef/songs/", "?site=https://cdn.invalid/custom-root/"),
 };
@@ -477,6 +496,7 @@ fs.writeFileSync(`${rootDir}/js_out.json`, JSON.stringify({ view, viewNoReplay, 
             self.assertNotIn("replay", js_out["viewNoReplay"])
             self.assertEqual(js_out["siteChecks"], {
                 "versionsDefault": "https://cdn.invalid/versions/deadbeef/music/zh-cn/",
+                "currentDefault": "https://cdn.invalid/moenotes-assets/current/music/zh-cn/",
                 "nonVersionsDefault": "https://cdn.invalid/music-data/",
                 "explicitQuery": "https://cdn.invalid/custom-root/",
             })
