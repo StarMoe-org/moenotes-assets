@@ -628,25 +628,27 @@ def _push_state_archive(store: Path, args: argparse.Namespace, ssh: str) -> None
                 _unpack_state_archive(store, remote_arc, remote_sha, remote_size)
         elif last_sha:
             raise RuntimeError("state archive pointer disappeared after pull")
-        archive_local = tmp_dir / "state-archive.tar.gz"
+        # Single writer: preserve the previous slot if interrupted before pointer rename.
+        next_slot = _ARCHIVE_ALT_REL if slot == _ARCHIVE_REL else _ARCHIVE_REL
+        archive_local = tmp_dir / next_slot
         sha, size = _build_state_archive(store, archive_local)
         if remote_sha == sha and remote_size == size:
             _write_last_archive_sha(store, sha)
             print("[store-cache] state archive unchanged; skipping upload", file=sys.stderr, flush=True)
             return
-        ptr_local = tmp_dir / "state-archive.json"
-        # Single writer: preserve the previous slot if interrupted before pointer rename.
-        next_slot = _ARCHIVE_ALT_REL if slot == _ARCHIVE_REL else _ARCHIVE_REL
+        ptr_local = tmp_dir / _ARCHIVE_PTR_REL
         ptr_local.write_text(json.dumps({"sha256": sha, "bytes": size, "file": next_slot}, sort_keys=True) + "\n", encoding="utf-8")
         # Upload archive first, then pointer so readers never see a pointer without its archive bytes.
+        # Target the store-cache root directory (./) rather than an existing single-file destination:
+        # rsync 3.5+'s rrsync inode-pins existing file targets to /proc/self/fd/N, which cannot be unlinked.
         arc_cmd = [
             "rsync", "-rltO", "--timeout=180", "-I", "-W", *_push_rsarg(), "-e", ssh,
-            str(archive_local), _remote_target(args, next_slot),
+            str(archive_local), _remote_target(args, "./"),
         ]
         _run(arc_cmd)
         ptr_cmd = [
             "rsync", "-rltO", "--timeout=180", "-I", *_push_rsarg(), "-e", ssh,
-            str(ptr_local), _remote_target(args, _ARCHIVE_PTR_REL),
+            str(ptr_local), _remote_target(args, "./"),
         ]
         _run(ptr_cmd)
         _write_last_archive_sha(store, sha)

@@ -221,6 +221,8 @@ class StoreCacheRecognitionTests(unittest.TestCase):
                         t.parent.mkdir(parents=True, exist_ok=True)
                         shutil.copyfile(item, t)
             elif src.is_file():
+                if dst_rel.endswith("/") or target.is_dir():
+                    target = target / src.name
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(src, target)
 
@@ -386,8 +388,10 @@ class StoreCacheRecognitionTests(unittest.TestCase):
             store_cache._push_state_archive(self.root, args, "ssh")
         self.assertEqual(len(runs), 2)
         arc_cmd, ptr_cmd = runs
-        self.assertTrue(arc_cmd[-1].endswith("state-archive-next.tar.gz"))
-        self.assertTrue(ptr_cmd[-1].endswith("state-archive.json"))
+        self.assertTrue(arc_cmd[-2].endswith("state-archive-next.tar.gz"))
+        self.assertTrue(ptr_cmd[-2].endswith("state-archive.json"))
+        self.assertTrue(arc_cmd[-1].endswith(":./"))
+        self.assertTrue(ptr_cmd[-1].endswith(":./"))
         for command in runs:
             self.assertIn("-rltO", command)
             self.assertNotIn("--partial", command)
@@ -533,7 +537,7 @@ class StoreCacheRecognitionTests(unittest.TestCase):
 
             def fake_run(command):
                 commands.append(command)
-                if command[-1].endswith("state-archive.json"):
+                if command[-2].endswith("state-archive.json") and command[-1].endswith(":./"):
                     shutil.copyfile(command[-2], remote_pointer)
                 for item in command:
                     if item.startswith("--files-from="):
