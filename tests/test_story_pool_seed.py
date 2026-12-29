@@ -443,6 +443,10 @@ class PoolPushRsyncCmdTests(unittest.TestCase):
         self.assertIn("BatchMode=yes", ssh_str)
         self.assertIn("IdentitiesOnly=yes", ssh_str)
         self.assertIn("StrictHostKeyChecking=yes", ssh_str)
+        self.assertIn("ConnectTimeout=30", ssh_str)
+        self.assertIn("ServerAliveInterval=30", ssh_str)
+        self.assertIn("ServerAliveCountMax=6", ssh_str)
+        self.assertIn("--timeout=180", cmd)
         self.assertIn("UserKnownHostsFile=/secrets/known_hosts", ssh_str)
         self.assertIn("GlobalKnownHostsFile=/dev/null", ssh_str)
         self.assertIn("/secrets/deploy.key", ssh_str)
@@ -464,6 +468,7 @@ class PoolPushRsyncCmdTests(unittest.TestCase):
             self.assertNotIn("--ignore-existing", cmd)
         for one in all_cmds:
             self.assertIn("--rsync-path=pool-push", one)
+            self.assertIn("--timeout=180", one)
             self.assertFalse(any(arg.startswith("--delete") for arg in one))
             self.assertTrue(one[-1].endswith(":./story-pool/" + one[-1].split(":./story-pool/")[1]))
 
@@ -471,10 +476,15 @@ class PoolPushRsyncCmdTests(unittest.TestCase):
             Path("/srv/pool"), host="109.110.170.39", identity="key", known_hosts="kh",
         )
         self.assertIn("--rsync-path=pool-pull", pull)
+        self.assertIn("--timeout=180", pull)
         self.assertIn("--exclude=/story-pool/assets/", pull)
         self.assertIn("--exclude=/story-pool/packs/", pull)
         self.assertIn("moenotes-assets-deploy@109.110.170.39:./story-pool", pull)
         self.assertNotIn("--rsync-path=pool-push", pull)
+        pull_ssh = pull[pull.index("-e") + 1]
+        self.assertIn("ConnectTimeout=30", pull_ssh)
+        self.assertIn("ServerAliveInterval=30", pull_ssh)
+        self.assertIn("ServerAliveCountMax=6", pull_ssh)
 
         with self.assertRaises(Exception):
             build_pool_push_rsync_cmd(Path("/srv/pool"), "../escape", host="109.110.170.39")
@@ -657,8 +667,7 @@ class StoryPoolExitAndScopeTests(unittest.TestCase):
             with mock.patch("updater.source.open_source", fake_opener), \
                     mock.patch("updater.story_pool_producer.produce_story_pool", return_value=dict(fake_summary)) as produce, \
                     mock.patch("updater.story_pool_producer.sync_public_story_meta", return_value={}) as sync_meta, \
-                    mock.patch("updater.story_pool_producer.build_pool_push_rsync_commands", return_value=[["rsync", str(base), "dest"]]), \
-                    mock.patch("updater.story_pool_producer.subprocess.run") as run, \
+                    mock.patch("updater.story_pool_producer.push_story_pool", return_value={"commands": 1}) as push, \
                     redirect_stdout(out):
                 rc = story_pool_producer_main([
                     "--pool-dir", str(base / "pool"), "--from-release", "--regions", "jp",
@@ -669,7 +678,7 @@ class StoryPoolExitAndScopeTests(unittest.TestCase):
             self.assertTrue(build_kwargs["isolate_story_errors"])
             self.assertTrue(produce.called)
             self.assertTrue(sync_meta.called)
-            self.assertTrue(run.called)
+            self.assertTrue(push.called)
             summary = json.loads(out.getvalue())
             self.assertEqual(summary["failed"], 1)
             self.assertEqual(len(summary["failures"]), 1)
@@ -711,16 +720,26 @@ class StoryPoolExitAndScopeTests(unittest.TestCase):
     def test_pool_push_skips_absent_subdirs(self):
         with tempfile.TemporaryDirectory() as tmp:
             pool_dir = Path(tmp)
-            (pool_dir / "story-pool" / "internal").mkdir(parents=True)
-            (pool_dir / "story-pool").mkdir(parents=True, exist_ok=True)
-            with mock.patch("updater.story_pool.subprocess.run") as run:
+            internal = pool_dir / "story-pool" / "internal"
+            internal.mkdir(parents=True)
+            (internal / "pool-ready-tw.json").write_text("{}", encoding="utf-8")
+            captured: list[list[str]] = []
+
+            def fake_run(command, check=False):
+                files_arg = next(arg for arg in command if arg.startswith("--files-from="))
+                captured.append(Path(files_arg.split("=", 1)[1]).read_text(encoding="utf-8").splitlines())
+                return mock.Mock(returncode=0)
+
+            with mock.patch("updater.story_pool.subprocess.run", side_effect=fake_run) as run:
                 rc = story_pool_main([
                     "push", "--pool-dir", str(pool_dir), "--host", "109.110.170.39",
                     "--identity", "key", "--known-hosts", "kh",
                 ])
             self.assertEqual(rc, 0)
             self.assertEqual(run.call_count, 1)
-            self.assertTrue(run.call_args[0][0][-1].endswith(":./story-pool/internal/"))
+            self.assertTrue(run.call_args[0][0][-1].endswith(":./"))
+            self.assertTrue(any(arg.startswith("--files-from=") for arg in run.call_args[0][0]))
+            self.assertEqual(captured, [["story-pool/internal/pool-ready-tw.json"]])
 
             # Completely empty pool dir pushes nothing and succeeds without rsync code 23.
             with mock.patch("updater.story_pool.subprocess.run") as run:

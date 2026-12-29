@@ -15,6 +15,7 @@ No S3 / object storage SDK: synchronization uses rsync over SSH (``pool-push`` /
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 import gzip
 import hashlib
 import json
@@ -23,10 +24,11 @@ from pathlib import Path, PurePosixPath
 import re
 import shlex
 import subprocess
+import sys
 import tempfile
 import threading
 import time
-from typing import Any, Callable, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping, TextIO
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -43,9 +45,20 @@ LANG_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 BLOAT_STORY_JSON_RE = re.compile(r"^story/\d+\.json$")
 
 DEFAULT_POOL_USER = "moenotes-assets-deploy"
-POOL_PUSH_SUBDIRS = (
-    "story-pool/assets/", "story-pool/packs/", "story-pool/models/", "story-pool/meta/", "story-pool/internal/",
-)
+# Push order matters: immutable content-addressed blobs/packs must land before mutable metadata.
+POOL_PUSH_IMMUTABLE_SUBDIRS = ("story-pool/assets/", "story-pool/packs/")
+POOL_PUSH_MUTABLE_SUBDIRS = ("story-pool/models/", "story-pool/meta/", "story-pool/internal/")
+POOL_PUSH_SUBDIRS = POOL_PUSH_IMMUTABLE_SUBDIRS + POOL_PUSH_MUTABLE_SUBDIRS
+# Snapshot of mutable files known to match the remote pool, written after pull-meta/push.
+# Lives in pool_dir (outside story-pool/) so it is never uploaded by the pool-push rsync gate.
+POOL_PULLED_DIGESTS_NAME = ".pool-pulled-digests.json"
+# Tracks immutable assets/packs already uploaded so a no-op re-push skips them without reading files.
+POOL_PUSHED_IMMUTABLE_NAME = ".pool-pushed-immutable.json"
+_POOL_PUSH_REL_PATH_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
+_POOL_PUSH_TOP_DIRS = frozenset(subdir.split("/")[1] for subdir in POOL_PUSH_SUBDIRS)
+_POOL_MUTABLE_TOP_DIRS = frozenset(subdir.split("/")[1] for subdir in POOL_PUSH_MUTABLE_SUBDIRS)
+_POOL_IMMUTABLE_TOP_DIRS = frozenset(subdir.split("/")[1] for subdir in POOL_PUSH_IMMUTABLE_SUBDIRS)
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 DEFAULT_POOL_PORT = 22
 POOL_RRSYNC_GATE = "pool-push"
 POOL_RRSYNC_PULL_GATE = "pool-pull"
@@ -270,9 +283,12 @@ def atomic_write_bytes(path: Path, data: bytes) -> None:
         raise
 
 
+def _json_bytes(value: Any) -> bytes:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
 def atomic_write_json(path: Path, value: Any) -> None:
-    payload = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    atomic_write_bytes(path, payload)
+    atomic_write_bytes(path, _json_bytes(value))
 
 
 def _default_http_get(url: str, timeout: float) -> bytes:
@@ -691,6 +707,9 @@ def _ssh_transport_parts(
         "-o", "BatchMode=yes",
         "-o", "IdentitiesOnly=yes",
         "-o", "StrictHostKeyChecking=yes",
+        "-o", "ConnectTimeout=30",
+        "-o", "ServerAliveInterval=30",
+        "-o", "ServerAliveCountMax=6",
     ]
     if identity is not None:
         parts += ["-i", str(identity)]
@@ -739,7 +758,7 @@ def build_pool_push_rsync_cmd(
 
     ssh_parts = _ssh_transport_parts(identity, known_hosts, port, extra_ssh_options)
     local_dir = Path(pool_dir) / Path(normalized)
-    flags = ["-rltp", "-z", "--partial", "--info=stats2"]
+    flags = ["-rltp", "-z", "--timeout=180", "--partial", "--info=stats2"]
     if normalized in ("story-pool/assets/", "story-pool/packs/"):
         flags.append("--ignore-existing")
     local_source = str(local_dir.resolve()).replace("\\", "/").rstrip("/") + "/"
@@ -774,6 +793,306 @@ def build_pool_push_rsync_commands(
     ]
 
 
+def validate_pool_push_rel_path(rel_path: str) -> str:
+    """Validate one `--files-from` entry relative to `pool_dir` (must stay under allowed pool subdirs)."""
+    if not isinstance(rel_path, str) or not rel_path:
+        raise StoryPoolError(f"invalid pool push path: {rel_path!r}")
+    if "\\" in rel_path or "\x00" in rel_path:
+        raise StoryPoolError(f"unsafe pool push path: {rel_path!r}")
+    if rel_path.startswith("/"):
+        raise StoryPoolError(f"absolute pool push path is forbidden: {rel_path!r}")
+    if not _POOL_PUSH_REL_PATH_RE.fullmatch(rel_path):
+        raise StoryPoolError(f"invalid characters in pool push path: {rel_path!r}")
+    parts = rel_path.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise StoryPoolError(f"unsafe pool push path: {rel_path!r}")
+    if len(parts) < 3 or parts[0] != "story-pool" or parts[1] not in _POOL_PUSH_TOP_DIRS:
+        raise StoryPoolError(f"pool push path escapes allowed story-pool subdirs: {rel_path!r}")
+    return rel_path
+
+
+def write_pool_push_files_from(files_from_path: str | Path, rel_paths: Iterable[str]) -> int:
+    """Validate and atomically write an rsync `--files-from` list relative to `pool_dir`."""
+    cleaned = sorted({validate_pool_push_rel_path(path) for path in rel_paths})
+    payload = ("\n".join(cleaned) + "\n").encode("utf-8") if cleaned else b""
+    atomic_write_bytes(Path(files_from_path), payload)
+    return len(cleaned)
+
+
+def _validate_files_from_list(files_from_path: str | Path) -> list[str]:
+    list_path = Path(files_from_path)
+    try:
+        raw = list_path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        # Pure command builders may be used with not-yet-materialized list paths; callers that write
+        # lists go through write_pool_push_files_from(), which always validates every entry first.
+        return []
+    except (OSError, UnicodeDecodeError) as error:
+        raise StoryPoolError(f"cannot read pool push files-from list {list_path}: {error}") from error
+    lines = raw.splitlines()
+    for line in lines:
+        validate_pool_push_rel_path(line)
+    return lines
+
+
+def build_pool_push_files_from_cmd(
+    pool_dir: str | Path,
+    files_from_path: str | Path,
+    host: str | None = None,
+    *,
+    user: str = DEFAULT_POOL_USER,
+    identity: str | Path | None = None,
+    known_hosts: str | Path | None = None,
+    port: int = DEFAULT_POOL_PORT,
+    extra_ssh_options: Iterable[str] = (),
+    ignore_existing: bool = False,
+) -> list[str]:
+    """Build one precise `--files-from` push command through the `pool-push` forced-command gate.
+
+    Paths are relative to `pool_dir` and map to remote `./` (the `pool-push` rrsync root), so rsync never
+    scans the remote `story-pool/assets/` directory. Never passes `--delete`.
+    """
+    if host is None:
+        host = os.environ.get("MOENOTES_ASSET_DEPLOY_HOST", "moenotes-assets-pool")
+    if not isinstance(host, str) or not host or any(ch in host for ch in " \t\r\n"):
+        raise StoryPoolError(f"invalid pool push host: {host!r}")
+    if not isinstance(user, str) or not user or any(ch in user for ch in " \t\r\n@"):
+        raise StoryPoolError(f"invalid pool push user: {user!r}")
+    _validate_files_from_list(files_from_path)
+    ssh_parts = _ssh_transport_parts(identity, known_hosts, port, extra_ssh_options)
+    flags = ["-rltp", "-z", "--timeout=180", "--partial"]
+    if ignore_existing:
+        flags.append("--ignore-existing")
+    list_arg = str(Path(files_from_path).resolve()).replace("\\", "/")
+    flags += [
+        "--info=stats2",
+        "--rsync-path=" + POOL_RRSYNC_GATE,
+        f"--files-from={list_arg}",
+        "-e",
+        " ".join(shlex.quote(part) for part in ssh_parts),
+    ]
+    local_source = str(Path(pool_dir).resolve()).replace("\\", "/").rstrip("/") + "/"
+    return ["rsync", *flags, local_source, f"{user}@{host}:./"]
+
+
+@dataclass(frozen=True)
+class PoolPushStage:
+    """One ordered `--files-from` push stage produced by `plan_pool_push`."""
+
+    subdir: str
+    stage: str
+    files: tuple[str, ...]
+    ignore_existing: bool
+    skip_reason: str | None = None
+
+    @property
+    def skipped(self) -> bool:
+        return self.skip_reason is not None
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _pool_rel_files(root: Path, subdir: str) -> list[str]:
+    base = root / subdir
+    if not base.is_dir():
+        return []
+    files = [
+        path.relative_to(root).as_posix()
+        for path in base.rglob("*")
+        if path.is_file() and not path.is_symlink()
+    ]
+    return sorted(files)
+
+
+def pulled_digests_path(pool_dir: str | Path) -> Path:
+    return Path(pool_dir) / POOL_PULLED_DIGESTS_NAME
+
+
+def scan_pool_digests(pool_dir: str | Path) -> dict[str, str]:
+    """SHA-256 map of local mutable pool files keyed by pool_dir-relative POSIX path."""
+    root = Path(pool_dir)
+    digests: dict[str, str] = {}
+    for subdir in POOL_PUSH_MUTABLE_SUBDIRS:
+        for rel in _pool_rel_files(root, subdir):
+            validate_pool_push_rel_path(rel)
+            digests[rel] = _sha256_file(root / rel)
+    return digests
+
+
+def load_pulled_digests(pool_dir: str | Path) -> dict[str, str] | None:
+    """Load `.pool-pulled-digests.json`; returns None when absent/invalid so callers fail safe."""
+    path = pulled_digests_path(pool_dir)
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(doc, dict):
+        return None
+    digests: dict[str, str] = {}
+    try:
+        for key, value in doc.items():
+            if not isinstance(key, str) or not isinstance(value, str) or not _SHA256_HEX_RE.fullmatch(value):
+                return None
+            rel = key if key.startswith("story-pool/") else f"story-pool/{key}"
+            validate_pool_push_rel_path(rel)
+            if rel.split("/")[1] not in _POOL_MUTABLE_TOP_DIRS:
+                return None
+            digests[rel] = value
+    except StoryPoolError:
+        return None
+    return digests
+
+
+def write_pulled_digests_snapshot(pool_dir: str | Path) -> dict[str, str]:
+    """Atomically record local mutable pool file digests as the pulled/pushed baseline."""
+    digests = scan_pool_digests(pool_dir)
+    _write_bytes_if_changed(pulled_digests_path(pool_dir), _json_bytes(digests))
+    return digests
+
+
+def pushed_immutable_path(pool_dir: str | Path) -> Path:
+    return Path(pool_dir) / POOL_PUSHED_IMMUTABLE_NAME
+
+
+def load_pushed_immutable(pool_dir: str | Path) -> dict[str, int] | None:
+    """Load immutable files already pushed (pool_dir-relative path -> byte size); None if absent/invalid."""
+    path = pushed_immutable_path(pool_dir)
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(doc, dict):
+        return None
+    sizes: dict[str, int] = {}
+    try:
+        for key, value in doc.items():
+            if not isinstance(key, str) or type(value) is not int or value < 0:
+                return None
+            validate_pool_push_rel_path(key)
+            if key.split("/")[1] not in _POOL_IMMUTABLE_TOP_DIRS:
+                return None
+            sizes[key] = value
+    except StoryPoolError:
+        return None
+    return sizes
+
+
+def write_pushed_immutable_snapshot(pool_dir: str | Path) -> dict[str, int]:
+    """Atomically record local immutable assets/packs as uploaded."""
+    root = Path(pool_dir)
+    sizes: dict[str, int] = {}
+    for subdir in POOL_PUSH_IMMUTABLE_SUBDIRS:
+        for rel in _pool_rel_files(root, subdir):
+            try:
+                sizes[rel] = (root / rel).stat().st_size
+            except OSError:
+                continue
+    _write_bytes_if_changed(pushed_immutable_path(root), _json_bytes(dict(sorted(sizes.items()))))
+    return sizes
+
+
+def plan_pool_push(pool_dir: str | Path) -> list[PoolPushStage]:
+    """Plan ordered `--files-from` push stages without scanning remote directories.
+
+    Immutable `assets/`/`packs/` list local files not yet recorded in `.pool-pushed-immutable.json`
+    (incremental runners only have newly produced files locally because pull-meta excludes both)
+    and always use `--ignore-existing`. Mutable `models/`/`meta/`/`internal/` diff content SHA-256
+    against `.pool-pulled-digests.json` when present so unchanged stages are skipped entirely;
+    without a snapshot all local files are pushed.
+    """
+    root = Path(pool_dir)
+    snapshot = load_pulled_digests(root)
+    pushed_immutable = load_pushed_immutable(root) or {}
+    stages: list[PoolPushStage] = []
+    for subdir in POOL_PUSH_SUBDIRS:
+        stage_name = subdir.strip("/").rsplit("/", 1)[-1]
+        ignore_existing = subdir in POOL_PUSH_IMMUTABLE_SUBDIRS
+        local_files = _pool_rel_files(root, subdir)
+        if ignore_existing:
+            pending: list[str] = []
+            for rel in local_files:
+                try:
+                    size = (root / rel).stat().st_size
+                except OSError:
+                    continue
+                if pushed_immutable.get(rel) != size:
+                    pending.append(rel)
+            if not pending:
+                stages.append(
+                    PoolPushStage(subdir, stage_name, (), True, "unchanged" if local_files else "empty")
+                )
+            else:
+                stages.append(PoolPushStage(subdir, stage_name, tuple(pending), True, None))
+            continue
+        if snapshot is None:
+            if not local_files:
+                stages.append(PoolPushStage(subdir, stage_name, (), False, "empty"))
+            else:
+                stages.append(PoolPushStage(subdir, stage_name, tuple(local_files), False, None))
+            continue
+        changed = tuple(rel for rel in local_files if snapshot.get(rel) != _sha256_file(root / rel))
+        if not changed:
+            stages.append(PoolPushStage(subdir, stage_name, (), False, "unchanged"))
+        else:
+            stages.append(PoolPushStage(subdir, stage_name, changed, False, None))
+    return stages
+
+
+def push_story_pool(
+    pool_dir: str | Path,
+    *,
+    host: str | None = None,
+    user: str = DEFAULT_POOL_USER,
+    identity: str | Path | None = None,
+    known_hosts: str | Path | None = None,
+    port: int = DEFAULT_POOL_PORT,
+    extra_ssh_options: Iterable[str] = (),
+    log_stream: TextIO | None = None,
+) -> dict[str, Any]:
+    """Incrementally push the pool via `--files-from` lists and refresh the digest snapshot."""
+    log = log_stream if log_stream is not None else sys.stderr
+    root = Path(pool_dir)
+    extra_options = tuple(extra_ssh_options)
+    stages_summary: list[dict[str, Any]] = []
+    command_count = 0
+    files_pushed = 0
+    with tempfile.TemporaryDirectory(prefix="pool-push-lists-") as tmp_dir:
+        for plan in plan_pool_push(root):
+            if plan.skipped:
+                if plan.skip_reason == "unchanged":
+                    print(f"[story-pool] push stage={plan.stage} unchanged; skipping", file=log)
+                else:
+                    print(f"[story-pool] push stage={plan.stage} empty; skipping", file=log)
+                stages_summary.append(
+                    {"stage": plan.stage, "files": 0, "skipped": True, "reason": plan.skip_reason}
+                )
+                continue
+            list_path = Path(tmp_dir) / f"{plan.stage}.files-from"
+            write_pool_push_files_from(list_path, plan.files)
+            command = build_pool_push_files_from_cmd(
+                root, list_path, host=host, user=user, identity=identity,
+                known_hosts=known_hosts, port=port, extra_ssh_options=extra_options,
+                ignore_existing=plan.ignore_existing,
+            )
+            print(f"[story-pool] push stage={plan.stage} files={len(plan.files)}", file=log, flush=True)
+            subprocess.run(command, check=True)
+            command_count += 1
+            files_pushed += len(plan.files)
+            stages_summary.append(
+                {"stage": plan.stage, "files": len(plan.files), "skipped": False, "reason": None}
+            )
+    if root.is_dir():
+        write_pulled_digests_snapshot(root)
+        write_pushed_immutable_snapshot(root)
+    return {"stages": stages_summary, "commands": command_count, "filesPushed": files_pushed}
+
+
 def _write_bytes_if_changed(path: Path, data: bytes) -> bool:
     try:
         if path.is_file() and not path.is_symlink() and path.read_bytes() == data:
@@ -782,6 +1101,25 @@ def _write_bytes_if_changed(path: Path, data: bytes) -> bool:
         pass
     atomic_write_bytes(path, data)
     return True
+
+
+def write_adv_field_map_if_changed(
+    pool_dir: str | Path,
+    field_map: Mapping[str, Any],
+    *,
+    publish_public_meta: bool = True,
+) -> bool:
+    """Write `internal/adv-field-map.json` (+ public mirror) only when its bytes actually changed."""
+    from updater.story_assembly import ADV_FIELD_MAP_FORMAT
+
+    if not isinstance(field_map, Mapping) or field_map.get("format") != ADV_FIELD_MAP_FORMAT:
+        raise StoryPoolError("refusing to write adv-field-map with wrong format")
+    payload = _json_bytes(field_map)
+    pool_root = Path(pool_dir) / "story-pool"
+    changed = _write_bytes_if_changed(pool_root / "internal" / "adv-field-map.json", payload)
+    if publish_public_meta:
+        changed = _write_bytes_if_changed(pool_root / "meta" / "adv-field-map.json", payload) or changed
+    return changed
 
 
 def sync_public_story_meta(
@@ -846,7 +1184,7 @@ def sync_public_story_meta(
         from updater.story_assembly import build_adv_field_map
 
         field_map = build_adv_field_map(adv_story_cs)
-        atomic_write_json(meta / "adv-field-map.json", field_map)
+        _write_bytes_if_changed(meta / "adv-field-map.json", _json_bytes(field_map))
         field_map_written = True
     else:
         internal_field_map = internal / "adv-field-map.json"
@@ -884,7 +1222,7 @@ def build_pool_pull_rsync_cmd(
     local_root.mkdir(parents=True, exist_ok=True)
     cmd = [
         "rsync",
-        "-rltpz", "--partial", "--info=stats2",
+        "-rltpz", "--timeout=180", "--partial", "--info=stats2",
     ]
     if exclude_assets:
         cmd += ["--exclude=/story-pool/assets/"]
@@ -935,22 +1273,18 @@ def main(argv: list[str] | None = None) -> int:
     if not host:
         raise SystemExit("--host (or MOENOTES_ASSET_DEPLOY_HOST) is required")
     if args.command == "push":
-        # Skip pool subdirs never created locally (e.g. no models/ or assets/) so rsync never fails with code 23.
-        commands = [
-            build_pool_push_rsync_cmd(
-                args.pool_dir, subdir, host=host, user=args.user, identity=args.identity,
-                known_hosts=args.known_hosts, port=args.ssh_port,
-            )
-            for subdir in POOL_PUSH_SUBDIRS
-            if (args.pool_dir / subdir).is_dir()
-        ]
-    else:
-        commands = [build_pool_pull_rsync_cmd(
+        push_story_pool(
             args.pool_dir, host=host, user=args.user, identity=args.identity,
-            known_hosts=args.known_hosts, port=args.ssh_port, exclude_assets=not args.include_assets,
-        )]
-    for command in commands:
-        subprocess.run(command, check=True)
+            known_hosts=args.known_hosts, port=args.ssh_port,
+        )
+        return 0
+    command = build_pool_pull_rsync_cmd(
+        args.pool_dir, host=host, user=args.user, identity=args.identity,
+        known_hosts=args.known_hosts, port=args.ssh_port, exclude_assets=not args.include_assets,
+    )
+    subprocess.run(command, check=True)
+    # Snapshot mutable metadata right after a successful pull so the later push only uploads changes.
+    write_pulled_digests_snapshot(args.pool_dir)
     return 0
 
 

@@ -37,6 +37,7 @@ from updater.story_pool import (  # noqa: E402
     atomic_write_json,
     build_pool_push_rsync_cmd,
     build_pool_push_rsync_commands,
+    push_story_pool,
     sync_public_story_meta,
     validate_region,
 )
@@ -146,16 +147,14 @@ def main(argv: list[str] | None = None) -> int:
         if args.push:
             if not args.host:
                 raise StoryPoolError("--host is required with --push")
-            for command in build_pool_push_rsync_commands(
+            push_story_pool(
                 args.pool_dir,
                 host=args.host,
                 user=args.user,
                 identity=args.identity,
                 known_hosts=args.known_hosts,
                 port=args.ssh_port,
-            ):
-                if Path(command[-2]).is_dir():
-                    subprocess.run(command, check=True)
+            )
         print(json.dumps(summary, ensure_ascii=False))
         return 0 if summary["failed"] == 0 else 1
     except Exception:

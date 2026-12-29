@@ -145,7 +145,7 @@ jobs:
             "$PYTHON" -B -m updater.story_pool sync-meta \
               --pool-dir "$POOL" --adv-story-cs CSharp/AdvStory.cs
           elif [ "$MODE" = "incremental" ]; then
-            echo "=== Pulling lightweight pool metadata via pool-pull (excluding assets/) ==="
+            echo "=== Pulling lightweight pool metadata via pool-pull (excluding assets/; records .pool-pulled-digests.json snapshot) ==="
             "$PYTHON" -B -m updater.story_pool pull-meta \
               --pool-dir "$POOL" --host "$MOENOTES_ASSET_DEPLOY_HOST" \
               --identity "$KEY" --known-hosts "$KNOWN_HOSTS" \
@@ -183,7 +183,7 @@ jobs:
             exit 2
           fi
 
-          echo "=== Pushing story pool via pool-push SSH gate (assets -> models -> meta -> internal) ==="
+          echo "=== Pushing story pool via pool-push SSH gate (assets -> packs -> models -> meta -> internal, --files-from incremental) ==="
           "$PYTHON" -B -m updater.story_pool push \
             --pool-dir "$POOL" --host "$MOENOTES_ASSET_DEPLOY_HOST" \
             --identity "$KEY" --known-hosts "$KNOWN_HOSTS"

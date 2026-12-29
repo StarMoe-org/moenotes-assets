@@ -33,17 +33,17 @@ from updater.story_pool import (  # noqa: E402
     StoryPoolError,
     StoryPoolIngester,
     atomic_write_json,
-    build_pool_push_rsync_commands,
     iter_descriptor_blobs,
+    push_story_pool,
     sanitize_files,
     sync_public_story_meta,
     validate_region,
     verify_overlay_closure,
+    write_adv_field_map_if_changed,
 )
 from updater.story_assembly import (  # noqa: E402
     build_adv_field_map,
     extract_story_media_map_from_pool,
-    write_adv_field_map,
 )
 from updater.story_pack import (  # noqa: E402
     pack_stories_incremental,
@@ -279,7 +279,7 @@ def produce_story_pool(
 
     if publish_public_meta:
         if adv_field_map is not None:
-            write_adv_field_map(pool_dir, adv_field_map, publish_public_meta=True)
+            write_adv_field_map_if_changed(pool_dir, adv_field_map, publish_public_meta=True)
         sync_public_story_meta(pool_dir)
 
     out_summary: dict[str, Any] = {
@@ -527,7 +527,7 @@ def main(argv: list[str] | None = None) -> int:
         field_map = None
         if args.adv_story_cs:
             field_map = build_adv_field_map(args.adv_story_cs)
-            write_adv_field_map(args.pool_dir, field_map)
+            write_adv_field_map_if_changed(args.pool_dir, field_map)
 
         builder_override = None
         if args.build_command:
@@ -587,16 +587,14 @@ def main(argv: list[str] | None = None) -> int:
         if args.push:
             if not args.host:
                 raise StoryPoolError("--host is required with --push")
-            for command in build_pool_push_rsync_commands(
+            push_story_pool(
                 args.pool_dir,
                 host=args.host,
                 user=args.user,
                 identity=args.identity,
                 known_hosts=args.known_hosts,
                 port=args.ssh_port,
-            ):
-                if Path(command[-2]).is_dir():
-                    subprocess.run(command, check=True)
+            )
         print(json.dumps(summary, ensure_ascii=False))
         return 0 if summary["failed"] == 0 else 1
     except Exception:
