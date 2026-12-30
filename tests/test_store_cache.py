@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from deploy import store_cache
-from updater.publication import digest
+from updater.publication import digest, encode
 
 
 def write(root, name, data):
@@ -347,6 +347,35 @@ class StoreCacheRecognitionTests(unittest.TestCase):
         second_sha, second_size = store_cache._build_state_archive(self.root, second)
         self.assertEqual(first.read_bytes(), second.read_bytes())
         self.assertEqual((first_sha, first_size), (second_sha, second_size))
+
+    def test_state_member_regex_covers_updater_state_checkpoints(self):
+        stages = ("asset", "unsupported", "acb", "base", "music", "score", "facts", "deck", "document",
+                  "music-validation", "playeritems", "playerreceipt")
+        sha = "a" * 64
+        for stage in stages:
+            with self.subTest(stage=stage):
+                self.assertRegex(f"state/{stage}/{sha}.json", store_cache._STATE_MEMBER_RE)
+        self.assertRegex("state/player-build-fingerprint.json", store_cache._STATE_MEMBER_RE)
+        for bad in (f"state/unsupported/{'a' * 63}.json", f"state/unsupported/{'A' * 64}.json",
+                    f"state/music_validation/{sha}.json", f"state/unsupported/sub/{sha}.json",
+                    "state/unsupported/player-build-fingerprint.json", f"store/unsupported/{sha}.json",
+                    "state/player-build-fingerprint.json.bak", f"state/../unsupported/{sha}.json"):
+            with self.subTest(bad=bad):
+                self.assertIsNone(store_cache._STATE_MEMBER_RE.match(bad))
+
+    def test_unsupported_checkpoint_survives_state_archive_roundtrip(self):
+        identity = "d" * 64
+        record = {"key": "Text/unsupported", "identity": identity, "converter": "text",
+                  "profile": "text-profile", "dependencies": ["e" * 64], "reason": "unsupported_input"}
+        payload = encode({"record": record, "sha256": digest(encode(record))})
+        write(self.root, f"state/unsupported/{identity}.json", payload)
+        base = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        archive = base / "state-archive.tar.gz"
+        sha, size = store_cache._build_state_archive(self.root, archive)
+        dest = base / "dest-store"
+        dest.mkdir()
+        self.assertEqual(store_cache._unpack_state_archive(dest, archive, sha, size), 1)
+        self.assertEqual((dest / "state" / "unsupported" / f"{identity}.json").read_bytes(), payload)
 
     def test_push_state_archive_skips_unchanged_download_and_upload(self):
         write(self.root, f"state/asset/{'a' * 64}.json", b'{"identity":"' + b"a" * 64 + b'"}')

@@ -1,3 +1,4 @@
+import json
 import re
 import time
 from collections import Counter, defaultdict
@@ -6,7 +7,7 @@ from pathlib import PurePosixPath
 
 from .diagnostics import emit
 from .pipeline import SOURCES, Pipeline, check_file, check_inputs
-from .publication import IntegrityError, Snapshot, checked_hash
+from .publication import IntegrityError, Snapshot, checked_hash, digest, encode
 from .source import CATALOG_BATCH_SIZE, SourceError
 
 
@@ -323,6 +324,7 @@ class CatalogAssetUpdater(AssetUpdater):
     def __init__(self, store, *, verify=False, skip_stories=False):
         super().__init__(store, [], verify=verify)
         self.skip_stories = skip_stories
+        self.unsupported = {}
         self.metrics.update(catalog_keys=0, catalog_assets=0, catalog_delegated_jackets=0,
                            catalog_delegated_scores=0, catalog_skipped=0, catalog_batches=0)
 
@@ -365,39 +367,84 @@ class CatalogAssetUpdater(AssetUpdater):
         if not skip_stories and inventory["skipped"].get(_STORY_DEFERRED):
             raise IntegrityError("Unexpected story deferral in full catalog plan")
 
+    @staticmethod
+    def unsupported_record(item, converter, identity):
+        return dict(key=item["key"], identity=identity, converter=converter, profile=item["profile"],
+                    dependencies=sorted(item["dependencies"]), reason="unsupported_input")
+
+    def cached_unsupported(self, item, converter):
+        if item.get("error"):
+            raise IntegrityError("Unsupported asset in selection")
+        identity = checked_hash(item["identity"])
+        record = self.unsupported.get(identity)
+        if record is None:
+            key = f"state/unsupported/{identity}.json"
+            saved = self.pub.read(key)
+            if saved is None:
+                return None
+            # Unsupported-input records carry no blob references, so verify the checkpoint envelope
+            # directly instead of Snapshot.checkpoint(), whose validation expects a file reference.
+            try:
+                document = json.loads(saved[0])
+            except (ValueError, UnicodeDecodeError) as error:
+                raise IntegrityError(f"Invalid checkpoint: {key}") from error
+            if (not isinstance(document, dict) or not isinstance(document.get("record"), dict)
+                    or document.get("sha256") != digest(encode(document["record"]))
+                    or document["record"].get("identity") != identity):
+                raise IntegrityError(f"Invalid checkpoint: {key}")
+            record = self.unsupported[identity] = document["record"]
+        if (set(record) != {"key", "identity", "converter", "profile", "dependencies", "reason"}
+                or record["reason"] != "unsupported_input"
+                or (record["key"], record["converter"], record["profile"]) != (item["key"], converter, item["profile"])
+                or record["dependencies"] != sorted(item["dependencies"])):
+            raise IntegrityError("Unsupported checkpoint does not match the request")
+        return record
+
     def extract_group(self, source, converter, items, entries, unsupported, context):
         total = len(items)
         completed = 0
         next_progress = 100
+        pending_items = []
+        for item in items:
+            key = item["key"]
+            try:
+                cached = self.cached_asset(item, converter)
+            except IntegrityError:
+                emit("item.failed", **context, key=key, error_type="IntegrityError")
+                raise
+            if cached is not None:
+                entries[key] = cached
+                completed += 1
+                continue
+            try:
+                skipped = self.cached_unsupported(item, converter)
+            except IntegrityError:
+                emit("item.failed", **context, key=key, error_type="IntegrityError")
+                raise
+            if skipped is not None:
+                unsupported.append(key)
+                completed += 1
+                emit("item.skipped", **context, key=key, reason="unsupported_input", cached=True)
+            else:
+                pending_items.append(item)
+        pending_count = len(pending_items)
 
-        def pending():
-            nonlocal completed
-            for item in items:
-                key = item["key"]
-                try:
-                    cached = self.cached_asset(item, converter)
-                except IntegrityError:
-                    emit("item.failed", **context, key=key, error_type="IntegrityError")
-                    raise
-                if cached is None:
-                    yield item
-                else:
-                    entries[key] = cached
-                    completed += 1
-
-        for number, batch in enumerate(batched(pending(), CATALOG_BATCH_SIZE), 1):
+        for number, batch in enumerate(batched(pending_items, CATALOG_BATCH_SIZE), 1):
             started = time.monotonic()
             self.metrics["catalog_batches"] += 1
             failure = None
             keys = [item["key"] for item in batch]
             if number == 1:
-                emit("batch.start", **context, count=len(keys), current=completed, total=total)
+                emit("batch.start", **context, count=len(keys), current=completed, pending=pending_count, total=total)
             try:
                 for item, (key, result) in zip(batch, source.extract_many(keys), strict=True):
                     if key != item["key"]:
                         raise IntegrityError("Catalog batch reply is bound to the wrong key")
                     if isinstance(result, SourceError):
                         if result.args == ("UnsupportedInputException",):
+                            identity = checked_hash(item["identity"])
+                            record = self.unsupported_record(item, converter, identity)
+                            self.unsupported[identity] = self.pub.checkpoint("unsupported", identity, record)
                             unsupported.append(key)
                             emit("item.skipped", **context, key=key, reason="unsupported_input")
                         else:

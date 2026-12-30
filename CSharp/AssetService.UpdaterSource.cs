@@ -654,9 +654,11 @@ public sealed partial class AssetService
         };
         var ids = dependencies.OrderBy(l => l.Id).Select(BundleIdentity.Id).ToArray();
         if (scope == "bgm") Array.Sort(ids, StringComparer.Ordinal);
-        var strong = Wanted(dependencies) != null && dependencies.All(l => l.Options!.Crc != 0);
-        // A JP placeholder is only a filename. Its version/hash-specific root must stay in the identity.
-        var origin = snapshot.Assets?.BundleRoot ?? snapshot.CdnRoot;
+        var strong = Wanted(dependencies) != null;
+        // Strong bundles carry a non-zero content hash + size (+ CRC) in `ids`, so they remain
+        // content-addressed across versions (including JP's versioned BundleRoot). Weak bundles
+        // without a content hash stay pinned to their exact BundleRoot and snapshot.
+        var origin = strong ? snapshot.CdnRoot : (snapshot.Assets?.BundleRoot ?? snapshot.CdnRoot);
         var identity = Crypto.Identity(version, origin, key, target.Internal, target.Provider, target.ResourceType,
             profile, classDataIdentity, Json.Write(ids), strong ? "" : snapshot.Id);
         return new SourceAsset(key, identity, ids, profile, request.Scope == "assets" ? request.Converter : null);

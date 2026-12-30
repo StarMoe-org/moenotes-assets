@@ -1,5 +1,6 @@
 import copy
 import io
+import json
 import os
 import tempfile
 import unittest
@@ -224,7 +225,8 @@ class AssetTests(unittest.TestCase):
         source.batches.clear()
         del source.errors[broken]
         report = run()
-        self.assertEqual(source.batches, [[broken, unsupported, *tail]])
+        # The previously unsupported key is skipped locally from its unsupported-input checkpoint.
+        self.assertEqual(source.batches, [[broken, *tail]])
         self.assertEqual(report["catalog_skip_story_deferred"], 1)
         self.assertEqual(report["catalog_skip_unsupported_input"], 1)
         publication = AssetPublication(self.store)
@@ -233,6 +235,83 @@ class AssetTests(unittest.TestCase):
         self.assertEqual(set(scope["entries"]), source.content.keys() - {unsupported})
         self.assertEqual(scope["inventory"]["skipped_keys"]["story_deferred"], [source.story_mono])
         self.assertEqual(run()["catalog_batches"], 0)
+
+    def test_unsupported_input_checkpoint_skips_replan_until_identity_changes(self):
+        source = CatalogMedia()
+        key = "Text/unsupported"
+        source.content[key] = b"unsupported"
+        source.errors[key] = SourceError("UnsupportedInputException")
+        identity = digest(encode([key, digest(source.content[key])]))
+
+        first = CatalogAssetUpdater(self.store, verify=True).run(source, ["zh-cn"])
+        self.assertEqual(first["catalog_skip_unsupported_input"], 1)
+        self.assertEqual(first["assets"], 1)
+        saved = self.store.read(f"state/unsupported/{identity}.json")
+        self.assertIsNotNone(saved)
+        record = dict(key=key, identity=identity, converter="text", profile="text-profile",
+                      dependencies=sorted([digest(source.content[key])]), reason="unsupported_input")
+        self.assertEqual(json.loads(saved[0]), {"record": record, "sha256": digest(encode(record))})
+
+        # A replanned catalog with the same identity reuses the local skip without a batch request.
+        source.probe = digest(b"catalog-probe-replanned")
+        source.work.clear()
+        source.batches.clear()
+        second = CatalogAssetUpdater(self.store, verify=True).run(source, ["zh-cn"])
+        self.assertEqual(source.batches, [])
+        self.assertEqual(source.work, [])
+        self.assertEqual((second["assets"], second["asset_hits"], second["catalog_batches"]), (0, 1, 0))
+        self.assertEqual(second["catalog_skip_unsupported_input"], 1)
+        scope = AssetPublication(self.store).languages["zh-cn"]
+        self.assertNotIn(key, scope["entries"])
+        self.assertEqual(scope["inventory"]["skipped_keys"]["unsupported_input"], [key])
+
+        # New source content changes the identity, so the key is extracted and published normally.
+        source.content[key] = b"now-supported"
+        source.errors.clear()
+        source.probe = digest(b"catalog-probe-supported")
+        source.work.clear()
+        source.batches.clear()
+        third = CatalogAssetUpdater(self.store, verify=True).run(source, ["zh-cn"])
+        self.assertEqual(source.batches, [[key]])
+        self.assertEqual(source.work, [key])
+        self.assertEqual(third["assets"], 1)
+        self.assertEqual(third.get("catalog_skip_unsupported_input", 0), 0)
+        scope = AssetPublication(self.store).languages["zh-cn"]
+        self.assertIn(key, scope["entries"])
+        self.assertNotIn("unsupported_input", scope["inventory"]["skipped_keys"])
+
+    def test_unsupported_input_checkpoint_must_match_the_request(self):
+        source = CatalogMedia()
+        key = "Text/unsupported"
+        source.content[key] = b"unsupported"
+        source.errors[key] = SourceError("UnsupportedInputException")
+        CatalogAssetUpdater(self.store, verify=True).run(source, ["zh-cn"])
+        identity = digest(encode([key, digest(source.content[key])]))
+        checkpoint = f"state/unsupported/{identity}.json"
+        forged = dict(key="Text/other", identity=identity, converter="text", profile="text-profile",
+                      dependencies=[digest(source.content[key])], reason="unsupported_input")
+        self.store.write(checkpoint, encode({"record": forged, "sha256": digest(encode(forged))}),
+                         self.store.read(checkpoint)[1])
+        source.probe = digest(b"catalog-probe-forged")
+        with self.assertRaisesRegex(IntegrityError, "does not match the request"):
+            CatalogAssetUpdater(self.store, verify=True).run(source, ["zh-cn"])
+        self.store.write(checkpoint, b"not-json", self.store.read(checkpoint)[1])
+        with self.assertRaisesRegex(IntegrityError, "Invalid checkpoint"):
+            CatalogAssetUpdater(self.store, verify=True).run(source, ["zh-cn"])
+
+    def test_batch_start_reports_pending_misses_alongside_current_and_total(self):
+        source = CatalogMedia()
+        CatalogAssetUpdater(self.store, verify=True).run(source, ["zh-cn"])
+        source.content.update({"Text/catalog01": b"one", "Text/catalog02": b"two"})
+        source.probe = digest(b"catalog-probe-batch")
+        source.batches.clear()
+        diagnostics = io.StringIO()
+        with patch.dict("os.environ", {"MOENOTES_UPDATER_DEBUG": "1"}), redirect_stderr(diagnostics):
+            report = CatalogAssetUpdater(self.store, verify=True).run(source, ["zh-cn"])
+        self.assertIn("batch.start pipeline=assets language=zh-cn region=tw locale=zh-Hans "
+                      "stage=extract converter=text count=2 current=1 pending=2 total=3", diagnostics.getvalue())
+        self.assertEqual(source.batches, [["Text/catalog01", "Text/catalog02"]])
+        self.assertEqual(report["assets"], 2)
 
     def test_rejects_ordinary_audio_marked_as_deferred_story(self):
         source = CatalogMedia()

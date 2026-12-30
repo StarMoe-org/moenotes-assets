@@ -254,6 +254,43 @@ public class UpdaterSourceTests(ITestOutputHelper log)
         Assert.Empty(changed[3]["stable"]!.AsArray());
     }
 
+    [Fact]
+    public async Task JpStrongIdentitiesSurviveBundleRootRotationWhileWeakIdentitiesStayPinned()
+    {
+        using var dir = new TempDirectory();
+        const string sameKey = "Text/strong", rotatedKey = "Text/rotated", weakKey = "Text/weak";
+        var strong = Catalog.Parse(Fixture.Catalog(512, 1234, Catalog.Plain, "UnityEngine.TextAsset",
+            internalId: JpAssetSource.Placeholder + "strong.bundle", assetKey: sameKey));
+        var rotatedFirst = Catalog.Parse(Fixture.Catalog(512, 1234, Catalog.Plain, "UnityEngine.TextAsset",
+            internalId: JpAssetSource.Placeholder + "rotated.bundle", assetKey: rotatedKey));
+        var rotatedSecond = Catalog.Parse(Fixture.Catalog(512, 1234, Catalog.Plain, "UnityEngine.TextAsset",
+            internalId: JpAssetSource.Placeholder + "rotated.bundle", assetKey: rotatedKey,
+            hash: Enumerable.Repeat((byte)2, 16).ToArray()));
+        var weak = Catalog.Parse(Fixture.Catalog(512, 1234, Catalog.Plain, "UnityEngine.TextAsset",
+            internalId: JpAssetSource.Placeholder + "weak.bundle", assetKey: weakKey, hash: new byte[16]));
+        const string cdn = "https://static.bang-dream-on.jp";
+        JpAssetSource Source(string version, string hash)
+        {
+            var root = cdn + "/asset/" + version + "/Android/" + hash;
+            return new("jp", "Android", version, hash, root + "/catalog_main.bin", root, "https://api.bang-dream-on.jp", "1.0.4");
+        }
+        var firstHash = new string('a', 32); var secondHash = new string('b', 32);
+        var first = new Snapshot("jp-first", "catalog", "jp", "ja", "v1", cdn, firstHash, 1, Source("1.0.0.100", firstHash));
+        var second = new Snapshot("jp-second", "catalog", "jp", "ja", "v1", cdn, secondHash, 2, Source("1.0.0.101", secondHash));
+        await using var service = new AssetService(new Config { DataDir = dir.Path, CdnRoot = "https://cdn.invalid" });
+        string Identity(Snapshot snapshot, Catalog catalog, string key)
+        {
+            var (_, groups) = service.DescribeCatalogAssets(snapshot, catalog);
+            return groups.SelectMany(group => group.Items).Single(item => item.Key == key).Identity;
+        }
+        Assert.NotEqual(first.Assets!.BundleRoot, second.Assets!.BundleRoot);
+        Assert.Equal(Identity(first, strong, sameKey), Identity(second, strong, sameKey));
+        Assert.NotEqual(Identity(first, rotatedFirst, rotatedKey), Identity(second, rotatedSecond, rotatedKey));
+        Assert.NotEqual(Identity(first, weak, weakKey), Identity(second, weak, weakKey));
+        // Even when the snapshot identity matches, the weak asset's BundleRoot stays in its identity.
+        Assert.NotEqual(Identity(first, weak, weakKey), Identity(first with { Assets = second.Assets }, weak, weakKey));
+    }
+
     private sealed class SourceReplies : StringWriter
     {
         public List<JsonNode> Messages { get; } = [];
@@ -273,13 +310,15 @@ public class UpdaterSourceTests(ITestOutputHelper log)
     }
 
     [Theory]
-    [InlineData(1234, 1)]
-    [InlineData(0, 2)]
-    public async Task BgmSuppliesOnlyPinnedAcbAndReusesStrongInputsAcrossLocales(int crc, int extractions)
+    [InlineData(1234, 1, false)]
+    [InlineData(0, 1, false)]
+    [InlineData(0, 2, true)]
+    public async Task BgmSuppliesOnlyPinnedAcbAndReusesStrongInputsAcrossLocales(int crc, int extractions, bool weakHash)
     {
         const string key = "Cri/Sound/M_Test", missing = "Cri/Sound/Other";
         var acb = CriFixture.Acb([]);
-        var catalog = Fixture.Catalog(acb.Length, (uint)crc, Catalog.Cri, "CriWare.Assets.CriAtomAcbAsset", assetKey: key, jacketKey: Key);
+        var catalog = Fixture.Catalog(acb.Length, (uint)crc, Catalog.Cri, "CriWare.Assets.CriAtomAcbAsset", assetKey: key, jacketKey: Key,
+            hash: weakHash ? new byte[16] : null);
         var hash = Crypto.Sha256(catalog);
         var requests = new ConcurrentQueue<string>();
         var builder = WebApplication.CreateBuilder(); builder.Logging.ClearProviders(); builder.WebHost.UseUrls("http://127.0.0.1:0");
@@ -321,7 +360,7 @@ public class UpdaterSourceTests(ITestOutputHelper log)
         var item = Assert.Single(cold[1]["items"]!.AsArray())!;
         Assert.Equal(key, (string?)item["key"]);
         Assert.Equal("csharp-acb-v1", (string?)item["profile"]);
-        Assert.Equal(crc != 0, (string?)item["identity"] == (string?)cold[3]["items"]![0]!["identity"]);
+        Assert.Equal(extractions == 1, (string?)item["identity"] == (string?)cold[3]["items"]![0]!["identity"]);
         var input = Assert.Single(cold[2]["inputs"]!.AsArray())!;
         Assert.Equal((string?)Assert.Single(item["dependencies"]!.AsArray()), (string?)input["id"]);
         Assert.Equal(Crypto.Sha256(acb), (string?)input["download_sha256"]);

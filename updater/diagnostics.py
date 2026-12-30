@@ -6,7 +6,7 @@ import threading
 
 _FIELDS = frozenset({
     "pipeline", "stage", "language", "region", "locale", "converter", "prefix", "key",
-    "current", "total", "elapsed_ms", "error_type", "status", "count", "cached", "failures",
+    "current", "total", "pending", "elapsed_ms", "error_type", "status", "count", "cached", "failures",
     "skipped", "unchanged", "reused", "revision", "action", "scope", "suppressed", "reason",
 })
 _EVENT = re.compile(r"[a-z][a-z0-9_.-]{0,63}\Z")

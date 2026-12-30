@@ -471,6 +471,38 @@ public class AssetUpdaterSourceTests
     }
 
     [Fact]
+    public async Task CatalogCrcZeroContentHashedMediaKeepsIdentitiesAcrossLocalesAndRevisions()
+    {
+        using var dir = new TempDirectory();
+        const string audio = "Cri/Sound/reuse", video = "Cri/Video/reuse", cri = "Cri/Assets/reuse", added = "Text/added";
+        const string audioType = "CriWare.Assets.CriAtomAcbAsset", videoType = "CriWare.Assets.CriManaUsmAsset", criType = "CriWare.Assets.CriSoundAsset";
+        var assets = new (string Key, string Bundle, string Type, int Size, uint Crc)[]
+        {
+            (audio, "audio.bundle", audioType, 512, 0),
+            (video, "video.bundle", videoType, 1024, 0),
+            (cri, "cri.bundle", criType, 2048, 0)
+        };
+        var first = Catalog.Parse(Fixture.CatalogAssets(assets));
+        var revised = Catalog.Parse(Fixture.CatalogAssets(assets.Append((added, "added.bundle", "UnityEngine.TextAsset", 64, 0u)).ToArray()));
+        await using var service = new AssetService(new Config { DataDir = dir.Path, CdnRoot = Sample.CdnRoot });
+        static Snapshot At(string locale, string id) => new(id, id, "tw", locale, "v1", Sample.CdnRoot, "catalog-hash", 1);
+        string Identity(Snapshot snapshot, Catalog catalog, string key)
+        {
+            var (_, groups) = service.DescribeCatalogAssets(snapshot, catalog);
+            return groups.SelectMany(group => group.Items).Single(item => item.Key == key).Identity;
+        }
+        var hans = At("zh-Hans", "catalog-zh-hans");
+        var hant = At("zh-Hant", "catalog-zh-hant");
+        var next = At("zh-Hans", "catalog-revised");
+        foreach (var key in new[] { audio, video, cri })
+        {
+            var identity = Identity(hans, first, key);
+            Assert.Equal(identity, Identity(hant, first, key));
+            Assert.Equal(identity, Identity(next, revised, key));
+        }
+    }
+
+    [Fact]
     public async Task CatalogInventoryAccountsForSpecializedAndUnsupportedKeys()
     {
         var bundle = Fixture.Bundle(Fixture.Serialized());

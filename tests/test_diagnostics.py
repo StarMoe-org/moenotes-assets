@@ -29,6 +29,13 @@ class DiagnosticsTests(unittest.TestCase):
             emit("failed\nforged=true", pipeline="scores")
         self.assertEqual(stderr.getvalue(), "[updater] invalid-event pipeline=scores\n")
 
+    def test_batch_start_pending_field_is_allowlisted_and_unknown_fields_are_dropped(self):
+        stderr = io.StringIO()
+        with patch.dict("os.environ", {"MOENOTES_UPDATER_DEBUG": "1"}), redirect_stderr(stderr):
+            emit("batch.start", pipeline="assets", count=2, current=1, pending=2, total=3, secret="dropped")
+        self.assertEqual(stderr.getvalue(),
+                         "[updater] batch.start pipeline=assets count=2 current=1 pending=2 total=3\n")
+
     def test_diagnostics_are_quiet_without_explicit_opt_in(self):
         stderr = io.StringIO()
         with patch.dict("os.environ", {"MOENOTES_UPDATER_DEBUG": ""}), redirect_stderr(stderr):
