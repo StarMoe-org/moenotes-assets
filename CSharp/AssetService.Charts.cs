@@ -149,7 +149,7 @@ public sealed partial class AssetService
         var tables = new Dictionary<string, JsonArray>(StringComparer.Ordinal);
         foreach (var name in names ?? MasterTables)
         {
-            var bytes = await Fetch(new Uri(root.AbsoluteUri.TrimEnd('/') + "/" + name + ".json"), 256 << 20, token);
+            var bytes = await Fetch(new Uri(root.AbsoluteUri.TrimEnd('/') + "/" + name + ".json"), 256 << 20, token, maxAttempts: 3);
             tables[name] = MasterRows(name, JsonNode.Parse(bytes));
         }
         return tables;

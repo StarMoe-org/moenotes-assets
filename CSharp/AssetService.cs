@@ -224,19 +224,21 @@ public sealed partial class AssetService : IAsyncDisposable
             for (var i = 0; ; i++)
             {
                 selected = selected with { CdnRoot = roots[i] };
+                // Earlier mirrors fail over immediately; only the last (or only) mirror and the single JP origin absorb transient errors.
+                var attempts = assets != null || i + 1 == roots.Length ? 3 : 1;
                 try
                 {
                     if (assets != null)
                     {
                         hash = assets.Hash;
                         selected = selected with { CdnRoot = Config.JpCdnOrigin.TrimEnd('/') };
-                        bytes = await Fetch(new Uri(assets.CatalogUrl), 32 << 20, token, assets);
+                        bytes = await Fetch(new Uri(assets.CatalogUrl), 32 << 20, token, assets, attempts);
                     }
                     else
                     {
-                        hash = new UTF8Encoding(false, true).GetString(await Fetch(selected.CatalogUri("hash", catalogVersion), 65536, token)).Trim();
+                        hash = new UTF8Encoding(false, true).GetString(await Fetch(selected.CatalogUri("hash", catalogVersion), 65536, token, maxAttempts: attempts)).Trim();
                         Require(hash.Length <= 128, "Invalid catalog hash");
-                        bytes = await Fetch(selected.CatalogUri("bin", catalogVersion), 32 << 20, token);
+                        bytes = await Fetch(selected.CatalogUri("bin", catalogVersion), 32 << 20, token, maxAttempts: attempts);
                     }
                     break;
                 }
@@ -264,19 +266,57 @@ public sealed partial class AssetService : IAsyncDisposable
         }
         finally { refresh.Release(); }
     });
-    private async Task<byte[]> Fetch(Uri uri, int limit, CancellationToken token, JpAssetSource? assets = null)
-    {
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token); timeout.CancelAfter(TimeSpan.FromSeconds(Config.DownloadTimeoutSecs));
-        using var response = await SendAsset(uri, assets, true, timeout.Token);
-        Require(response.StatusCode == HttpStatusCode.OK, $"CDN HTTP {(int)response.StatusCode}");
-        Require(response.Content.Headers.ContentLength is null || response.Content.Headers.ContentLength <= limit, "Response size limit");
-        await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token);
-        using var output = new MemoryStream(); var buffer = new byte[65536]; int n;
-        while ((n = await stream.ReadAsync(buffer, timeout.Token)) > 0)
+    private TimeSpan FetchRetryDelay(int attempt) => Config.AllowLoopbackHttp
+        ? TimeSpan.FromMilliseconds(20 * attempt)
+        : attempt switch
         {
-            Require(output.Length + n <= limit, "Response size limit"); output.Write(buffer, 0, n);
+            1 => TimeSpan.FromSeconds(2),
+            2 => TimeSpan.FromSeconds(5),
+            3 => TimeSpan.FromSeconds(10),
+            _ => TimeSpan.FromSeconds(20)
+        };
+    private async Task<byte[]> Fetch(Uri uri, int limit, CancellationToken token, JpAssetSource? assets = null, int maxAttempts = 1)
+    {
+        for (var attempt = 1; ; attempt++)
+        {
+            string reason;
+            try
+            {
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token); timeout.CancelAfter(TimeSpan.FromSeconds(Config.DownloadTimeoutSecs));
+                using var response = await SendAsset(uri, assets, true, timeout.Token);
+                var status = (int)response.StatusCode;
+                if (attempt < maxAttempts && !token.IsCancellationRequested && (status == 429 || status >= 500))
+                {
+                    // Transient statuses (including Cloudflare 522/524) are retried; the response is disposed by using.
+                    reason = $"http_status_{status}";
+                }
+                else
+                {
+                    Require(response.StatusCode == HttpStatusCode.OK, $"CDN HTTP {status}");
+                    Require(response.Content.Headers.ContentLength is null || response.Content.Headers.ContentLength <= limit, "Response size limit");
+                    await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token);
+                    using var output = new MemoryStream(); var buffer = new byte[65536]; int n;
+                    while ((n = await stream.ReadAsync(buffer, timeout.Token)) > 0)
+                    {
+                        Require(output.Length + n <= limit, "Response size limit"); output.Write(buffer, 0, n);
+                    }
+                    return output.ToArray();
+                }
+            }
+            catch (Exception error) when (attempt < maxAttempts && !token.IsCancellationRequested && error is HttpRequestException or IOException or TaskCanceledException)
+            {
+                reason = error switch
+                {
+                    HttpRequestException { StatusCode: { } status } => $"http_status_{(int)status}",
+                    TaskCanceledException => "timeout_or_cancelled",
+                    IOException => "io_error",
+                    _ => error.GetType().Name
+                };
+            }
+            // Host and path only: never log query strings, tokens or credentials.
+            Console.Error.WriteLine($"[fetch] retry {attempt}/{maxAttempts} host={LogField(uri.Host)} path={LogField(uri.AbsolutePath)} reason={LogField(reason)}");
+            await Task.Delay(FetchRetryDelay(attempt), token);
         }
-        return output.ToArray();
     }
     public TaskInfo StartExport(ExportRequest request)
     {

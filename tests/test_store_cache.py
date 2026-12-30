@@ -450,15 +450,28 @@ class StoreCacheRecognitionTests(unittest.TestCase):
             self.assertIn(stage, before)
         self.assertIn("updater.site", branch)
         self.assertTrue(branch.rstrip().endswith("exit 0"))
-        for write in ("deploy.store_cache push", "deploy.client publish-delta"):
-            self.assertNotIn(write, before + branch)
-            self.assertIn(write, rest)
+        # The per-language push in Step 3 is guarded by BUILD_ONLY != "true"; no other push may run in build_only.
+        guard_start = before.index('if [ "$BUILD_ONLY" != "true" ]; then')
+        guard_end = before.index("\n              fi", guard_start)
+        guarded = before[guard_start:guard_end]
+        self.assertIn("deploy.store_cache push", guarded)
+        unguarded = before[:guard_start] + before[guard_end:]
+        self.assertNotIn("deploy.store_cache push", unguarded + branch)
+        self.assertNotIn("deploy.client publish-delta", before + branch)
+        self.assertIn("deploy.store_cache push", rest)
+        self.assertIn("deploy.client publish-delta", rest)
 
-    def test_release_workflow_syncs_once_after_language_loop(self):
+    def test_release_workflow_pushes_per_language_and_after_player(self):
         workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/release-assets.yml").read_text(encoding="utf-8")
-        self.assertEqual(workflow.count("deploy.store_cache push"), 1)
-        self.assertGreater(workflow.index("deploy.store_cache push"), workflow.index("done", workflow.index("for lang in")))
-        self.assertLess(workflow.index("deploy.store_cache push"), workflow.index('if [ "$SKIP_PUBLISH"'))
+        self.assertEqual(workflow.count("deploy.store_cache push"), 2)
+        loop_start = workflow.index('for lang in "${LANGS[@]}"; do')
+        loop_end = workflow.index("\n            done", loop_start)
+        loop = workflow[loop_start:loop_end]
+        self.assertEqual(loop.count("deploy.store_cache push"), 1)
+        self.assertLess(loop.index('if [ "$BUILD_ONLY" != "true" ]; then'), loop.index("deploy.store_cache push"))
+        last_push = workflow.rindex("deploy.store_cache push")
+        self.assertGreater(last_push, workflow.index("--scope all --player-only"))
+        self.assertLess(last_push, workflow.index('if [ "$SKIP_PUBLISH"'))
         self.assertIn("--force-repair", workflow)
 
     def test_pull_meta_pulls_only_pointer_and_active_versions(self):

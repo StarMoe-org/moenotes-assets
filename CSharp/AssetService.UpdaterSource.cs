@@ -400,7 +400,7 @@ public sealed partial class AssetService
     }
     private async Task<JsonObject> ReadSourceVersions()
     {
-        var document = JsonNode.Parse(await Fetch(Config.VersionUri(), 4 << 20, shutdown.Token));
+        var document = JsonNode.Parse(await Fetch(Config.VersionUri(), 4 << 20, shutdown.Token, maxAttempts: 5));
         return document?["regions"] as JsonObject ?? throw new InvalidDataException("Missing regions");
     }
 

@@ -100,7 +100,7 @@ public sealed partial class AssetService
     public async Task<VersionCheck> CheckVersions(bool force = false, CancellationToken token = default)
     {
         Require(Config.VersionUrl.Length > 0, "version_url is not configured");
-        var document = JsonNode.Parse(await Fetch(Config.VersionUri(), 4 << 20, token));
+        var document = JsonNode.Parse(await Fetch(Config.VersionUri(), 4 << 20, token, maxAttempts: 5));
         var entries = document?["regions"] as JsonObject ?? throw new InvalidDataException("Version document has no regions object");
         var results = new List<VersionCheckRegion>();
         lock (releaseGate)

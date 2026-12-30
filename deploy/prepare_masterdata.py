@@ -6,6 +6,7 @@ import json
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -17,6 +18,9 @@ REPOSITORY = "https://github.com/StarMoe-org/moenotes-masterdata.git"
 REGIONS = {"tw": "hk-tw-mo", "en": "en", "kr": "kr", "jp": "jp"}
 VERSION_URL = "https://metadata.bdon.moe/current_version.json"
 DOCUMENT_LIMIT = 8 << 20
+READ_ATTEMPTS = 5
+READ_RETRY_DELAY = 1.0
+RETRYABLE_HTTP_CODES = frozenset({429})
 STORY_TABLES = ("MasterAdv", "MasterAdvChat", "MasterCharacter", "MasterCharacterFriendship", "MasterHomeSpot",
                 "MasterStoryChapter", "MasterStoryEpisode", "MasterStoryFriendshipEpisode",
                 "MasterStoryHomeSpotTapTalkEpisode", "MasterStoryLiveResultEpisode", "MasterText")
@@ -89,15 +93,13 @@ def checkout_sparse(root: Path, document: dict, *, include_stories: bool = False
     return paths
 
 
-def read_public_versions(url: str) -> dict:
-    opener = build_opener(NoRedirect)
-    request = Request(url, headers={"User-Agent": "MoeNotesAssets/0.2 (isolated music verification)",
-                                    "Cache-Control": "no-cache"})
-    try:
-        with opener.open(request, timeout=30) as response:
-            raw = response.read(DOCUMENT_LIMIT + 1)
-    except (OSError, HTTPError, URLError, ValueError):
-        raise PrepareError("Cannot read current public version metadata") from None
+def _retryable_http_status(code: int) -> bool:
+    return code in RETRYABLE_HTTP_CODES or code >= 500
+
+
+def _read_public_versions_once(opener, request) -> dict:
+    with opener.open(request, timeout=30) as response:
+        raw = response.read(DOCUMENT_LIMIT + 1)
     if len(raw) > DOCUMENT_LIMIT:
         raise PrepareError("Public version metadata exceeds size limit")
     document = parse_document(raw, "current public version")
@@ -105,6 +107,25 @@ def read_public_versions(url: str) -> dict:
     if not isinstance(regions, dict):
         raise PrepareError("Public version metadata has no regions")
     return regions
+
+
+def read_public_versions(url: str, attempts: int = READ_ATTEMPTS, delay: float = READ_RETRY_DELAY) -> dict:
+    opener = build_opener(NoRedirect)
+    request = Request(url, headers={"User-Agent": "MoeNotesAssets/0.2 (isolated music verification)",
+                                    "Cache-Control": "no-cache"})
+    for attempt in range(max(1, attempts)):
+        try:
+            return _read_public_versions_once(opener, request)
+        except HTTPError as error:
+            if not _retryable_http_status(error.code):
+                raise PrepareError("Cannot read current public version metadata") from None
+        except (URLError, OSError, TimeoutError):
+            pass
+        except ValueError:
+            raise PrepareError("Cannot read current public version metadata") from None
+        if attempt + 1 < attempts:
+            time.sleep(delay * (2 ** attempt))
+    raise PrepareError("Cannot read current public version metadata") from None
 
 
 def verify_version_alignment(local: dict, public: dict) -> None:
@@ -130,7 +151,13 @@ def run_git(*args: str, cwd: Path | None = None, input_text: str | None = None) 
     return result.stdout.strip()
 
 
-def prepare(root: Path, version_url: str = VERSION_URL, *, include_stories: bool = False) -> dict:
+def refresh_checkout(root: Path) -> None:
+    run_git("-C", str(root), "fetch", "--quiet", "--depth=1", "origin", "main")
+    run_git("-C", str(root), "reset", "--quiet", "--hard", "FETCH_HEAD")
+
+
+def prepare(root: Path, version_url: str = VERSION_URL, *, include_stories: bool = False,
+            refresh: bool = False) -> dict:
     root = root.absolute()
     if root.exists():
         if root.is_symlink() or not (root / ".git").is_dir():
@@ -138,6 +165,8 @@ def prepare(root: Path, version_url: str = VERSION_URL, *, include_stories: bool
         remote = run_git("-C", str(root), "remote", "get-url", "origin")
         if remote.removesuffix(".git") != REPOSITORY.removesuffix(".git"):
             raise PrepareError("MasterData clone has an unexpected origin")
+        if refresh:
+            refresh_checkout(root)
     else:
         root.parent.mkdir(parents=True, exist_ok=True)
         run_git("clone", "--quiet", "--depth=1", "--filter=blob:none", "--no-checkout",
@@ -160,9 +189,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--version-url", default=VERSION_URL)
     parser.add_argument("--include-stories", action="store_true", help="include the nnnotes story and Live2D input tables")
+    parser.add_argument("--refresh", action="store_true",
+                        help="fetch and reset an existing clone to the latest origin/main before reading it")
     args = parser.parse_args(argv)
     try:
-        print(json.dumps(prepare(args.root, args.version_url, include_stories=args.include_stories), sort_keys=True))
+        print(json.dumps(prepare(args.root, args.version_url, include_stories=args.include_stories,
+                                 refresh=args.refresh), sort_keys=True))
     except (PrepareError, OSError, ValueError) as error:
         print(f"MasterData prepare aborted ({type(error).__name__}): {error}", file=sys.stderr)
         return 2

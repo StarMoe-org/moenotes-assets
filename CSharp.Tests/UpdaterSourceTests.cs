@@ -86,6 +86,104 @@ public class UpdaterSourceTests(ITestOutputHelper log)
         Assert.Equal("untouched", File.ReadAllText(Assert.Single(Directory.GetFiles(dir.Path))));
     }
 
+    private sealed class ErrorCapture(TextWriter inner) : System.IO.TextWriter
+    {
+        private readonly object gate = new();
+        private readonly System.Text.StringBuilder text = new();
+        public override System.Text.Encoding Encoding => inner.Encoding;
+        public override void Write(char value) { lock (gate) { text.Append(value); inner.Write(value); } }
+        public override void Write(string? value) { lock (gate) { text.Append(value); inner.Write(value); } }
+        public string Text { get { lock (gate) return text.ToString(); } }
+    }
+
+    [Theory]
+    [InlineData(429)]
+    [InlineData(503)]
+    [InlineData(522)]
+    public async Task RetriesTransientMetadataStatuses(int status)
+    {
+        using var dir = new TempDirectory();
+        var catalog = Fixture.Catalog(512, 1234, jacketKey: Key);
+        var hash = Crypto.Sha256(catalog);
+        var metadataRequests = 0;
+        var builder = WebApplication.CreateBuilder(); builder.Logging.ClearProviders(); builder.WebHost.UseUrls("http://127.0.0.1:0");
+        await using var app = builder.Build();
+        string root = "";
+        app.MapGet("/metadata", () =>
+        {
+            if (Interlocked.Increment(ref metadataRequests) <= 2) return Results.StatusCode(status);
+            return Results.Json(new
+            {
+                regions = new Dictionary<string, object> { ["hk-tw-mo"] = new { resource_version = "v1", server = new { cdnRoot = root } } }
+            });
+        });
+        app.MapGet("/asset/Android/{file}", (string file) =>
+        {
+            if (file.EndsWith(".hash")) return Results.Text(hash);
+            if (file.EndsWith(".bin")) return Results.Bytes(catalog);
+            return Results.NotFound();
+        });
+        await app.StartAsync();
+        root = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single();
+        var config = new Config { DataDir = dir.Path, Region = "tw", MetadataRegion = "hk-tw-mo", CdnRoot = root, VersionUrl = root + "/metadata", AllowLoopbackHttp = true };
+        using var input = new StringReader(string.Join('\n',
+            Json.Write(new { action = "plan", region = "tw", locale = "zh-Hant", scope = "jackets" }),
+            Json.Write(new { action = "finish" })));
+        using var output = new StringWriter();
+        await AssetService.SupplyAssets(config, input, output, jacketsOnly: true);
+        var replies = output.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(line => JsonNode.Parse(line)!).ToArray();
+        Assert.Equal(2, replies.Length);
+        Assert.Null(replies[0]["error"]);
+        Assert.Equal(Key, (string?)Assert.Single(replies[0]["items"]!.AsArray())!["key"]);
+        Assert.Null(replies[1]["error"]);
+        Assert.Equal(4, metadataRequests);
+    }
+
+    [Fact]
+    public async Task FinishReportsInvalidDataAndSafeReasonWhenMetadataRetriesAreExhausted()
+    {
+        using var dir = new TempDirectory();
+        var metadataRequests = 0;
+        var builder = WebApplication.CreateBuilder(); builder.Logging.ClearProviders(); builder.WebHost.UseUrls("http://127.0.0.1:0");
+        await using var app = builder.Build();
+        app.MapGet("/metadata", () => Interlocked.Increment(ref metadataRequests) == 1
+            ? Results.Json(new { regions = new { } })
+            : Results.StatusCode(522));
+        await app.StartAsync();
+        var address = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single();
+        var config = new Config { DataDir = dir.Path, CdnRoot = address, VersionUrl = address + "/metadata", AllowLoopbackHttp = true };
+        var previous = Console.Error;
+        var capture = new ErrorCapture(previous);
+        Console.SetError(capture);
+        try
+        {
+            using var input = new StringReader("{\"action\":\"finish\"}\n");
+            using var output = new StringWriter();
+            await AssetService.SupplyAssets(config, input, output, jacketsOnly: true);
+            Assert.Equal("InvalidDataException", (string?)JsonNode.Parse(output.ToString())!["error"]);
+        }
+        finally { Console.SetError(previous); }
+        Assert.Equal(6, metadataRequests);
+        Assert.Contains("reason=CDN_HTTP_522", capture.Text);
+    }
+
+    [Fact]
+    public async Task DoesNotRetryNonRetryableStatuses()
+    {
+        using var dir = new TempDirectory();
+        var metadataRequests = 0;
+        var builder = WebApplication.CreateBuilder(); builder.Logging.ClearProviders(); builder.WebHost.UseUrls("http://127.0.0.1:0");
+        await using var app = builder.Build();
+        app.MapGet("/metadata", () => { Interlocked.Increment(ref metadataRequests); return Results.StatusCode(404); });
+        await app.StartAsync();
+        var address = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single();
+        var config = new Config { DataDir = dir.Path, CdnRoot = address, VersionUrl = address + "/metadata", AllowLoopbackHttp = true };
+        var error = await Assert.ThrowsAsync<InvalidDataException>(() =>
+            AssetService.SupplyAssets(config, new StringReader(""), new StringWriter(), jacketsOnly: true));
+        Assert.Equal("CDN HTTP 404", error.Message);
+        Assert.Equal(1, metadataRequests);
+    }
+
     [Fact]
     public async Task SharesCatalogAndProbeButNeverTheOtherPlansKeys()
     {
